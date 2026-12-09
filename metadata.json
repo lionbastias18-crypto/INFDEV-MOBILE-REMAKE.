@@ -1,0 +1,8 @@
+{
+  "name": "INFDEV MOBILE — REMAKE",
+  "description": "A high-performance Minecraft alpha-inspired voxel game optimized for tablets, featuring procedural world generation, touch controls, and a Gemini-powered building assistant.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

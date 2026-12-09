@@ -1,0 +1,8 @@
+{
+  "$schema": "https://glama.ai/mcp/schemas/server.json",
+  "name": "remix-alpha-mobile-mcp",
+  "description": "MCP connector and voxel block/command inspector for Remix Alpha Mobile.",
+  "type": "mcp_server",
+  "transport": ["stdio", "http"],
+  "keywords": ["mcp", "claude", "glama", "voxel", "threejs", "minecraft"]
+}

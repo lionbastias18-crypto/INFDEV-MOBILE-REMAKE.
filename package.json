@@ -1,0 +1,44 @@
+{
+  "name": "infdev-mobile-voxel-engine",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "tsx server.ts",
+    "build": "vite build",
+    "start": "NODE_ENV=production tsx server.ts",
+    "preview": "NODE_ENV=production tsx server.ts",
+    "lint": "tsc --noEmit",
+    "mcp": "tsx mcp-server.ts",
+    "android:sync": "vite build && npx cap sync",
+    "android:build": "vite build && npx cap sync && cd android && ./gradlew assembleDebug"
+  },
+  "dependencies": {
+    "@capacitor/core": "^8.4.0",
+    "@fortawesome/fontawesome-free": "^7.3.1",
+    "@google/genai": "^3.6.1",
+    "@react-three/drei": "^10.7.7",
+    "@react-three/fiber": "^9.5.0",
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/express": "^5.0.6",
+    "@types/node": "^22.14.0",
+    "@vitejs/plugin-react": "^5.0.0",
+    "express": "^5.3.0",
+    "firebase": "^12.14.0",
+    "react": "^19.2.3",
+    "react-dom": "^19.2.3",
+    "simplex-noise": "^4.0.3",
+    "tailwindcss": "^4.3.5",
+    "three": "^0.182.0",
+    "tsx": "^4.23.15",
+    "typescript": "~5.8.2",
+    "vite": "^6.2.0"
+  },
+  "devDependencies": {
+    "@capacitor/android": "^8.4.0",
+    "@capacitor/cli": "^8.4.0"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

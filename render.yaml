@@ -1,0 +1,35 @@
+services:
+  - type: web
+    name: infdev-mobile-voxel-mcp
+    runtime: node
+    plan: free
+    buildCommand: npm install && npm run build
+    startCommand: npm run start
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: RENDER
+        value: "true"
+      - key: MCP_AUTH_TOKEN
+        sync: false
+      - key: AUTH0_DOMAIN
+        sync: false
+      - key: AUTH0_AUDIENCE
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GAME_SESSION_SECRET
+        generateValue: true
+      - key: MCP_PAIRING_CODE
+        sync: false
+      - key: MCP_ALLOWED_EMAIL
+        sync: false
+      - key: GEMINI_MAX_RPM
+        value: "60"
+      - key: GEMINI_REQUIRE_GOOGLE_AUTH
+        value: "false"
+      - key: MCP_SINGLE_SESSION_LOCK
+        value: "true"
+      - key: ALLOWED_ORIGINS
+        value: ""

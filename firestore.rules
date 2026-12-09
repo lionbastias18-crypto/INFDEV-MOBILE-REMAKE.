@@ -1,0 +1,329 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // 1. Global Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Connection test path
+    match /test/{testId} {
+      allow read: if true;
+    }
+
+    // --- Core Security Helpers ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isLion() {
+      return isSignedIn() && 
+             'email' in request.auth.token && 
+             (request.auth.token.email.lower() == "lionbastias18@gmail.com" || request.auth.token.email == "lionbastias18@gmail.com");
+    }
+
+    function isStaffOrMod() {
+      return isSignedIn() && 
+             'email' in request.auth.token && (
+               isLion() || 
+               exists(/databases/$(database)/documents/user_roles/$(request.auth.token.email))
+             );
+    }
+
+    // --- Entity Validation Helpers ---
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // Validates a UserRole document
+    function isValidUserRole(data) {
+      return (!('email' in data) || (data.email is string && data.email.size() <= 128)) &&
+             (!('role' in data) || (data.role is string && (data.role == "user" || data.role == "mod" || data.role == "staff" || data.role == "owner"))) &&
+             (!('biomeSurface' in data) || data.biomeSurface is number) &&
+             (!('biomeUnderground' in data) || data.biomeUnderground is number) &&
+             (!('biomeFlora' in data) || data.biomeFlora is number) &&
+             (!('blocksPlaced' in data) || data.blocksPlaced is number) &&
+             (!('blocksBroken' in data) || data.blocksBroken is number) &&
+             (!('worldsCreated' in data) || data.worldsCreated is number) &&
+             (!('score' in data) || data.score is number) &&
+             (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 128)) &&
+             (!('lastActive' in data) || data.lastActive is number) &&
+             (!('vipActive' in data) || data.vipActive is bool) &&
+             (!('mvpActive' in data) || data.mvpActive is bool) &&
+             (!('unlockedWorldsPass' in data) || data.unlockedWorldsPass is bool) &&
+             (!('goldCoins' in data) || data.goldCoins is number) &&
+             (!('indefCoins' in data) || (data.indefCoins is number && data.indefCoins >= 0)) &&
+             (!('ownedShopItems' in data) || (data.ownedShopItems is list && data.ownedShopItems.size() <= 100)) &&
+             (!('characterSkin' in data) || (data.characterSkin is string && data.characterSkin.size() <= 64)) &&
+             (!('customSkin' in data) || data.customSkin is map) &&
+             (!('realmPlan' in data) || (data.realmPlan is string && (data.realmPlan == "none" || data.realmPlan == "basic" || data.realmPlan == "plus"))) &&
+             (!('candyCoins' in data) || (data.candyCoins is number && data.candyCoins >= 0)) &&
+             (!('ownedHolidayItems' in data) || (data.ownedHolidayItems is list && data.ownedHolidayItems.size() <= 100)) &&
+             (!('savedOutfits' in data) || (data.savedOutfits is list && data.savedOutfits.size() <= 16)) &&
+             (!('christmasProgress' in data) || data.christmasProgress is map) &&
+             (!('playerProgression' in data) || data.playerProgression is map);
+    }
+
+    // Validates a Realm document (Basic: 2 friends / 3 worlds, Plus: 4 friends / 6 worlds)
+    function isValidRealm(data) {
+      return data.keys().hasAll(['id', 'joinCode', 'name', 'tier', 'maxFriends', 'maxWorlds', 'ownerUid', 'ownerEmail', 'createdAt', 'updatedAt']) &&
+             data.keys().hasOnly(['id', 'joinCode', 'name', 'tier', 'maxFriends', 'maxWorlds', 'ownerUid', 'ownerEmail', 'ownerName', 'invitedEmails', 'memberEmails', 'worldIds', 'worldsMeta', 'activeWorldId', 'createdAt', 'updatedAt']) &&
+             data.id is string &&
+             data.id.size() > 0 &&
+             data.id.size() <= 128 &&
+             isValidId(data.id) &&
+             data.joinCode is string &&
+             data.joinCode.size() >= 4 &&
+             data.joinCode.size() <= 24 &&
+             data.name is string &&
+             data.name.size() >= 1 &&
+             data.name.size() <= 64 &&
+             data.tier is string &&
+             ((data.tier == "basic" && data.maxFriends == 2 && data.maxWorlds == 3) ||
+              (data.tier == "plus" && data.maxFriends == 4 && data.maxWorlds == 6)) &&
+             data.ownerUid is string &&
+             data.ownerUid.size() > 0 &&
+             data.ownerUid.size() <= 128 &&
+             data.ownerEmail is string &&
+             data.ownerEmail.size() <= 128 &&
+             (!('ownerName' in data) || (data.ownerName is string && data.ownerName.size() <= 128)) &&
+             (!('invitedEmails' in data) || (data.invitedEmails is list && data.invitedEmails.size() <= data.maxFriends && (data.invitedEmails.size() == 0 || data.invitedEmails[0] is string))) &&
+             (!('memberEmails' in data) || (data.memberEmails is list && data.memberEmails.size() <= 10 && (data.memberEmails.size() == 0 || data.memberEmails[0] is string))) &&
+             (!('worldIds' in data) || (data.worldIds is list && data.worldIds.size() <= data.maxWorlds && (data.worldIds.size() == 0 || data.worldIds[0] is string))) &&
+             (!('worldsMeta' in data) || (data.worldsMeta is list && data.worldsMeta.size() <= data.maxWorlds && (data.worldsMeta.size() == 0 || data.worldsMeta[0] is map))) &&
+             (!('activeWorldId' in data) || (data.activeWorldId is string && data.activeWorldId.size() <= 128)) &&
+             data.createdAt is number &&
+             data.updatedAt is number;
+    }
+
+    // Validates a UserPurchase / Gift document
+    function isValidUserPurchase(data) {
+      return data.id is string &&
+             data.id.size() <= 128 &&
+             data.email is string &&
+             data.email.size() <= 128 &&
+             data.productId is string &&
+             data.productId.size() <= 64 &&
+             data.productName is string &&
+             data.productName.size() <= 128 &&
+             data.price is number &&
+             data.price >= 0 &&
+             data.timestamp is number &&
+             (!('currency' in data) || (data.currency is string && data.currency.size() <= 16)) &&
+             (!('paymentMethod' in data) || (data.paymentMethod is string && data.paymentMethod.size() <= 64)) &&
+             (!('indefAmount' in data) || (data.indefAmount is number && data.indefAmount >= 0)) &&
+             (!('status' in data) || (data.status is string && data.status.size() <= 32)) &&
+             (!('giftedBy' in data) || (data.giftedBy is string && data.giftedBy.size() <= 128)) &&
+             (!('giftNote' in data) || (data.giftNote is string && data.giftNote.size() <= 200));
+    }
+
+    // Validates an ActivityLog document
+    function isValidActivityLog(data) {
+      return data.id is string &&
+             data.id.size() <= 128 &&
+             data.playerEmail is string &&
+             data.playerEmail.size() <= 128 &&
+             data.playerName is string &&
+             data.playerName.size() <= 128 &&
+             data.action is string &&
+             data.action.size() <= 500 &&
+             data.timestamp is number;
+    }
+
+    // Validates an ActivePlayer presence document
+    function isValidActivePlayer(data) {
+      return data.id is string &&
+             data.id.size() <= 128 &&
+             data.email is string &&
+             data.email.size() <= 128 &&
+             data.name is string &&
+             data.name.size() <= 128 &&
+             data.pos is map &&
+             data.lastActive is number &&
+             (!('yaw' in data) || data.yaw is number) &&
+             (!('pitch' in data) || data.pitch is number) &&
+             (!('skinId' in data) || data.skinId is string) &&
+             (!('customSkin' in data) || data.customSkin is map) &&
+             (!('heldBlock' in data) || data.heldBlock is number) &&
+             (!('attackSeq' in data) || data.attackSeq is number) &&
+             (!('dimension' in data) || data.dimension is string) &&
+             (!('equippedArmor' in data) || data.equippedArmor is map) &&
+             (!('emoteId' in data) || (data.emoteId is string && data.emoteId.size() <= 32));
+    }
+
+    // Validates a WorldMessage chat document
+    function isValidWorldMessage(data) {
+      return data.id is string &&
+             data.id.size() <= 128 &&
+             data.senderId is string &&
+             data.senderId.size() <= 128 &&
+             data.senderName is string &&
+             data.senderName.size() <= 128 &&
+             data.text is string &&
+             data.text.size() >= 1 &&
+             data.text.size() <= 500 &&
+             data.timestamp is number;
+    }
+
+    // Validates a GlobalChatMessage document
+    function isValidGlobalChatMessage(data) {
+      return data.keys().hasAll(['id', 'senderId', 'senderName', 'text', 'timestamp']) &&
+             data.keys().hasOnly(['id', 'senderId', 'senderName', 'senderPhoto', 'isGoogle', 'worldName', 'text', 'timestamp']) &&
+             isValidId(data.id) &&
+             data.senderId is string &&
+             data.senderId.size() >= 1 &&
+             data.senderId.size() <= 128 &&
+             data.senderName is string &&
+             data.senderName.size() >= 1 &&
+             data.senderName.size() <= 80 &&
+             data.text is string &&
+             data.text.size() >= 1 &&
+             data.text.size() <= 500 &&
+             data.timestamp is number &&
+             (!('senderPhoto' in data) || (data.senderPhoto is string && data.senderPhoto.size() <= 512)) &&
+             (!('isGoogle' in data) || data.isGoogle is bool) &&
+             (!('worldName' in data) || (data.worldName is string && data.worldName.size() <= 80));
+    }
+
+    // Validates a World document
+    function isValidWorld(data) {
+      return data.id is string &&
+             data.id.size() <= 128 &&
+             data.name is string &&
+             data.name.size() <= 128 &&
+             data.creator is string &&
+             data.creator.size() <= 128 &&
+             (!('creatorName' in data) || data.creatorName is string) &&
+             data.createdAt is number &&
+             data.gameMode is string &&
+             (data.gameMode == "creative" || data.gameMode == "survival" || data.gameMode == "adventure" || data.gameMode == "spectator") &&
+             data.worldType is string &&
+             (data.worldType == "flat" || data.worldType == "normal" || data.worldType == "edge_farlands") &&
+             (!('playerPos' in data) || data.playerPos is map) &&
+             (!('edits' in data) || data.edits is map) &&
+             (!('blockColors' in data) || data.blockColors is map) &&
+             (!('survivalInventory' in data) || data.survivalInventory is map) &&
+             (!('seed' in data) || data.seed is number) &&
+             (!('worldDrops' in data) || (data.worldDrops is list && data.worldDrops.size() <= 128)) &&
+             (!('toolEnchantments' in data) || data.toolEnchantments is map) &&
+             (!('equippedArmor' in data) || data.equippedArmor is map) &&
+             (!('waypoints' in data) || (data.waypoints is list && data.waypoints.size() <= 32));
+    }
+
+    // --- Collections ---
+
+    match /user_roles/{email} {
+      allow read: if true;
+      allow create, update: if (isLion() && isValidUserRole(incoming())) ||
+        (isSignedIn() && 'email' in request.auth.token && (request.auth.token.email.lower() == email.lower() || request.auth.token.email == email) && isValidUserRole(incoming()));
+      allow delete: if isLion();
+    }
+
+    match /activity_logs/{logId} {
+      allow create: if isSignedIn() && isValidActivityLog(incoming());
+      allow read: if isStaffOrMod();
+      allow update, delete: if isLion();
+    }
+
+    match /worlds/{worldId} {
+      allow read, create, update, delete: if true;
+
+      match /players/{userId} {
+        allow read, create, update, delete: if true;
+      }
+
+      match /messages/{messageId} {
+        allow read: if true;
+        allow create, update: if isValidWorldMessage(incoming());
+        allow delete: if isLion();
+      }
+    }
+
+    match /realms/{realmId} {
+      allow get: if isSignedIn() && isValidId(realmId);
+      allow list: if isSignedIn() &&
+        'email' in request.auth.token &&
+        request.auth.token.email_verified == true && (
+          isLion() ||
+          resource.data.ownerUid == request.auth.uid ||
+          ('memberEmails' in resource.data && request.auth.token.email in resource.data.memberEmails) ||
+          ('invitedEmails' in resource.data && request.auth.token.email in resource.data.invitedEmails)
+        );
+      allow create: if isSignedIn() &&
+        request.auth.token.email_verified == true &&
+        isValidId(realmId) &&
+        isValidRealm(incoming()) &&
+        incoming().id == realmId &&
+        (isLion() || incoming().ownerUid == request.auth.uid);
+      allow update: if isSignedIn() &&
+        request.auth.token.email_verified == true &&
+        isValidId(realmId) &&
+        isValidRealm(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt && (
+          isLion() ||
+          (
+            existing().ownerUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'tier', 'maxFriends', 'maxWorlds', 'invitedEmails', 'memberEmails', 'worldIds', 'worldsMeta', 'activeWorldId', 'updatedAt'])
+          ) ||
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['memberEmails', 'updatedAt']) &&
+            'email' in request.auth.token &&
+            request.auth.token.email in incoming().memberEmails &&
+            (!('memberEmails' in existing()) || incoming().memberEmails.size() <= existing().memberEmails.size() + 1) &&
+            incoming().memberEmails.size() <= existing().maxFriends + 2
+          )
+        );
+      allow delete: if isSignedIn() &&
+        request.auth.token.email_verified == true &&
+        isValidId(realmId) &&
+        (isLion() || existing().ownerUid == request.auth.uid);
+    }
+
+    match /friendships/{friendshipId} {
+      allow read, create, update, delete: if true;
+
+      match /messages/{messageId} {
+        allow get, list: if exists(/databases/$(database)/documents/friendships/$(friendshipId));
+        allow create: if isValidId(messageId) &&
+                         isValidWorldMessage(incoming()) &&
+                         incoming().id == messageId &&
+                         exists(/databases/$(database)/documents/friendships/$(friendshipId));
+        allow update: if false;
+        allow delete: if isLion();
+      }
+    }
+
+    match /global_chat/{messageId} {
+      allow get, list: if true;
+      allow create: if isValidId(messageId) &&
+                       isValidGlobalChatMessage(incoming()) &&
+                       incoming().id == messageId;
+      allow update: if false;
+      allow delete: if isLion();
+    }
+
+    match /online_players/{userId} {
+      allow read, create, update, delete: if true;
+    }
+
+    match /user_purchases/{purchaseId} {
+      allow read: if isSignedIn() && (isLion() || ('email' in request.auth.token && (resource.data.email.lower() == request.auth.token.email.lower() || resource.data.email == request.auth.token.email)));
+      allow create: if isSignedIn() && isValidId(purchaseId) && isValidUserPurchase(incoming()) && (
+        isLion() ||
+        ('email' in request.auth.token && (incoming().email.lower() == request.auth.token.email.lower() || incoming().email == request.auth.token.email) && !('giftedBy' in incoming()))
+      );
+      allow update, delete: if isLion();
+    }
+  }
+}

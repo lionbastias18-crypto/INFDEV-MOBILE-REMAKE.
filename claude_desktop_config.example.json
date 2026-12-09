@@ -1,0 +1,20 @@
+{
+  "mcpServers": {
+    "remix-alpha-mobile": {
+      "command": "npx",
+      "args": ["tsx", "mcp-server.ts"],
+      "cwd": "/path/to/your/project",
+      "env": {
+        "MCP_AUTH_TOKEN": "REPLACE_WITH_YOUR_MCP_AUTH_TOKEN"
+      }
+    },
+    "remix-alpha-mobile-remote": {
+      "type": "http",
+      "url": "https://your-service.onrender.com/mcp",
+      "headers": {
+        "Authorization": "Bearer REPLACE_WITH_YOUR_MCP_AUTH_TOKEN"
+      }
+    }
+  }
+}
+

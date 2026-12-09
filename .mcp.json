@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "remix-alpha-mobile-local": {
+      "command": "npx",
+      "args": ["tsx", "mcp-server.ts"]
+    },
+    "remix-alpha-mobile-http": {
+      "type": "http",
+      "url": "https://remix-alpha.ai.studio.com/mcp"
+    }
+  }
+}

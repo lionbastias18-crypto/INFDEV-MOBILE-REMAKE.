@@ -1,0 +1,300 @@
+@import "tailwindcss";
+@import "@fortawesome/fontawesome-free/css/all.min.css";
+
+:root {
+  --sat: env(safe-area-inset-top, 0px);
+  --sar: env(safe-area-inset-right, 0px);
+  --sab: env(safe-area-inset-bottom, 0px);
+  --sal: env(safe-area-inset-left, 0px);
+  --tv-safe-x: 0px;
+  --tv-safe-y: 0px;
+  --tv-ui-scale: 1;
+  --ui-scale: 1;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    position: fixed;
+    inset: 0;
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    height: 100dvh;
+    overflow: hidden;
+    background-color: #09090b;
+    color: #ffffff;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+    touch-action: none;
+    overscroll-behavior: none;
+  }
+
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    outline: none !important;
+    border: none !important;
+    box-shadow: none !important;
+    -webkit-tap-highlight-color: transparent;
+  }
+}
+
+.minecraft-font {
+  font-family: "Courier New", Courier, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  letter-spacing: 0.02em;
+}
+
+.safe-area-inset {
+  padding-top: max(env(safe-area-inset-top, 0px), var(--tv-safe-y, 0px));
+  padding-right: max(env(safe-area-inset-right, 0px), var(--tv-safe-x, 0px));
+  padding-bottom: max(env(safe-area-inset-bottom, 0px), var(--tv-safe-y, 0px));
+  padding-left: max(env(safe-area-inset-left, 0px), var(--tv-safe-x, 0px));
+}
+
+.scrollbar-none::-webkit-scrollbar {
+  display: none;
+}
+.scrollbar-none {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* Auto-adapt base UI scale smoothly across mobile/tablet/TV screens */
+@media (max-height: 460px) and (orientation: landscape) {
+  html {
+    font-size: 13px;
+  }
+}
+
+@media (max-height: 380px) and (orientation: landscape) {
+  html {
+    font-size: 11.5px;
+  }
+}
+
+@media (max-width: 390px) and (orientation: portrait) {
+  html {
+    font-size: 13.5px;
+  }
+}
+
+@media (max-width: 340px) and (orientation: portrait) {
+  html {
+    font-size: 12px;
+  }
+}
+
+@media (min-width: 900px) and (min-height: 700px) {
+  html {
+    font-size: calc(16px * var(--tv-ui-scale, 1));
+  }
+}
+
+html[data-tv-mode="true"] {
+  font-size: calc(16.5px * var(--tv-ui-scale, 1));
+}
+
+/* Crisp PS4 / Gamepad focus ring readable from TV viewing distance */
+html[data-gamepad-active="true"] button:focus,
+html[data-gamepad-active="true"] input:focus,
+html[data-gamepad-active="true"] select:focus,
+html[data-gamepad-active="true"] a:focus {
+  outline: 3px solid #34d399 !important;
+  outline-offset: 2px;
+  box-shadow: 0 0 0 5px rgba(52, 211, 153, 0.35) !important;
+}
+
+/* Purple Neon + Transparent Black Surface Theme */
+.neon-panel {
+  background: rgba(4, 2, 10, 0.80);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1.5px solid rgba(168, 85, 247, 0.78);
+  box-shadow: 0 0 24px rgba(168, 85, 247, 0.30), inset 0 0 16px rgba(147, 51, 234, 0.14);
+}
+
+.neon-card {
+  background: rgba(0, 0, 0, 0.74);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border: 1.5px solid rgba(168, 85, 247, 0.72);
+  box-shadow: 0 0 16px rgba(168, 85, 247, 0.25), inset 0 1px 0 rgba(216, 180, 254, 0.12);
+}
+
+.neon-btn {
+  background: rgba(5, 3, 12, 0.78);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  border: 1.5px solid rgba(168, 85, 247, 0.78);
+  box-shadow: 0 0 14px rgba(168, 85, 247, 0.26), inset 0 1px 0 rgba(216, 180, 254, 0.18);
+  transition: transform 0.12s ease, box-shadow 0.18s ease, border-color 0.18s ease, background-color 0.18s ease;
+}
+
+.neon-btn:hover {
+  background: rgba(24, 10, 44, 0.86);
+  border-color: rgba(216, 180, 254, 0.95);
+  box-shadow: 0 0 22px rgba(192, 132, 252, 0.48), inset 0 1px 0 rgba(233, 213, 255, 0.28);
+}
+
+.neon-btn-strong {
+  background: linear-gradient(135deg, rgba(12, 4, 24, 0.88), rgba(59, 7, 100, 0.62));
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border: 2px solid rgba(192, 132, 252, 0.92);
+  box-shadow: 0 0 22px rgba(168, 85, 247, 0.45), inset 0 1px 0 rgba(243, 232, 255, 0.25);
+  transition: transform 0.12s ease, box-shadow 0.18s ease, border-color 0.18s ease;
+}
+
+.neon-btn-strong:hover {
+  border-color: #e9d5ff;
+  box-shadow: 0 0 28px rgba(192, 132, 252, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+}
+
+/* Minecraft Corner Splash Bounce */
+@keyframes splash-pulse-tilt {
+  0%, 100% {
+    transform: rotate(-14deg) scale(1);
+  }
+  50% {
+    transform: rotate(-14deg) scale(1.09);
+  }
+}
+.splash-bounce-tilt {
+  animation: splash-pulse-tilt 1.35s ease-in-out infinite;
+}
+
+/* Easter Egg #1: Spinning Cat */
+@keyframes cat-oiia-spin {
+  0% {
+    transform: perspective(600px) rotateY(0deg) translateY(0px) scale(1);
+  }
+  25% {
+    transform: perspective(600px) rotateY(90deg) translateY(-10px) scale(1.05);
+  }
+  50% {
+    transform: perspective(600px) rotateY(180deg) translateY(0px) scale(1);
+  }
+  75% {
+    transform: perspective(600px) rotateY(270deg) translateY(-10px) scale(1.05);
+  }
+  100% {
+    transform: perspective(600px) rotateY(360deg) translateY(0px) scale(1);
+  }
+}
+.cat-spin-normal {
+  animation: cat-oiia-spin 0.85s linear infinite;
+}
+.cat-spin-turbo {
+  animation: cat-oiia-spin 0.34s linear infinite;
+}
+
+@keyframes cat-ring-rotate {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+.cat-rainbow-ring {
+  animation: cat-ring-rotate 1.8s linear infinite;
+}
+
+/* Easter Egg #2: Crying Cat */
+@keyframes cat-sob-tremble {
+  0%, 100% {
+    transform: translateY(0px) scaleX(1) scaleY(1);
+  }
+  25% {
+    transform: translateY(2px) translateX(-1.5px) scaleX(1.02) scaleY(0.97);
+  }
+  50% {
+    transform: translateY(0px) translateX(1.5px) scaleX(0.99) scaleY(1.01);
+  }
+  75% {
+    transform: translateY(2.5px) translateX(-1px) scaleX(1.03) scaleY(0.96);
+  }
+}
+.cat-sob-shake {
+  animation: cat-sob-tremble 0.42s ease-in-out infinite;
+}
+
+@keyframes cat-tear-fall {
+  0% {
+    opacity: 0;
+    transform: translateY(0px) scale(0.8);
+  }
+  20% {
+    opacity: 1;
+    transform: translateY(8px) scale(1);
+  }
+  85% {
+    opacity: 0.95;
+    transform: translateY(48px) scale(0.95);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(60px) scale(0.5);
+  }
+}
+.cat-tear-drop-left {
+  animation: cat-tear-fall 0.85s ease-in infinite;
+}
+.cat-tear-drop-right {
+  animation: cat-tear-fall 0.85s ease-in 0.4s infinite;
+}
+
+@keyframes cat-puddle-ripple {
+  0%, 100% {
+    transform: translateX(-50%) scaleX(1);
+    opacity: 0.55;
+  }
+  50% {
+    transform: translateX(-50%) scaleX(1.12);
+    opacity: 0.85;
+  }
+}
+.cat-puddle-pulse {
+  animation: cat-puddle-ripple 1.2s ease-in-out infinite;
+}
+
+/* InfDev Mobile Static Sky-Blue Background & Block Build Animation */
+.infdev-static-bg {
+  background: linear-gradient(180deg, #b8e6fc 0%, #c8ecfe 55%, #d6f3ff 100%);
+}
+
+@keyframes infdev-block-drop {
+  0% {
+    opacity: 0;
+    transform: translateY(-48px) scale(0.75);
+  }
+  70% {
+    opacity: 1;
+    transform: translateY(4px) scale(1.03);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0px) scale(1);
+  }
+}
+
+.infdev-build-step-1 {
+  animation: infdev-block-drop 0.35s cubic-bezier(0.22, 1, 0.36, 1) 0.05s both;
+}
+.infdev-build-step-2 {
+  animation: infdev-block-drop 0.35s cubic-bezier(0.22, 1, 0.36, 1) 0.22s both;
+}
+.infdev-build-step-3 {
+  animation: infdev-block-drop 0.35s cubic-bezier(0.22, 1, 0.36, 1) 0.40s both;
+}
+.infdev-build-step-4 {
+  animation: infdev-block-drop 0.35s cubic-bezier(0.22, 1, 0.36, 1) 0.58s both;
+}
+.infdev-build-step-5 {
+  animation: infdev-block-drop 0.38s cubic-bezier(0.22, 1, 0.36, 1) 0.78s both;
+}
