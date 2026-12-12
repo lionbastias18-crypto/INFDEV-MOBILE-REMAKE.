@@ -8,13 +8,14 @@ import {
   MCP_PROTOCOL_SERVER_INFO,
 } from "./services/mcp/protocolServer";
 import {
-  getAuthorizationServerMetadata,
   handleOAuthAuthorizeGet,
   handleOAuthAuthorizePost,
   handleOAuthRegister,
   handleOAuthRevoke,
   handleOAuthToken,
-  isSelfOAuthEnabled,
+  handleWellKnownAuthorizationServer,
+  handleWellKnownOpenIdConfiguration,
+  handleWellKnownProtectedResource,
 } from "./services/mcp/oauthProvider";
 import { mcpSessions } from "./services/mcp/sessionManager";
 import { mcpRegistry } from "./services/mcp/toolRegistry";
@@ -46,13 +47,12 @@ import {
   getGeminiMaxRpm,
   getMcpAllowedEmail,
   getMcpPairingCode,
-  getOAuthProtectedResourceMetadata,
-  isAuth0Configured,
   isAuthorizedInternalOrMcpCaller,
   isGeminiGoogleAuthRequired,
   issueGameSession,
   requireGameSession,
   requireMcpAuth,
+  resolveMcpOAuthConfig,
   timingSafeEqualStrings,
   verifyBrowserSameOrigin,
   verifyFirebaseIdToken,
@@ -211,12 +211,14 @@ async function startServer() {
   // Render health check endpoint (no secrets exposed)
   app.get("/healthz", (_req, res) => {
     const summary = getPublicMcpDiscoverySummary();
+    const oauthCfg = resolveMcpOAuthConfig();
     res.status(200).json({
-      ok: true,
-      status: "healthy",
+      ok: oauthCfg.mode !== "invalid",
+      status: oauthCfg.mode === "invalid" ? "misconfigured" : "healthy",
       uptimeSec: Math.round(process.uptime()),
       toolsCount: summary.toolsCount,
-      oauthConfigured: Boolean(isAuth0Configured() || isSelfOAuthEnabled()),
+      oauthConfigured: oauthCfg.oauthConfigured,
+      oauthMode: oauthCfg.mode,
     });
   });
 
@@ -237,12 +239,7 @@ async function startServer() {
     return res.status(204).end();
   });
 
-  app.get("/.well-known/oauth-protected-resource", (req, res) => {
-    res.setHeader("Access-Control-Allow-Origin", "*");
-    res.setHeader("Content-Type", "application/json; charset=utf-8");
-    res.setHeader("Cache-Control", "public, max-age=3600");
-    return res.json(getOAuthProtectedResourceMetadata(req));
-  });
+  app.get("/.well-known/oauth-protected-resource", handleWellKnownProtectedResource);
 
   app.options("/.well-known/oauth-authorization-server", (_req, res) => {
     res.setHeader("Access-Control-Allow-Origin", "*");
@@ -251,19 +248,7 @@ async function startServer() {
     return res.status(204).end();
   });
 
-  app.get("/.well-known/oauth-authorization-server", (req, res) => {
-    res.setHeader("Access-Control-Allow-Origin", "*");
-    const domain = getAuth0Domain();
-    if (domain) {
-      return res.redirect(307, `https://${domain}/.well-known/oauth-authorization-server`);
-    }
-    if (!isSelfOAuthEnabled()) {
-      return res.status(404).json({ error: "OAuth authorization server not configured" });
-    }
-    res.setHeader("Content-Type", "application/json; charset=utf-8");
-    res.setHeader("Cache-Control", "public, max-age=3600");
-    return res.json(getAuthorizationServerMetadata(req));
-  });
+  app.get("/.well-known/oauth-authorization-server", handleWellKnownAuthorizationServer);
 
   app.options("/.well-known/openid-configuration", (_req, res) => {
     res.setHeader("Access-Control-Allow-Origin", "*");
@@ -272,17 +257,7 @@ async function startServer() {
     return res.status(204).end();
   });
 
-  app.get("/.well-known/openid-configuration", (req, res) => {
-    res.setHeader("Access-Control-Allow-Origin", "*");
-    const domain = getAuth0Domain();
-    if (domain) {
-      return res.redirect(307, `https://${domain}/.well-known/openid-configuration`);
-    }
-    if (isSelfOAuthEnabled()) {
-      return res.json(getAuthorizationServerMetadata(req));
-    }
-    return res.status(404).json({ error: "OAuth domain not configured" });
-  });
+  app.get("/.well-known/openid-configuration", handleWellKnownOpenIdConfiguration);
 
   // --- Self-Hosted OAuth 2.0 + PKCE + Dynamic Client Registration (for ChatGPT Custom Connectors) ---
   app.post("/oauth/register", handleOAuthRegister);
@@ -344,11 +319,22 @@ async function startServer() {
     }
 
     const summary = getPublicMcpDiscoverySummary();
-    const authInfo = isAuth0Configured()
-      ? { type: "oauth2_bearer", provider: "auth0", domain: getAuth0Domain(), metadata: "/.well-known/oauth-protected-resource" }
-      : isSelfOAuthEnabled()
-        ? { type: "oauth2_pkce_or_bearer", provider: "self_oauth", metadata: "/.well-known/oauth-protected-resource" }
-        : { type: "bearer_pre_shared" };
+    const oauthCfg = resolveMcpOAuthConfig();
+    const authInfo =
+      oauthCfg.mode === "self"
+        ? { type: "oauth2_pkce_or_bearer", provider: "self_oauth", mode: "self", metadata: "/.well-known/oauth-protected-resource" }
+        : oauthCfg.mode === "auth0"
+          ? { type: "oauth2_bearer", provider: "auth0", mode: "auth0", domain: getAuth0Domain(), metadata: "/.well-known/oauth-protected-resource" }
+          : oauthCfg.mode === "dual"
+            ? {
+                type: "oauth2_pkce_and_auth0",
+                provider: "dual",
+                mode: "dual",
+                primaryOAuth: "self_oauth",
+                auth0Domain: getAuth0Domain(),
+                metadata: "/.well-known/oauth-protected-resource",
+              }
+            : { type: "bearer_pre_shared", provider: "bearer", mode: oauthCfg.mode };
 
     return res.json({
       ...summary,
@@ -770,10 +756,12 @@ async function startServer() {
       return res.status(401).json({ ok: false, error: "Unauthorized" });
     }
     const summary = getPublicMcpDiscoverySummary();
+    const oauthCfg = resolveMcpOAuthConfig();
     return res.json({
       ...getBridgeTelemetry(),
       toolsCount: summary.toolsCount,
-      oauthConfigured: Boolean(isAuth0Configured() || isSelfOAuthEnabled()),
+      oauthConfigured: oauthCfg.oauthConfigured,
+      oauthMode: oauthCfg.mode,
     });
   });
 

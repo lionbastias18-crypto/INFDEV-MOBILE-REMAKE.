@@ -4,7 +4,7 @@ import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 import { mcpAudit } from "./mcp/auditAndConfirm";
-import { isSelfOAuthEnabled, verifySelfOAuthAccessToken } from "./mcp/oauthProvider";
+import { verifySelfOAuthAccessToken } from "./mcp/oauthProvider";
 import type { McpAuthContext, ToolScope } from "./mcp/types";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -29,7 +29,9 @@ export function getMcpAuthToken(): string {
 export function getAuth0Domain(): string {
   const raw = (process.env.AUTH0_DOMAIN || process.env.MCP_AUTH0_DOMAIN || "").trim();
   if (!raw) return "";
-  return raw.replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+  const cleaned = raw.replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+  if (!cleaned || /[\s/@?#\\]/.test(cleaned)) return "";
+  return cleaned;
 }
 
 export function getAuth0Audience(): string {
@@ -42,6 +44,193 @@ export function getAuth0ClientId(): string {
 
 export function isAuth0Configured(): boolean {
   return Boolean(getAuth0Domain());
+}
+
+export type McpOAuthProviderSetting = "auto" | "self" | "auth0" | "dual" | "bearer";
+export type ResolvedMcpOAuthMode =
+  | "self"
+  | "auth0"
+  | "dual"
+  | "bearer"
+  | "unconfigured"
+  | "invalid";
+
+export interface McpOAuthConfigStatus {
+  configuredSetting: string;
+  mode: ResolvedMcpOAuthMode;
+  selfOAuthEnabled: boolean;
+  auth0Enabled: boolean;
+  staticBearerEnabled: boolean;
+  oauthConfigured: boolean;
+  error?: string;
+}
+
+const VALID_MCP_OAUTH_PROVIDER_SETTINGS = new Set<string>([
+  "auto",
+  "self",
+  "auth0",
+  "dual",
+  "bearer",
+]);
+
+export function resolveMcpOAuthConfig(): McpOAuthConfigStatus {
+  const raw = (process.env.MCP_OAUTH_PROVIDER || "").trim().toLowerCase();
+  const setting = raw === "" ? "auto" : raw;
+
+  if (!VALID_MCP_OAUTH_PROVIDER_SETTINGS.has(setting)) {
+    return {
+      configuredSetting: raw,
+      mode: "invalid",
+      selfOAuthEnabled: false,
+      auth0Enabled: false,
+      staticBearerEnabled: false,
+      oauthConfigured: false,
+      error: `Invalid MCP_OAUTH_PROVIDER="${raw}". Allowed values: auto, self, auth0, dual, bearer.`,
+    };
+  }
+
+  const hasToken = Boolean(getMcpAuthToken());
+  const hasPairing = Boolean(getMcpPairingCode());
+  const hasSelfCreds = hasToken || hasPairing;
+  const hasAuth0 = Boolean(getAuth0Domain());
+
+  if (setting === "auto") {
+    // Self-hosted OAuth for ChatGPT takes precedence whenever MCP_AUTH_TOKEN or MCP_PAIRING_CODE
+    // is configured, ensuring setting AUTH0_DOMAIN never silently breaks ChatGPT PKCE + DCR.
+    if (hasSelfCreds) {
+      return {
+        configuredSetting: "auto",
+        mode: "self",
+        selfOAuthEnabled: true,
+        auth0Enabled: false,
+        staticBearerEnabled: hasToken,
+        oauthConfigured: true,
+      };
+    }
+    if (hasAuth0) {
+      return {
+        configuredSetting: "auto",
+        mode: "auth0",
+        selfOAuthEnabled: false,
+        auth0Enabled: true,
+        staticBearerEnabled: false,
+        oauthConfigured: true,
+      };
+    }
+    return {
+      configuredSetting: "auto",
+      mode: "unconfigured",
+      selfOAuthEnabled: false,
+      auth0Enabled: false,
+      staticBearerEnabled: false,
+      oauthConfigured: false,
+      error: "MCP authentication is not configured. Set MCP_AUTH_TOKEN, MCP_PAIRING_CODE, or AUTH0_DOMAIN.",
+    };
+  }
+
+  if (setting === "self") {
+    if (!hasSelfCreds) {
+      return {
+        configuredSetting: "self",
+        mode: "unconfigured",
+        selfOAuthEnabled: false,
+        auth0Enabled: false,
+        staticBearerEnabled: false,
+        oauthConfigured: false,
+        error: "MCP_OAUTH_PROVIDER=self requires MCP_AUTH_TOKEN or MCP_PAIRING_CODE.",
+      };
+    }
+    return {
+      configuredSetting: "self",
+      mode: "self",
+      selfOAuthEnabled: true,
+      auth0Enabled: false,
+      staticBearerEnabled: hasToken,
+      oauthConfigured: true,
+    };
+  }
+
+  if (setting === "auth0") {
+    if (!hasAuth0) {
+      return {
+        configuredSetting: "auth0",
+        mode: "unconfigured",
+        selfOAuthEnabled: false,
+        auth0Enabled: false,
+        staticBearerEnabled: false,
+        oauthConfigured: false,
+        error: "MCP_OAUTH_PROVIDER=auth0 requires AUTH0_DOMAIN.",
+      };
+    }
+    return {
+      configuredSetting: "auth0",
+      mode: "auth0",
+      selfOAuthEnabled: false,
+      auth0Enabled: true,
+      staticBearerEnabled: hasToken,
+      oauthConfigured: true,
+    };
+  }
+
+  if (setting === "dual") {
+    if (!hasSelfCreds || !hasAuth0) {
+      return {
+        configuredSetting: "dual",
+        mode: "unconfigured",
+        selfOAuthEnabled: false,
+        auth0Enabled: false,
+        staticBearerEnabled: false,
+        oauthConfigured: false,
+        error: "MCP_OAUTH_PROVIDER=dual requires both (MCP_AUTH_TOKEN or MCP_PAIRING_CODE) and AUTH0_DOMAIN.",
+      };
+    }
+    return {
+      configuredSetting: "dual",
+      mode: "dual",
+      selfOAuthEnabled: true,
+      auth0Enabled: true,
+      staticBearerEnabled: hasToken,
+      oauthConfigured: true,
+    };
+  }
+
+  // setting === "bearer"
+  if (!hasToken) {
+    return {
+      configuredSetting: "bearer",
+      mode: "unconfigured",
+      selfOAuthEnabled: false,
+      auth0Enabled: false,
+      staticBearerEnabled: false,
+      oauthConfigured: false,
+      error: "MCP_OAUTH_PROVIDER=bearer requires MCP_AUTH_TOKEN.",
+    };
+  }
+  return {
+    configuredSetting: "bearer",
+    mode: "bearer",
+    selfOAuthEnabled: false,
+    auth0Enabled: false,
+    staticBearerEnabled: true,
+    oauthConfigured: false,
+  };
+}
+
+export function getPublicBaseUrl(req: Request): string {
+  const rawProto = String((req.headers["x-forwarded-proto"] as string) || req.protocol || "https")
+    .split(",")[0]
+    .trim()
+    .toLowerCase();
+  const proto = rawProto === "http" ? "http" : "https";
+
+  const rawHost = String((req.headers["x-forwarded-host"] as string) || req.headers.host || "localhost:3000")
+    .split(",")[0]
+    .trim();
+  const safeHost = /^(\[[0-9a-fA-F:]+\]|[a-zA-Z0-9.-]+)(:\d{1,5})?$/.test(rawHost)
+    ? rawHost
+    : "localhost:3000";
+
+  return `${proto}://${safeHost}`;
 }
 
 export function getMcpPairingCode(): string {
@@ -340,11 +529,16 @@ interface Auth0JwkKey {
 }
 
 interface CachedAuth0Jwks {
+  domain: string;
   keys: Map<string, crypto.KeyObject | string>;
   expiresAt: number;
 }
 
 let cachedAuth0Jwks: CachedAuth0Jwks | null = null;
+
+export function clearAuth0JwksCacheForTests(): void {
+  cachedAuth0Jwks = null;
+}
 
 function convertJwkToPublicKey(jwk: Auth0JwkKey): crypto.KeyObject | string | null {
   try {
@@ -370,7 +564,13 @@ function convertJwkToPublicKey(jwk: Auth0JwkKey): crypto.KeyObject | string | nu
 }
 
 async function getAuth0PublicKeys(domain: string, forceRefresh = false): Promise<Map<string, crypto.KeyObject | string>> {
-  if (!forceRefresh && cachedAuth0Jwks && Date.now() < cachedAuth0Jwks.expiresAt && cachedAuth0Jwks.keys.size > 0) {
+  if (
+    !forceRefresh &&
+    cachedAuth0Jwks &&
+    cachedAuth0Jwks.domain === domain &&
+    Date.now() < cachedAuth0Jwks.expiresAt &&
+    cachedAuth0Jwks.keys.size > 0
+  ) {
     return cachedAuth0Jwks.keys;
   }
   const jwksUrl = `https://${domain}/.well-known/jwks.json`;
@@ -396,6 +596,7 @@ async function getAuth0PublicKeys(domain: string, forceRefresh = false): Promise
     const maxAgeMatch = /max-age=(\d+)/i.exec(cc);
     const maxAgeSec = maxAgeMatch ? Math.max(300, Math.min(86400, Number(maxAgeMatch[1]))) : 3600;
     cachedAuth0Jwks = {
+      domain,
       keys: keyMap,
       expiresAt: Date.now() + maxAgeSec * 1000,
     };
@@ -405,7 +606,10 @@ async function getAuth0PublicKeys(domain: string, forceRefresh = false): Promise
   }
 }
 
-export async function verifyAuth0JwtToken(token: string): Promise<VerifiedAuth0User | null> {
+export async function verifyAuth0JwtToken(
+  token: string,
+  expectedFallbackAudience?: string
+): Promise<VerifiedAuth0User | null> {
   const domain = getAuth0Domain();
   if (!domain || !token || typeof token !== "string") return null;
 
@@ -420,7 +624,7 @@ export async function verifyAuth0JwtToken(token: string): Promise<VerifiedAuth0U
       kid?: string;
       typ?: string;
     };
-    if (header.alg !== "RS256" || !header.kid) return null;
+    if (header.alg !== "RS256" || typeof header.kid !== "string" || !header.kid.trim()) return null;
 
     let keyMap = await getAuth0PublicKeys(domain);
     let key = keyMap.get(header.kid);
@@ -439,10 +643,18 @@ export async function verifyAuth0JwtToken(token: string): Promise<VerifiedAuth0U
     }
 
     const payload = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8")) as Record<string, any>;
+    // Never accept tokens minted by self-hosted INFDEV OAuth
+    if (payload.token_provider === "infdev_self_oauth") {
+      return null;
+    }
+
     const nowSec = Math.floor(Date.now() / 1000);
     const CLOCK_SKEW_SEC = 60;
 
-    if (typeof payload.exp !== "number" || payload.exp + CLOCK_SKEW_SEC <= nowSec) {
+    if (typeof payload.sub !== "string" || !payload.sub.trim()) {
+      return null;
+    }
+    if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp) || payload.exp + CLOCK_SKEW_SEC <= nowSec) {
       return null;
     }
     if (typeof payload.nbf === "number" && payload.nbf - CLOCK_SKEW_SEC > nowSec) {
@@ -459,14 +671,16 @@ export async function verifyAuth0JwtToken(token: string): Promise<VerifiedAuth0U
     }
 
     const configuredAudience = getAuth0Audience();
-    if (configuredAudience) {
-      const aud = payload.aud;
-      const matches = Array.isArray(aud)
-        ? aud.includes(configuredAudience)
-        : aud === configuredAudience;
-      if (!matches) {
-        return null;
-      }
+    const requiredAudience = configuredAudience || expectedFallbackAudience;
+    if (!requiredAudience) {
+      return null;
+    }
+    const aud = payload.aud;
+    const matchesAudience = Array.isArray(aud)
+      ? aud.includes(requiredAudience)
+      : aud === requiredAudience;
+    if (!matchesAudience) {
+      return null;
     }
 
     const allowedEmail = getMcpAllowedEmail();
@@ -492,21 +706,25 @@ export async function verifyAuth0JwtToken(token: string): Promise<VerifiedAuth0U
 }
 
 export function getOAuthProtectedResourceMetadata(req: Request): Record<string, any> {
+  const cfg = resolveMcpOAuthConfig();
   const domain = getAuth0Domain();
   const rawAudience = getAuth0Audience();
-  const proto = String((req.headers["x-forwarded-proto"] as string) || req.protocol || "https")
-    .split(",")[0]
-    .trim();
-  const host = String((req.headers["x-forwarded-host"] as string) || req.headers.host || "localhost:3000")
-    .split(",")[0]
-    .trim();
-  const baseUrl = `${proto}://${host}`;
-  const resourceUri = rawAudience || `${baseUrl}/mcp`;
-  const authServers = domain
-    ? [`https://${domain}/`]
-    : isSelfOAuthEnabled()
-      ? [baseUrl]
-      : [];
+  const baseUrl = getPublicBaseUrl(req);
+  const selfResourceUri = `${baseUrl}/mcp`;
+
+  let resourceUri = selfResourceUri;
+  let authServers: string[] = [];
+
+  if (cfg.mode === "self") {
+    resourceUri = selfResourceUri;
+    authServers = [baseUrl];
+  } else if (cfg.mode === "auth0" && domain) {
+    resourceUri = rawAudience || selfResourceUri;
+    authServers = [`https://${domain}/`];
+  } else if (cfg.mode === "dual" && domain) {
+    resourceUri = selfResourceUri;
+    authServers = [baseUrl, `https://${domain}/`];
+  }
 
   return {
     resource: resourceUri,
@@ -527,12 +745,25 @@ const ALL_MCP_SCOPES: ToolScope[] = [
   "game:command",
 ];
 
-function parseAuth0Scopes(scopeStr?: string): Set<ToolScope> {
-  if (!scopeStr || !scopeStr.trim()) {
+function parseAuth0Scopes(scopeStr?: string, permissions?: unknown): Set<ToolScope> {
+  const rawTokens: string[] = [];
+  if (typeof scopeStr === "string" && scopeStr.trim()) {
+    rawTokens.push(...scopeStr.trim().split(/\s+/));
+  }
+  if (Array.isArray(permissions)) {
+    for (const p of permissions) {
+      if (typeof p === "string" && p.trim()) {
+        rawTokens.push(p.trim());
+      }
+    }
+  }
+
+  if (rawTokens.length === 0) {
     return new Set<ToolScope>(["mcp:read", "mcp:write", "mcp:external", "game:command"]);
   }
+
   const allowed = new Set<ToolScope>();
-  for (const s of scopeStr.trim().split(/\s+/)) {
+  for (const s of rawTokens) {
     if ((ALL_MCP_SCOPES as string[]).includes(s)) {
       allowed.add(s as ToolScope);
     }
@@ -541,11 +772,18 @@ function parseAuth0Scopes(scopeStr?: string): Set<ToolScope> {
 }
 
 export async function resolveMcpAuthContext(req: Request): Promise<McpAuthContext | null> {
-  const configuredToken = getMcpAuthToken();
-  const auth0Domain = getAuth0Domain();
-  const provided = extractBearerToken(req);
+  const cfg = resolveMcpOAuthConfig();
+  if (cfg.mode === "unconfigured" || cfg.mode === "invalid") {
+    return null;
+  }
 
-  if (configuredToken && provided && timingSafeEqualStrings(provided, configuredToken)) {
+  const configuredToken = getMcpAuthToken();
+  const provided = extractBearerToken(req);
+  if (!provided) {
+    return null;
+  }
+
+  if (cfg.staticBearerEnabled && configuredToken && timingSafeEqualStrings(provided, configuredToken)) {
     return {
       authenticated: true,
       authMethod: "bearer_token",
@@ -554,8 +792,26 @@ export async function resolveMcpAuthContext(req: Request): Promise<McpAuthContex
     };
   }
 
-  if (auth0Domain && provided) {
-    const verifiedUser = await verifyAuth0JwtToken(provided);
+  const baseUrl = getPublicBaseUrl(req);
+
+  if (cfg.selfOAuthEnabled) {
+    const selfUser = verifySelfOAuthAccessToken(provided, {
+      expectedIssuer: baseUrl,
+      expectedAudience: `${baseUrl}/mcp`,
+    });
+    if (selfUser) {
+      return {
+        authenticated: true,
+        authMethod: "oauth_jwt",
+        subject: selfUser.sub,
+        clientId: selfUser.clientId,
+        scopes: selfUser.scopes,
+      };
+    }
+  }
+
+  if (cfg.auth0Enabled) {
+    const verifiedUser = await verifyAuth0JwtToken(provided, `${baseUrl}/mcp`);
     if (verifiedUser) {
       (req as any).auth0User = verifiedUser;
       return {
@@ -564,20 +820,7 @@ export async function resolveMcpAuthContext(req: Request): Promise<McpAuthContex
         subject: verifiedUser.sub || verifiedUser.email || "auth0_user",
         email: verifiedUser.email,
         clientId: verifiedUser.clientId,
-        scopes: parseAuth0Scopes(verifiedUser.scope),
-      };
-    }
-  }
-
-  if (provided && isSelfOAuthEnabled()) {
-    const selfUser = verifySelfOAuthAccessToken(provided);
-    if (selfUser) {
-      return {
-        authenticated: true,
-        authMethod: "oauth_jwt",
-        subject: selfUser.sub,
-        clientId: selfUser.clientId,
-        scopes: selfUser.scopes,
+        scopes: parseAuth0Scopes(verifiedUser.scope, verifiedUser.payload?.permissions),
       };
     }
   }
@@ -590,26 +833,25 @@ export async function requireMcpAuth(
   res: Response,
   options: { jsonRpcId?: string | number | null; isPost?: boolean } = {}
 ): Promise<boolean> {
-  const configuredToken = getMcpAuthToken();
-  const auth0Domain = getAuth0Domain();
-  const pairingCode = getMcpPairingCode();
+  const cfg = resolveMcpOAuthConfig();
   const ip = getClientIp(req);
 
-  // If no auth mechanism is configured, fail closed
-  if (!configuredToken && !auth0Domain && !pairingCode) {
+  // If no auth mechanism is configured or MCP_OAUTH_PROVIDER is invalid, fail closed
+  if (cfg.mode === "unconfigured" || cfg.mode === "invalid") {
+    const errMsg = cfg.error || "MCP authentication is not configured on the server.";
     if (options.isPost) {
       res.status(503).json({
         jsonrpc: "2.0",
         id: options.jsonRpcId ?? null,
         error: {
           code: -32001,
-          message: "MCP authentication is not configured on the server. Set MCP_AUTH_TOKEN or AUTH0_DOMAIN.",
+          message: errMsg,
         },
       });
     } else {
       res.status(503).json({
         ok: false,
-        error: "MCP authentication is not configured on the server. Set MCP_AUTH_TOKEN or AUTH0_DOMAIN.",
+        error: errMsg,
       });
     }
     return false;
@@ -639,8 +881,7 @@ export async function requireMcpAuth(
     return false;
   }
 
-  const hasOAuth = Boolean(auth0Domain || isSelfOAuthEnabled());
-  const authChallenge = hasOAuth
+  const authChallenge = cfg.oauthConfigured
     ? `Bearer realm="INFDEV-MCP", error="invalid_token", error_description="Valid Bearer token or OAuth 2.0 JWT required", resource_metadata="/.well-known/oauth-protected-resource"`
     : `Bearer realm="INFDEV-MCP", error="invalid_token", error_description="Valid Bearer MCP_AUTH_TOKEN required"`;
   res.setHeader("WWW-Authenticate", authChallenge);
@@ -659,13 +900,14 @@ export async function requireMcpAuth(
     res.status(401).json({
       ok: false,
       error: "Unauthorized: valid Bearer token or OAuth 2.0 JWT required.",
-      resource_metadata: "/.well-known/oauth-protected-resource",
+      ...(cfg.oauthConfigured ? { resource_metadata: "/.well-known/oauth-protected-resource" } : {}),
     });
   }
   return false;
 }
 
 export async function isAuthorizedInternalOrMcpCaller(req: Request): Promise<boolean> {
+  if (resolveMcpOAuthConfig().mode === "invalid") return false;
   const ctx = await resolveMcpAuthContext(req);
   if (ctx) return true;
   if (!getMcpAuthToken() && !isProductionRuntime() && isDirectLoopbackRequest(req)) {

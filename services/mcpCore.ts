@@ -14,6 +14,7 @@ import {
 import { mcpSessionMemory, SessionMemorySnapshot } from "./mcpSessionMemory";
 import { autonomousCoordinator } from "./autonomousCoordinator";
 import { autonomousMemory } from "./autonomousMemory";
+import { resolveMcpOAuthConfig } from "./serverSecurity";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -2951,7 +2952,8 @@ export async function handleMcpRequest(req: JsonRpcRequest): Promise<JsonRpcResp
           fetchBridgeTelemetry(),
         ]);
         const mem = process.memoryUsage();
-        return toolSuccessResponse(id, {
+          const oauthCfg = resolveMcpOAuthConfig();
+          return toolSuccessResponse(id, {
           ok: true,
           timestamp: Date.now(),
           server: {
@@ -2965,7 +2967,10 @@ export async function handleMcpRequest(req: JsonRpcRequest): Promise<JsonRpcResp
             isRender: Boolean(process.env.RENDER || process.env.RENDER_EXTERNAL_URL),
           },
           securityAndAuth: {
-            oauthConfigured: Boolean(process.env.AUTH0_DOMAIN && process.env.AUTH0_AUDIENCE),
+            oauthConfigured: oauthCfg.oauthConfigured,
+            oauthMode: oauthCfg.mode,
+            selfOAuthEnabled: oauthCfg.selfOAuthEnabled,
+            auth0Enabled: oauthCfg.auth0Enabled,
             bearerTokenConfigured: Boolean(process.env.MCP_AUTH_TOKEN?.trim()),
             geminiConfigured: Boolean(process.env.GEMINI_API_KEY || process.env.API_KEY),
           },

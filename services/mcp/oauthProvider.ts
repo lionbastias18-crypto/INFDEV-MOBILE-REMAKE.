@@ -6,6 +6,9 @@ import {
   getClientIp,
   getMcpAuthToken,
   getMcpPairingCode,
+  getOAuthProtectedResourceMetadata,
+  getPublicBaseUrl,
+  resolveMcpOAuthConfig,
   timingSafeEqualStrings,
 } from "../serverSecurity";
 import { ToolScope } from "./types";
@@ -77,8 +80,7 @@ function getOAuthSigningSecret(): string {
 }
 
 export function isSelfOAuthEnabled(): boolean {
-  if (getAuth0Domain()) return false;
-  return Boolean(getMcpAuthToken() || getMcpPairingCode());
+  return resolveMcpOAuthConfig().selfOAuthEnabled;
 }
 
 function escapeHtml(input: string): string {
@@ -90,14 +92,8 @@ function escapeHtml(input: string): string {
     .replace(/'/g, "&#39;");
 }
 
-function getBaseUrl(req: Request): string {
-  const proto = String((req.headers["x-forwarded-proto"] as string) || req.protocol || "https")
-    .split(",")[0]
-    .trim();
-  const host = String((req.headers["x-forwarded-host"] as string) || req.headers.host || "localhost:3000")
-    .split(",")[0]
-    .trim();
-  return `${proto}://${host}`;
+function isValidPkceChallenge(challenge: string): boolean {
+  return /^[A-Za-z0-9_-]{43,128}$/.test(challenge);
 }
 
 function isAllowedRedirectUri(rawUri: string): boolean {
@@ -145,6 +141,7 @@ function issueAccessToken(options: {
   const headerB64 = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" }), "utf8").toString("base64url");
   const payloadB64 = Buffer.from(
     JSON.stringify({
+      token_provider: "infdev_self_oauth",
       iss: options.issuer,
       aud: options.audience,
       sub: options.subject,
@@ -164,7 +161,10 @@ function issueAccessToken(options: {
   };
 }
 
-export function verifySelfOAuthAccessToken(token: string): VerifiedSelfOAuthToken | null {
+export function verifySelfOAuthAccessToken(
+  token: string,
+  options?: { expectedIssuer?: string; expectedAudience?: string }
+): VerifiedSelfOAuthToken | null {
   if (!token || typeof token !== "string") return null;
   const parts = token.split(".");
   if (parts.length !== 3) return null;
@@ -175,18 +175,31 @@ export function verifySelfOAuthAccessToken(token: string): VerifiedSelfOAuthToke
   if (!timingSafeEqualStrings(sigB64, expectedSig)) return null;
 
   try {
-    const header = JSON.parse(Buffer.from(headerB64, "base64url").toString("utf8")) as { alg?: string };
-    if (header.alg !== "HS256") return null;
+    const header = JSON.parse(Buffer.from(headerB64, "base64url").toString("utf8")) as {
+      alg?: string;
+      typ?: string;
+    };
+    if (header.alg !== "HS256" || header.typ !== "JWT") return null;
     const payload = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8")) as Record<string, any>;
+    if (payload.token_provider !== "infdev_self_oauth") return null;
+    if (typeof payload.iss !== "string" || !payload.iss.trim()) return null;
+    if (typeof payload.aud !== "string" || !payload.aud.trim()) return null;
+    if (options?.expectedIssuer && payload.iss !== options.expectedIssuer) return null;
+    if (options?.expectedAudience && payload.aud !== options.expectedAudience) return null;
+    if (typeof payload.sub !== "string" || !payload.sub.trim()) return null;
+    if (typeof payload.jti !== "string" || !payload.jti.trim()) return null;
+
     const nowSec = Math.floor(Date.now() / 1000);
-    if (typeof payload.exp !== "number" || payload.exp <= nowSec) return null;
-    if (typeof payload.jti === "string" && revokedJtis.has(payload.jti)) return null;
+    if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp) || payload.exp <= nowSec) return null;
+    if (typeof payload.iat !== "number" || !Number.isFinite(payload.iat) || payload.iat > nowSec + 60) return null;
+    if (revokedJtis.has(payload.jti)) return null;
+
     const scopes = new Set<ToolScope>(parseScopes(typeof payload.scope === "string" ? payload.scope : undefined));
     return {
-      sub: String(payload.sub || "mcp_oauth_user"),
+      sub: payload.sub,
       clientId: String(payload.client_id || "unknown"),
       scopes,
-      jti: String(payload.jti || ""),
+      jti: payload.jti,
       exp: payload.exp,
     };
   } catch {
@@ -194,8 +207,11 @@ export function verifySelfOAuthAccessToken(token: string): VerifiedSelfOAuthToke
   }
 }
 
-export function revokeAccessToken(token: string): boolean {
-  const verified = verifySelfOAuthAccessToken(token);
+export function revokeAccessToken(
+  token: string,
+  options?: { expectedIssuer?: string; expectedAudience?: string }
+): boolean {
+  const verified = verifySelfOAuthAccessToken(token, options);
   if (!verified || !verified.jti) return false;
   if (revokedJtis.size >= MAX_REVOKED_JTIS) {
     const oldest = revokedJtis.keys().next().value;
@@ -206,7 +222,7 @@ export function revokeAccessToken(token: string): boolean {
 }
 
 export function getAuthorizationServerMetadata(req: Request) {
-  const baseUrl = getBaseUrl(req);
+  const baseUrl = getPublicBaseUrl(req);
   return {
     issuer: baseUrl,
     authorization_endpoint: `${baseUrl}/oauth/authorize`,
@@ -220,6 +236,51 @@ export function getAuthorizationServerMetadata(req: Request) {
     code_challenge_methods_supported: ["S256"],
     service_documentation: `${baseUrl}/mcp`,
   };
+}
+
+export function handleWellKnownProtectedResource(req: Request, res: Response) {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  const cfg = resolveMcpOAuthConfig();
+  if (!cfg.oauthConfigured) {
+    return res.status(404).json({ error: "OAuth protected resource metadata not configured" });
+  }
+  res.setHeader("Content-Type", "application/json; charset=utf-8");
+  res.setHeader("Cache-Control", "public, max-age=3600");
+  return res.json(getOAuthProtectedResourceMetadata(req));
+}
+
+export function handleWellKnownAuthorizationServer(req: Request, res: Response) {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  const cfg = resolveMcpOAuthConfig();
+  if (cfg.selfOAuthEnabled) {
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.setHeader("Cache-Control", "public, max-age=3600");
+    return res.json(getAuthorizationServerMetadata(req));
+  }
+  if (cfg.auth0Enabled) {
+    const domain = getAuth0Domain();
+    if (domain) {
+      return res.redirect(307, `https://${domain}/.well-known/oauth-authorization-server`);
+    }
+  }
+  return res.status(404).json({ error: "OAuth authorization server not configured" });
+}
+
+export function handleWellKnownOpenIdConfiguration(req: Request, res: Response) {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  const cfg = resolveMcpOAuthConfig();
+  if (cfg.selfOAuthEnabled) {
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.setHeader("Cache-Control", "public, max-age=3600");
+    return res.json(getAuthorizationServerMetadata(req));
+  }
+  if (cfg.auth0Enabled) {
+    const domain = getAuth0Domain();
+    if (domain) {
+      return res.redirect(307, `https://${domain}/.well-known/openid-configuration`);
+    }
+  }
+  return res.status(404).json({ error: "OAuth OpenID configuration not configured" });
 }
 
 function createCsrfToken(clientId: string, state: string): string {
@@ -336,6 +397,10 @@ export function handleOAuthAuthorizeGet(req: Request, res: Response) {
   const codeChallengeMethod = String(req.query.code_challenge_method || "S256").trim();
   const scopeList = parseScopes(typeof req.query.scope === "string" ? req.query.scope : undefined);
 
+  if (state.length > 512) {
+    return res.status(400).send("Authorization state exceeds maximum length.");
+  }
+
   const client = registeredClients.get(clientId);
   if (!client || !client.redirectUris.includes(redirectUri)) {
     return res.status(400).send("Unknown client_id or unregistered redirect_uri.");
@@ -343,7 +408,7 @@ export function handleOAuthAuthorizeGet(req: Request, res: Response) {
   if (responseType !== "code") {
     return res.status(400).send("Unsupported response_type; expected 'code'.");
   }
-  if (!codeChallenge || codeChallengeMethod !== "S256") {
+  if (!isValidPkceChallenge(codeChallenge) || codeChallengeMethod !== "S256") {
     return res.status(400).send("PKCE S256 code_challenge is required.");
   }
 
@@ -409,14 +474,14 @@ export function handleOAuthAuthorizePost(req: Request, res: Response) {
   const codeChallenge = String(body.code_challenge || "").trim();
   const csrfToken = String(body.csrf_token || "").trim();
   const accessSecret = String(body.access_secret || "").trim();
-  const scopeStr = parseScopes(typeof body.scope === "string" ? body.scope : undefined).join(" ");
+  const requestedScopes = parseScopes(typeof body.scope === "string" ? body.scope : undefined);
 
   if (!verifyCsrfToken(csrfToken, clientId, state)) {
     return res.status(403).send("Invalid or expired authorization form token.");
   }
 
   const client = registeredClients.get(clientId);
-  if (!client || !client.redirectUris.includes(redirectUri) || !codeChallenge) {
+  if (!client || !client.redirectUris.includes(redirectUri) || !isValidPkceChallenge(codeChallenge)) {
     return res.status(400).send("Invalid OAuth authorization request.");
   }
 
@@ -429,6 +494,12 @@ export function handleOAuthAuthorizePost(req: Request, res: Response) {
     return res.status(401).send("Invalid server access token or pairing code.");
   }
 
+  // Pairing-code users never receive mcp:admin even if requested in the form payload
+  const grantedScopes = isTokenValid
+    ? requestedScopes
+    : requestedScopes.filter((s) => s !== "mcp:admin");
+  const effectiveScopeStr = (grantedScopes.length > 0 ? grantedScopes : (["mcp:read"] as ToolScope[])).join(" ");
+
   pruneMaps();
   const code = `ac_${crypto.randomBytes(24).toString("hex")}`;
   authCodes.set(code, {
@@ -436,7 +507,7 @@ export function handleOAuthAuthorizePost(req: Request, res: Response) {
     clientId,
     redirectUri,
     codeChallenge,
-    scope: scopeStr,
+    scope: effectiveScopeStr,
     subject: isTokenValid ? "oauth_admin_owner" : "oauth_paired_user",
     expiresAt: Date.now() + AUTH_CODE_TTL_MS,
   });
@@ -461,7 +532,7 @@ export function handleOAuthToken(req: Request, res: Response) {
   pruneMaps();
   const body = req.body && typeof req.body === "object" ? req.body : {};
   const grantType = String(body.grant_type || "").trim();
-  const baseUrl = getBaseUrl(req);
+  const baseUrl = getPublicBaseUrl(req);
   const audience = `${baseUrl}/mcp`;
 
   if (grantType === "authorization_code") {
@@ -516,6 +587,9 @@ export function handleOAuthToken(req: Request, res: Response) {
   if (grantType === "refresh_token") {
     const rawRefresh = String(body.refresh_token || "").trim();
     const clientId = String(body.client_id || "").trim();
+    if (!rawRefresh) {
+      return res.status(400).json({ error: "invalid_request", error_description: "refresh_token is required" });
+    }
     const refreshHash = crypto.createHash("sha256").update(rawRefresh).digest("hex");
     const rec = refreshTokens.get(refreshHash);
     refreshTokens.delete(refreshHash); // rotate
@@ -557,12 +631,20 @@ export function handleOAuthToken(req: Request, res: Response) {
 }
 
 export function handleOAuthRevoke(req: Request, res: Response) {
+  if (!isSelfOAuthEnabled()) {
+    return res.status(503).json({ error: "server_unavailable" });
+  }
   const token = String(req.body?.token || "").trim();
+  const baseUrl = getPublicBaseUrl(req);
   if (token) {
-    revokeAccessToken(token);
+    revokeAccessToken(token, {
+      expectedIssuer: baseUrl,
+      expectedAudience: `${baseUrl}/mcp`,
+    });
     const hash = crypto.createHash("sha256").update(token).digest("hex");
     refreshTokens.delete(hash);
   }
+  res.setHeader("Cache-Control", "no-store");
   return res.status(200).json({ revoked: true });
 }
 
@@ -575,4 +657,11 @@ export function registerOAuthClientForTests(clientId: string, redirectUri: strin
     tokenEndpointAuthMethod: "none",
     createdAt: Date.now(),
   });
+}
+
+export function resetSelfOAuthStateForTests(): void {
+  registeredClients.clear();
+  authCodes.clear();
+  refreshTokens.clear();
+  revokedJtis.clear();
 }

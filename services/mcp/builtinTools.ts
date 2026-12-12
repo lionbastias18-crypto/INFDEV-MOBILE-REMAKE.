@@ -2,7 +2,7 @@ import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 import { getBridgeStatus, getBridgeTelemetry } from "../mcpBridge";
-import { getAuth0Audience, getAuth0Domain, getMcpAuthToken } from "../serverSecurity";
+import { getAuth0Audience, resolveMcpOAuthConfig } from "../serverSecurity";
 import { mcpAudit } from "./auditAndConfirm";
 import { infdevExtensions } from "./extensibility";
 import {
@@ -11,7 +11,6 @@ import {
   normalizeHtmlDocument,
   safeOutboundFetch,
 } from "./externalIntegrations";
-import { isSelfOAuthEnabled } from "./oauthProvider";
 import { mcpSessions } from "./sessionManager";
 import { mcpRegistry } from "./toolRegistry";
 import {
@@ -186,6 +185,7 @@ export function createBuiltinMcpTools(): McpToolDefinition[] {
         const issues = mcpRegistry.detectCompatibilityIssues();
         const mem = getAndroidMemoryHint();
         const bridge = getBridgeStatus();
+        const oauthCfg = resolveMcpOAuthConfig();
         return {
           ok: true,
           summaryText: issues.length === 0 ? "All MCP compatibility checks passed" : `Detected ${issues.length} compatibility issue(s)`,
@@ -198,9 +198,11 @@ export function createBuiltinMcpTools(): McpToolDefinition[] {
               streamableHttp: true,
               sseTransport: true,
               stdioTransport: true,
-              oauthProtectedResourceMetadata: true,
-              selfHostedOAuthPkce: isSelfOAuthEnabled(),
-              auth0OAuthJwt: Boolean(getAuth0Domain()),
+              oauthProtectedResourceMetadata: oauthCfg.oauthConfigured,
+              oauthMode: oauthCfg.mode,
+              selfHostedOAuthPkce: oauthCfg.selfOAuthEnabled,
+              auth0OAuthJwt: oauthCfg.auth0Enabled,
+              staticBearerEnabled: oauthCfg.staticBearerEnabled,
               structuredContent: true,
               toolAnnotations: true,
             },
@@ -236,6 +238,7 @@ export function createBuiltinMcpTools(): McpToolDefinition[] {
         const auditStats = mcpAudit.getAuditStats();
         const searchProvider = getConfiguredSearchProvider();
         const allowlist = getHttpAllowlist();
+        const oauthCfg = resolveMcpOAuthConfig();
 
         return {
           ok: true,
@@ -251,13 +254,10 @@ export function createBuiltinMcpTools(): McpToolDefinition[] {
               googleSearchProvider: searchProvider,
               httpAllowlistMode: allowlist.length > 0 ? "restricted_allowlist" : "public_ssrf_guarded",
               geminiConfigured: Boolean(process.env.GEMINI_API_KEY || process.env.API_KEY),
-              oauthMode: getAuth0Domain()
-                ? "auth0"
-                : isSelfOAuthEnabled()
-                  ? "self_oauth_pkce"
-                  : getMcpAuthToken()
-                    ? "bearer_only"
-                    : "unconfigured",
+              oauthMode: oauthCfg.mode,
+              selfOAuthEnabled: oauthCfg.selfOAuthEnabled,
+              auth0Enabled: oauthCfg.auth0Enabled,
+              staticBearerEnabled: oauthCfg.staticBearerEnabled,
               auth0AudienceConfigured: Boolean(getAuth0Audience()),
             },
             gameBridge: {

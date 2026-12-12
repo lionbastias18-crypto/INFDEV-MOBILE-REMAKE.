@@ -87,10 +87,11 @@ Configura las variables en el panel **Secrets** o en **Render Dashboard** (nunca
 
 | Variable | Uso | Obligatoria |
 |---|---|---|
+| `MCP_OAUTH_PROVIDER` | Modo de autenticación MCP: `auto` (por defecto), `self` (recomendado para ChatGPT), `auth0`, `dual` o `bearer`. | Recomendada (`self` para ChatGPT) |
 | `MCP_AUTH_TOKEN` | Token secreto maestro para Bearer estático y aprobación en `/oauth/authorize`. | Recomendada (o Auth0 / `MCP_PAIRING_CODE`) |
 | `MCP_OAUTH_SECRET` | Clave HMAC-SHA256 para firmar tokens OAuth propios entre reinicios. | Muy recomendada en producción |
 | `MCP_PAIRING_CODE` | Código opcional para emparejar el juego web y autorizar accesos `oauth_paired_user`. | Opcional |
-| `AUTH0_DOMAIN` | Dominio Auth0 (ej. `tenant.us.auth0.com`) si prefieres delegar OAuth 2.0 RS256 a Auth0. | Opcional |
+| `AUTH0_DOMAIN` | Dominio Auth0 (ej. `tenant.us.auth0.com`) si usas Auth0 (`auth0` o `dual`). No desactiva OAuth propio en `auto` ni `self`. | Opcional |
 | `AUTH0_AUDIENCE` | Audience configurada en la API de Auth0. | Si usas `AUTH0_DOMAIN` |
 | `GOOGLE_CSE_API_KEY` | API Key de Google Custom Search JSON API para `google_search`. | Para `google_search` con Google CSE |
 | `GOOGLE_CSE_CX` | ID del motor de búsqueda programable (`cx`) de Google. | Junto a `GOOGLE_CSE_API_KEY` |
@@ -103,18 +104,20 @@ Configura las variables en el panel **Secrets** o en **Render Dashboard** (nunca
 
 ---
 
-## 4. Autenticación Soportada
+## 4. Autenticación Soportada (`MCP_OAUTH_PROVIDER`)
 
-INFDEV MCP falla de manera cerrada (`HTTP 503`) si no existe ningún método de autenticación configurado (`MCP_AUTH_TOKEN`, `MCP_PAIRING_CODE` o `AUTH0_DOMAIN`).
+INFDEV MCP falla de manera cerrada (`HTTP 503`) si `MCP_OAUTH_PROVIDER` tiene un valor inválido o si no existen credenciales para el modo activo. Todos los emisores, audiences, firmas y tokens están estrictamente aislados entre proveedores.
 
-1. **OAuth 2.0 + PKCE `S256` + DCR autoalojado (Ideal para ChatGPT)**:
-   - Activo automáticamente cuando no está definido `AUTH0_DOMAIN` y sí existe `MCP_AUTH_TOKEN` o `MCP_PAIRING_CODE`.
+1. **`self` — OAuth 2.0 + PKCE `S256` + DCR autoalojado (Recomendado para ChatGPT)**:
+   - Activo con `MCP_OAUTH_PROVIDER=self` (y también seleccionado por `auto` siempre que exista `MCP_AUTH_TOKEN` o `MCP_PAIRING_CODE`, incluso si `AUTH0_DOMAIN` está presente).
    - Expone descubrimiento `/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`, `POST /oauth/register`, `GET/POST /oauth/authorize`, `POST /oauth/token` y `POST /oauth/revoke`.
-   - Permite a ChatGPT registrarse automáticamente y obtener tokens JWT con `refresh_token` rotatorio tras aprobar con `MCP_AUTH_TOKEN` (acceso administrador/completo) o `MCP_PAIRING_CODE` (usuario emparejado).
-2. **Bearer Estático (`Authorization: Bearer <MCP_AUTH_TOKEN>`)**:
-   - Ideal para clientes CLI, Claude Desktop, scripts internos o pruebas.
-3. **Auth0 OAuth 2.0 RS256 JWT**:
-   - Activo cuando se configuran `AUTH0_DOMAIN` y `AUTH0_AUDIENCE`; verifica tokens con JWKS y aplica redirecciones de descubrimiento `/.well-known/*`.
+   - Permite a ChatGPT registrarse automáticamente y obtener tokens JWT propios (`HS256`, `token_provider: "infdev_self_oauth"`) con `refresh_token` rotatorio tras aprobar con `MCP_AUTH_TOKEN` o `MCP_PAIRING_CODE` (nunca concede `mcp:admin` por defecto).
+2. **`auth0` — Auth0 OAuth 2.0 RS256 JWT**:
+   - Activo con `MCP_OAUTH_PROVIDER=auth0` (o `auto` cuando solo existe `AUTH0_DOMAIN`); valida RS256 vía JWKS, emisor `https://<AUTH0_DOMAIN>/` y audience estricta, y redirige `/.well-known/oauth-authorization-server` a Auth0.
+3. **`dual` — OAuth propio + Auth0 separados**:
+   - Activo con `MCP_OAUTH_PROVIDER=dual` (requiere credenciales propias y `AUTH0_DOMAIN`); mantiene `/.well-known/*` y `/oauth/*` para ChatGPT y valida independientemente tokens propios (HS256) o de Auth0 (RS256) sin mezclar claves ni audiences.
+4. **`bearer` — Bearer Estático (`Authorization: Bearer <MCP_AUTH_TOKEN>`)**:
+   - Activo con `MCP_OAUTH_PROVIDER=bearer`; desactiva descubrimiento y endpoints `/oauth/*`, aceptando únicamente el token precompartido para clientes CLI/scripts.
 
 ---
 
@@ -124,12 +127,13 @@ ChatGPT exige un servidor accesible por **HTTPS público** (por ejemplo tu despl
 
 ### Paso 1: Prepara las variables en tu servidor (Render)
 En el panel de Render (`Environment` -> `Environment Variables`), define como mínimo:
-1. `MCP_AUTH_TOKEN`: una cadena aleatoria larga (32+ caracteres).
-2. `MCP_OAUTH_SECRET`: otra cadena aleatoria distinta (para que los tokens de ChatGPT sigan siendo válidos aunque Render reinicie el contenedor).
-3. *(Opcional para búsquedas web)* `GOOGLE_CSE_API_KEY` + `GOOGLE_CSE_CX` o `SERPER_API_KEY`.
-4. *(Opcional si quieres restringir dominios salientes)* `MCP_HTTP_ALLOWLIST`.
+1. `MCP_OAUTH_PROVIDER`: `self` (garantiza que ChatGPT siempre use OAuth 2.0 PKCE + DCR propio).
+2. `MCP_AUTH_TOKEN`: una cadena aleatoria larga (32+ caracteres).
+3. `MCP_OAUTH_SECRET`: otra cadena aleatoria distinta (para que los tokens de ChatGPT sigan siendo válidos aunque Render reinicie el contenedor).
+4. *(Opcional para búsquedas web)* `GOOGLE_CSE_API_KEY` + `GOOGLE_CSE_CX` o `SERPER_API_KEY`.
+5. *(Opcional si quieres restringir dominios salientes)* `MCP_HTTP_ALLOWLIST`.
 
-Despliega o reinicia el servicio y verifica `https://TU-SERVICIO.onrender.com/healthz` -> debe responder `{"ok":true,"status":"healthy",...,"oauthConfigured":true}`.
+Despliega o reinicia el servicio y verifica `https://TU-SERVICIO.onrender.com/healthz` -> debe responder `{"ok":true,"status":"healthy",...,"oauthConfigured":true,"oauthMode":"self"}`.
 
 ### Paso 2: Añade el Conector en ChatGPT
 1. Abre **ChatGPT** y ve a **Configuración (Settings) → Aplicaciones y Conectores (Apps & Connectors)**.

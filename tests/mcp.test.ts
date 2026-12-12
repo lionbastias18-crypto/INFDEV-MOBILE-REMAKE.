@@ -18,6 +18,10 @@ import {
   handleOAuthRegister,
   handleOAuthRevoke,
   handleOAuthToken,
+  handleWellKnownAuthorizationServer,
+  handleWellKnownOpenIdConfiguration,
+  handleWellKnownProtectedResource,
+  resetSelfOAuthStateForTests,
 } from "../services/mcp/oauthProvider";
 import {
   getPublicMcpDiscoverySummary,
@@ -28,8 +32,10 @@ import { mcpSessions } from "../services/mcp/sessionManager";
 import { mcpRegistry } from "../services/mcp/toolRegistry";
 import type { JsonRpcNotification, McpAuthContext, ToolScope } from "../services/mcp/types";
 import {
+  clearAuth0JwksCacheForTests,
   getOAuthProtectedResourceMetadata,
   requireMcpAuth,
+  resolveMcpOAuthConfig,
 } from "../services/serverSecurity";
 
 function makeAuth(scopes: ToolScope[], subject = "test_user"): McpAuthContext {
@@ -41,9 +47,147 @@ function makeAuth(scopes: ToolScope[], subject = "test_user"): McpAuthContext {
   };
 }
 
+function buildOAuthTestApp() {
+  const app = express();
+  app.use(express.json());
+  app.use(express.urlencoded({ extended: false }));
+
+  app.get("/.well-known/oauth-protected-resource", handleWellKnownProtectedResource);
+  app.get("/.well-known/oauth-authorization-server", handleWellKnownAuthorizationServer);
+  app.get("/.well-known/openid-configuration", handleWellKnownOpenIdConfiguration);
+  app.post("/oauth/register", handleOAuthRegister);
+  app.get("/oauth/authorize", handleOAuthAuthorizeGet);
+  app.post("/oauth/authorize", handleOAuthAuthorizePost);
+  app.post("/oauth/token", handleOAuthToken);
+  app.post("/oauth/revoke", handleOAuthRevoke);
+
+  app.post("/mcp", async (req, res) => {
+    if (!(await requireMcpAuth(req, res, { isPost: true, jsonRpcId: req.body?.id ?? null }))) return;
+    const authCtx = (req as any).mcpAuthContext as McpAuthContext;
+    const headerSid = typeof req.headers["mcp-session-id"] === "string" ? req.headers["mcp-session-id"].trim() : "";
+    if (headerSid && req.body?.method !== "initialize") {
+      const owned = mcpSessions.getOwnedSession(headerSid, authCtx);
+      if (owned.forbidden) return res.status(403).json({ error: "Forbidden session" });
+      if (!owned.session) return res.status(404).json({ error: "Session not found" });
+    }
+    const outcome = await handleMcpJsonRpc(req.body, {
+      sessionId: headerSid || undefined,
+      transport: "streamable-http",
+      auth: authCtx,
+    });
+    if (outcome.sessionId) res.setHeader("Mcp-Session-Id", outcome.sessionId);
+    if (outcome.protocolVersion) res.setHeader("MCP-Protocol-Version", outcome.protocolVersion);
+    if (!outcome.response) return res.status(202).end();
+    return res.json(outcome.response);
+  });
+
+  app.delete("/mcp", async (req, res) => {
+    if (!(await requireMcpAuth(req, res, { isPost: false }))) return;
+    const authCtx = (req as any).mcpAuthContext as McpAuthContext;
+    const sid = String(req.headers["mcp-session-id"] || "");
+    const owned = mcpSessions.getOwnedSession(sid, authCtx);
+    if (!owned.session) return res.status(404).end();
+    mcpSessions.terminateSession(sid, "client_delete");
+    return res.status(204).end();
+  });
+
+  return app;
+}
+
+async function runPkceFlow(
+  base: string,
+  options: {
+    secret: string;
+    scope?: string;
+    redirectUri?: string;
+    clientName?: string;
+  }
+) {
+  const redirectUri = options.redirectUri || "https://chatgpt.com/connector_platform_oauth_redirect";
+  const dcrRes = await fetch(`${base}/oauth/register`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      client_name: options.clientName || "ChatGPT MCP Connector",
+      redirect_uris: [redirectUri],
+    }),
+  });
+  assert.equal(dcrRes.status, 201);
+  const dcr = await dcrRes.json();
+
+  const verifier = crypto.randomBytes(32).toString("base64url");
+  const challenge = crypto.createHash("sha256").update(verifier).digest("base64url");
+  const scopeQuery = options.scope !== undefined ? `&scope=${encodeURIComponent(options.scope)}` : "";
+
+  const authGetRes = await fetch(
+    `${base}/oauth/authorize?client_id=${encodeURIComponent(dcr.client_id)}&redirect_uri=${encodeURIComponent(
+      redirectUri
+    )}&response_type=code&state=st_pkce&code_challenge=${encodeURIComponent(challenge)}&code_challenge_method=S256${scopeQuery}`
+  );
+  assert.equal(authGetRes.status, 200);
+  const authHtml = await authGetRes.text();
+  const csrfMatch = /name="csrf_token"\s+value="([^"]+)"/.exec(authHtml);
+  assert.ok(csrfMatch?.[1]);
+
+  const formParams = new URLSearchParams({
+    client_id: dcr.client_id,
+    redirect_uri: redirectUri,
+    state: "st_pkce",
+    code_challenge: challenge,
+    csrf_token: csrfMatch[1],
+    access_secret: options.secret,
+  });
+  if (options.scope !== undefined) {
+    formParams.set("scope", options.scope);
+  }
+
+  const authPostRes = await fetch(`${base}/oauth/authorize`, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    redirect: "manual",
+    body: formParams,
+  });
+  assert.equal(authPostRes.status, 302);
+  const code = new URL(authPostRes.headers.get("location")!).searchParams.get("code")!;
+  assert.ok(code);
+
+  const tokenRes = await fetch(`${base}/oauth/token`, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "authorization_code",
+      code,
+      redirect_uri: redirectUri,
+      client_id: dcr.client_id,
+      code_verifier: verifier,
+    }),
+  });
+  assert.equal(tokenRes.status, 200);
+  const tokens = await tokenRes.json();
+  return { dcr, verifier, challenge, redirectUri, code, tokens };
+}
+
+function signTestRs256Jwt(
+  privateKey: crypto.KeyObject,
+  headerExtra: Record<string, any>,
+  payload: Record<string, any>
+): string {
+  const headerB64 = Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT", ...headerExtra }), "utf8").toString(
+    "base64url"
+  );
+  const payloadB64 = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+  const signer = crypto.createSign("RSA-SHA256");
+  signer.update(`${headerB64}.${payloadB64}`);
+  signer.end();
+  const sigB64 = signer.sign(privateKey).toString("base64url");
+  return `${headerB64}.${payloadB64}.${sigB64}`;
+}
+
 describe("INFDEV MCP Comprehensive Suite", () => {
   beforeEach(() => {
     resetAndBootstrapMcpForTests();
+    resetSelfOAuthStateForTests();
+    clearAuth0JwksCacheForTests();
   });
 
   afterEach(() => {
@@ -51,6 +195,15 @@ describe("INFDEV MCP Comprehensive Suite", () => {
     delete process.env.GOOGLE_CSE_API_KEY;
     delete process.env.GOOGLE_CSE_CX;
     delete process.env.SERPER_API_KEY;
+    delete process.env.MCP_OAUTH_PROVIDER;
+    delete process.env.MCP_AUTH_TOKEN;
+    delete process.env.MCP_PAIRING_CODE;
+    delete process.env.MCP_OAUTH_SECRET;
+    delete process.env.AUTH0_DOMAIN;
+    delete process.env.AUTH0_AUDIENCE;
+    delete process.env.MCP_ALLOWED_EMAIL;
+    resetSelfOAuthStateForTests();
+    clearAuth0JwksCacheForTests();
   });
 
   it("1. Negotiates protocol versions and full MCP capabilities cleanly", async () => {
@@ -999,6 +1152,665 @@ describe("INFDEV MCP Comprehensive Suite", () => {
       assert.ok(Array.isArray(batchJson[1]?.result?.tools) && batchJson[1].result.tools.length >= 60);
     } finally {
       child.kill("SIGTERM");
+    }
+  });
+
+  it("13. Keeps ChatGPT self OAuth active even when AUTH0_DOMAIN is set (auto & self), supports refresh rotation, bearer mode, and fails closed on invalid provider", async () => {
+    process.env.MCP_AUTH_TOKEN = "master_token_chatgpt_regression_001";
+    process.env.MCP_OAUTH_SECRET = "oauth_hmac_secret_regression_001";
+    process.env.AUTH0_DOMAIN = "test-tenant.us.auth0.com";
+    process.env.AUTH0_AUDIENCE = "https://infdev.example.com/mcp";
+
+    // Default ("auto") must stay in self mode even though AUTH0_DOMAIN is configured
+    assert.equal(resolveMcpOAuthConfig().mode, "self");
+
+    const app = buildOAuthTestApp();
+    const server = await new Promise<http.Server>((resolve) => {
+      const s = app.listen(0, "127.0.0.1", () => resolve(s));
+    });
+
+    try {
+      const addr = server.address() as { port: number };
+      const base = `http://127.0.0.1:${addr.port}`;
+
+      // Discovery serves local metadata directly (no 307 redirect to Auth0)
+      const asRes = await fetch(`${base}/.well-known/oauth-authorization-server`, { redirect: "manual" });
+      assert.equal(asRes.status, 200);
+      const asJson = await asRes.json();
+      assert.equal(asJson.issuer, base);
+      assert.equal(asJson.registration_endpoint, `${base}/oauth/register`);
+      assert.deepEqual(asJson.code_challenge_methods_supported, ["S256"]);
+
+      const prmRes = await fetch(`${base}/.well-known/oauth-protected-resource`);
+      assert.equal(prmRes.status, 200);
+      const prmJson = await prmRes.json();
+      assert.deepEqual(prmJson.authorization_servers, [base]);
+      assert.equal(prmJson.resource, `${base}/mcp`);
+
+      // Full ChatGPT DCR + PKCE S256 flow
+      const { dcr, tokens } = await runPkceFlow(base, {
+        secret: process.env.MCP_AUTH_TOKEN!,
+      });
+      assert.ok(tokens.access_token);
+      assert.ok(tokens.refresh_token);
+
+      // Refresh token rotation: new tokens work, replayed old refresh_token is rejected
+      const rotRes = await fetch(`${base}/oauth/token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "refresh_token",
+          refresh_token: tokens.refresh_token,
+          client_id: dcr.client_id,
+        }),
+      });
+      assert.equal(rotRes.status, 200);
+      const rotTokens = await rotRes.json();
+      assert.ok(rotTokens.access_token && rotTokens.refresh_token);
+      assert.notEqual(rotTokens.refresh_token, tokens.refresh_token);
+
+      const replayRefreshRes = await fetch(`${base}/oauth/token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "refresh_token",
+          refresh_token: tokens.refresh_token,
+          client_id: dcr.client_id,
+        }),
+      });
+      assert.equal(replayRefreshRes.status, 400);
+
+      // Real MCP initialize + tools/list using rotated OAuth token
+      const initRes = await fetch(`${base}/mcp`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${rotTokens.access_token}`,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: { protocolVersion: "2025-06-18", clientInfo: { name: "ChatGPT", version: "1.0" } },
+        }),
+      });
+      assert.equal(initRes.status, 200);
+      const sid = initRes.headers.get("mcp-session-id")!;
+      assert.ok(sid);
+
+      const listRes = await fetch(`${base}/mcp`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${rotTokens.access_token}`,
+          "Mcp-Session-Id": sid,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+      });
+      assert.equal(listRes.status, 200);
+      const listJson = await listRes.json();
+      const toolNames = (listJson.result?.tools || []).map((t: any) => t.name);
+      // 79 total minus 1 admin-only tool (mcp_terminate_session) because mcp:admin is not granted by default
+      assert.equal(toolNames.length, getPublicMcpDiscoverySummary().toolsCount - 1);
+      assert.ok(toolNames.includes("mcp_list_capabilities"));
+      assert.ok(toolNames.includes("google_search"));
+      assert.ok(toolNames.includes("get_player_state"));
+      assert.ok(!toolNames.includes("mcp_terminate_session"));
+
+      // Bearer-only mode disables OAuth discovery & endpoints while keeping static token operational
+      process.env.MCP_OAUTH_PROVIDER = "bearer";
+      assert.equal(resolveMcpOAuthConfig().mode, "bearer");
+      assert.equal((await fetch(`${base}/.well-known/oauth-protected-resource`)).status, 404);
+      assert.equal((await fetch(`${base}/.well-known/oauth-authorization-server`)).status, 404);
+      assert.equal(
+        (
+          await fetch(`${base}/oauth/register`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ redirect_uris: ["https://chatgpt.com/connector_platform_oauth_redirect"] }),
+          })
+        ).status,
+        503
+      );
+      const jwtRejectedInBearer = await fetch(`${base}/mcp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${rotTokens.access_token}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "ping" }),
+      });
+      assert.equal(jwtRejectedInBearer.status, 401);
+
+      const staticOkInBearer = await fetch(`${base}/mcp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${process.env.MCP_AUTH_TOKEN}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "initialize" }),
+      });
+      assert.equal(staticOkInBearer.status, 200);
+
+      // Invalid MCP_OAUTH_PROVIDER fails closed (503)
+      process.env.MCP_OAUTH_PROVIDER = "invalid_provider_xyz";
+      assert.equal(resolveMcpOAuthConfig().mode, "invalid");
+      const invalidRes = await fetch(`${base}/mcp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${process.env.MCP_AUTH_TOKEN}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 5, method: "initialize" }),
+      });
+      assert.equal(invalidRes.status, 503);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("14. Enforces OAuth scopes strictly and never grants mcp:admin by default or via pairing code", async () => {
+    process.env.MCP_OAUTH_PROVIDER = "self";
+    process.env.MCP_AUTH_TOKEN = "master_scope_test_token_001";
+    process.env.MCP_PAIRING_CODE = "PAIR-9988";
+    process.env.MCP_OAUTH_SECRET = "oauth_scope_secret_001";
+
+    const app = buildOAuthTestApp();
+    const server = await new Promise<http.Server>((resolve) => {
+      const s = app.listen(0, "127.0.0.1", () => resolve(s));
+    });
+
+    try {
+      const addr = server.address() as { port: number };
+      const base = `http://127.0.0.1:${addr.port}`;
+
+      // Pairing code user attempting to request mcp:admin gets mcp:admin stripped
+      const pairingFlow = await runPkceFlow(base, {
+        secret: process.env.MCP_PAIRING_CODE!,
+        scope: "mcp:read mcp:write mcp:admin game:command",
+      });
+      assert.ok(!String(pairingFlow.tokens.scope).includes("mcp:admin"));
+
+      const initPair = await fetch(`${base}/mcp`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${pairingFlow.tokens.access_token}`,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }),
+      });
+      const pairSid = initPair.headers.get("mcp-session-id")!;
+      const deniedAdminCall = await (
+        await fetch(`${base}/mcp`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${pairingFlow.tokens.access_token}`,
+            "Mcp-Session-Id": pairSid,
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/call",
+            params: { name: "mcp_terminate_session", arguments: { targetSessionId: pairSid } },
+          }),
+        })
+      ).json();
+      assert.equal(deniedAdminCall.result?.isError, true);
+      assert.equal(deniedAdminCall.result?.structuredContent?.errorCode, "FORBIDDEN_SCOPE");
+
+      // Read-only scope excludes external/write/game tools
+      const readFlow = await runPkceFlow(base, {
+        secret: process.env.MCP_AUTH_TOKEN!,
+        scope: "mcp:read",
+      });
+      const initRead = await fetch(`${base}/mcp`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${readFlow.tokens.access_token}`,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "initialize" }),
+      });
+      const readSid = initRead.headers.get("mcp-session-id")!;
+      const deniedExt = await (
+        await fetch(`${base}/mcp`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${readFlow.tokens.access_token}`,
+            "Mcp-Session-Id": readSid,
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 4,
+            method: "tools/call",
+            params: { name: "google_search", arguments: { query: "voxel" } },
+          }),
+        })
+      ).json();
+      assert.equal(deniedExt.result?.isError, true);
+      assert.equal(deniedExt.result?.structuredContent?.errorCode, "FORBIDDEN_SCOPE");
+
+      // Master owner explicitly requesting mcp:admin receives all tools (79)
+      const adminFlow = await runPkceFlow(base, {
+        secret: process.env.MCP_AUTH_TOKEN!,
+        scope: "mcp:read mcp:write mcp:external mcp:admin game:command",
+      });
+      const initAdmin = await fetch(`${base}/mcp`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminFlow.tokens.access_token}`,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 5, method: "initialize" }),
+      });
+      const adminSid = initAdmin.headers.get("mcp-session-id")!;
+      const adminTools = await (
+        await fetch(`${base}/mcp`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${adminFlow.tokens.access_token}`,
+            "Mcp-Session-Id": adminSid,
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 6, method: "tools/list" }),
+        })
+      ).json();
+      assert.equal(adminTools.result?.tools?.length, getPublicMcpDiscoverySummary().toolsCount);
+      assert.ok(adminTools.result?.tools?.some((t: any) => t.name === "mcp_terminate_session"));
+    } finally {
+      server.close();
+    }
+  });
+
+  it("15. Rejects wrong PKCE verifier, replayed auth code, tampered/expired JWTs, mismatched issuer/audience, and revoked tokens", async () => {
+    process.env.MCP_OAUTH_PROVIDER = "self";
+    process.env.MCP_AUTH_TOKEN = "master_hardening_token_001";
+    process.env.MCP_OAUTH_SECRET = "oauth_hardening_secret_001";
+
+    const app = buildOAuthTestApp();
+    const server = await new Promise<http.Server>((resolve) => {
+      const s = app.listen(0, "127.0.0.1", () => resolve(s));
+    });
+
+    try {
+      const addr = server.address() as { port: number };
+      const base = `http://127.0.0.1:${addr.port}`;
+      const redirectUri = "https://chatgpt.com/connector_platform_oauth_redirect";
+
+      const dcr = await (
+        await fetch(`${base}/oauth/register`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ redirect_uris: [redirectUri] }),
+        })
+      ).json();
+
+      const verifier = crypto.randomBytes(32).toString("base64url");
+      const challenge = crypto.createHash("sha256").update(verifier).digest("base64url");
+      const html = await (
+        await fetch(
+          `${base}/oauth/authorize?client_id=${encodeURIComponent(dcr.client_id)}&redirect_uri=${encodeURIComponent(
+            redirectUri
+          )}&response_type=code&state=s1&code_challenge=${encodeURIComponent(challenge)}&code_challenge_method=S256`
+        )
+      ).text();
+      const csrf = /name="csrf_token"\s+value="([^"]+)"/.exec(html)![1];
+      const postRes = await fetch(`${base}/oauth/authorize`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        redirect: "manual",
+        body: new URLSearchParams({
+          client_id: dcr.client_id,
+          redirect_uri: redirectUri,
+          state: "s1",
+          code_challenge: challenge,
+          csrf_token: csrf,
+          access_secret: process.env.MCP_AUTH_TOKEN!,
+        }),
+      });
+      const code = new URL(postRes.headers.get("location")!).searchParams.get("code")!;
+
+      // Wrong code_verifier consumes the single-use code and fails
+      const badPkce = await fetch(`${base}/oauth/token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code,
+          redirect_uri: redirectUri,
+          client_id: dcr.client_id,
+          code_verifier: "wrong_verifier_value_00000000000000000000000000",
+        }),
+      });
+      assert.equal(badPkce.status, 400);
+
+      // Replaying the same code even with correct verifier fails
+      const replayCode = await fetch(`${base}/oauth/token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code,
+          redirect_uri: redirectUri,
+          client_id: dcr.client_id,
+          code_verifier: verifier,
+        }),
+      });
+      assert.equal(replayCode.status, 400);
+
+      // Mint a valid token now
+      const { tokens } = await runPkceFlow(base, { secret: process.env.MCP_AUTH_TOKEN! });
+
+      // Mismatched Host / Issuer / Audience is rejected with 401
+      const hostMismatch = await fetch(`${base}/mcp`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Forwarded-Host": "attacker.example.com",
+          Authorization: `Bearer ${tokens.access_token}`,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+      });
+      assert.equal(hostMismatch.status, 401);
+
+      // Tampered JWT signature is rejected with 401
+      const tamperedJwt = `${tokens.access_token.slice(0, -4)}AAAA`;
+      const tamperedRes = await fetch(`${base}/mcp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${tamperedJwt}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" }),
+      });
+      assert.equal(tamperedRes.status, 401);
+
+      // Expired HS256 JWT signed with the secret is still rejected (401)
+      const hB64 = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
+      const pB64 = Buffer.from(
+        JSON.stringify({
+          token_provider: "infdev_self_oauth",
+          iss: base,
+          aud: `${base}/mcp`,
+          sub: "expired_user",
+          jti: "jti_exp",
+          iat: Math.floor(Date.now() / 1000) - 7200,
+          exp: Math.floor(Date.now() / 1000) - 60,
+        })
+      ).toString("base64url");
+      const sig = crypto
+        .createHmac("sha256", process.env.MCP_OAUTH_SECRET!)
+        .update(`${hB64}.${pB64}`)
+        .digest("base64url");
+      const expiredRes = await fetch(`${base}/mcp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${hB64}.${pB64}.${sig}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "ping" }),
+      });
+      assert.equal(expiredRes.status, 401);
+
+      // Revoked token immediately rejected (401)
+      await fetch(`${base}/oauth/revoke`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: tokens.access_token }),
+      });
+      const revokedRes = await fetch(`${base}/mcp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokens.access_token}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "ping" }),
+      });
+      assert.equal(revokedRes.status, 401);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("16. Validates Auth0 RS256 tokens cryptographically and strictly isolates Auth0 vs Self-OAuth providers", async () => {
+    const { publicKey, privateKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const jwk = { ...(publicKey.export({ format: "jwk" }) as Record<string, any>), kid: "auth0_key_1", use: "sig", alg: "RS256" };
+    const origFetch = globalThis.fetch;
+
+    globalThis.fetch = (async (input: any, init?: any) => {
+      const url = typeof input === "string" ? input : input?.url || "";
+      if (url === "https://test-tenant.us.auth0.com/.well-known/jwks.json") {
+        return new Response(JSON.stringify({ keys: [jwk] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json", "Cache-Control": "max-age=3600" },
+        });
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+
+    const app = buildOAuthTestApp();
+    const server = await new Promise<http.Server>((resolve) => {
+      const s = app.listen(0, "127.0.0.1", () => resolve(s));
+    });
+
+    try {
+      const addr = server.address() as { port: number };
+      const base = `http://127.0.0.1:${addr.port}`;
+      const nowSec = Math.floor(Date.now() / 1000);
+
+      const validAuth0Jwt = signTestRs256Jwt(
+        privateKey,
+        { kid: "auth0_key_1" },
+        {
+          iss: "https://test-tenant.us.auth0.com/",
+          aud: "https://infdev.example.com/mcp",
+          sub: "auth0|user_123",
+          scope: "mcp:read mcp:external",
+          azp: "auth0_client_abc",
+          iat: nowSec,
+          exp: nowSec + 3600,
+        }
+      );
+
+      // 1) In self mode (with AUTH0_DOMAIN also set), Auth0 JWT MUST be rejected
+      process.env.MCP_OAUTH_PROVIDER = "self";
+      process.env.MCP_AUTH_TOKEN = "master_iso_token_001";
+      process.env.MCP_OAUTH_SECRET = "oauth_iso_secret_001";
+      process.env.AUTH0_DOMAIN = "test-tenant.us.auth0.com";
+      process.env.AUTH0_AUDIENCE = "https://infdev.example.com/mcp";
+
+      const selfMint = await runPkceFlow(base, { secret: process.env.MCP_AUTH_TOKEN! });
+      const auth0RejectedInSelf = await fetch(`${base}/mcp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${validAuth0Jwt}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }),
+      });
+      assert.equal(auth0RejectedInSelf.status, 401);
+
+      // 2) Switch to explicit Auth0 mode: Auth0 RS256 JWT accepted, self OAuth JWT rejected, discovery points to Auth0
+      process.env.MCP_OAUTH_PROVIDER = "auth0";
+      assert.equal(resolveMcpOAuthConfig().mode, "auth0");
+
+      const asRedirect = await fetch(`${base}/.well-known/oauth-authorization-server`, { redirect: "manual" });
+      assert.equal(asRedirect.status, 307);
+      assert.equal(
+        asRedirect.headers.get("location"),
+        "https://test-tenant.us.auth0.com/.well-known/oauth-authorization-server"
+      );
+
+      const prmRes = await (await fetch(`${base}/.well-known/oauth-protected-resource`)).json();
+      assert.deepEqual(prmRes.authorization_servers, ["https://test-tenant.us.auth0.com/"]);
+      assert.equal(prmRes.resource, "https://infdev.example.com/mcp");
+
+      const dcrDisabled = await fetch(`${base}/oauth/register`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ redirect_uris: ["https://chatgpt.com/connector_platform_oauth_redirect"] }),
+      });
+      assert.equal(dcrDisabled.status, 503);
+
+      const selfRejectedInAuth0 = await fetch(`${base}/mcp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${selfMint.tokens.access_token}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "initialize" }),
+      });
+      assert.equal(selfRejectedInAuth0.status, 401);
+
+      // Valid Auth0 RS256 JWT succeeds and respects exact scope ("mcp:read mcp:external")
+      const auth0Init = await fetch(`${base}/mcp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${validAuth0Jwt}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "initialize" }),
+      });
+      assert.equal(auth0Init.status, 200);
+      const auth0Sid = auth0Init.headers.get("mcp-session-id")!;
+      const auth0Tools = await (
+        await fetch(`${base}/mcp`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${validAuth0Jwt}`,
+            "Mcp-Session-Id": auth0Sid,
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/list" }),
+        })
+      ).json();
+      const auth0ToolNames = auth0Tools.result?.tools?.map((t: any) => t.name) || [];
+      assert.ok(auth0ToolNames.includes("google_search"));
+      assert.ok(auth0ToolNames.includes("mcp_health_check"));
+      assert.ok(!auth0ToolNames.includes("mcp_terminate_session"));
+
+      // Wrong audience, wrong issuer, and expired Auth0 JWTs are rejected (401)
+      const wrongAudJwt = signTestRs256Jwt(
+        privateKey,
+        { kid: "auth0_key_1" },
+        { iss: "https://test-tenant.us.auth0.com/", aud: "https://wrong.example.com", sub: "auth0|1", exp: nowSec + 3600 }
+      );
+      const wrongIssJwt = signTestRs256Jwt(
+        privateKey,
+        { kid: "auth0_key_1" },
+        { iss: "https://evil-tenant.us.auth0.com/", aud: "https://infdev.example.com/mcp", sub: "auth0|1", exp: nowSec + 3600 }
+      );
+      const expiredAuth0Jwt = signTestRs256Jwt(
+        privateKey,
+        { kid: "auth0_key_1" },
+        { iss: "https://test-tenant.us.auth0.com/", aud: "https://infdev.example.com/mcp", sub: "auth0|1", exp: nowSec - 300 }
+      );
+      for (const badJwt of [wrongAudJwt, wrongIssJwt, expiredAuth0Jwt]) {
+        const res = await fetch(`${base}/mcp`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${badJwt}` },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 5, method: "ping" }),
+        });
+        assert.equal(res.status, 401);
+      }
+    } finally {
+      server.close();
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("17. Supports isolated dual mode (self OAuth for ChatGPT + Auth0 RS256) with zero cross-token confusion", async () => {
+    const { publicKey, privateKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const jwk = { ...(publicKey.export({ format: "jwk" }) as Record<string, any>), kid: "dual_key_1", use: "sig", alg: "RS256" };
+    const origFetch = globalThis.fetch;
+
+    globalThis.fetch = (async (input: any, init?: any) => {
+      const url = typeof input === "string" ? input : input?.url || "";
+      if (url === "https://dual-tenant.us.auth0.com/.well-known/jwks.json") {
+        return new Response(JSON.stringify({ keys: [jwk] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json", "Cache-Control": "max-age=3600" },
+        });
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+
+    process.env.MCP_OAUTH_PROVIDER = "dual";
+    process.env.MCP_AUTH_TOKEN = "dual_master_token_001";
+    process.env.MCP_OAUTH_SECRET = "dual_hmac_secret_001";
+    process.env.AUTH0_DOMAIN = "dual-tenant.us.auth0.com";
+    process.env.AUTH0_AUDIENCE = "https://infdev-dual.example.com/mcp";
+
+    assert.equal(resolveMcpOAuthConfig().mode, "dual");
+
+    const app = buildOAuthTestApp();
+    const server = await new Promise<http.Server>((resolve) => {
+      const s = app.listen(0, "127.0.0.1", () => resolve(s));
+    });
+
+    try {
+      const addr = server.address() as { port: number };
+      const base = `http://127.0.0.1:${addr.port}`;
+      const nowSec = Math.floor(Date.now() / 1000);
+
+      // Discovery lists both servers with local OAuth metadata served at 200 for ChatGPT
+      const prm = await (await fetch(`${base}/.well-known/oauth-protected-resource`)).json();
+      assert.deepEqual(prm.authorization_servers, [base, "https://dual-tenant.us.auth0.com/"]);
+      const asRes = await fetch(`${base}/.well-known/oauth-authorization-server`, { redirect: "manual" });
+      assert.equal(asRes.status, 200);
+
+      // 1) Self OAuth token works on /mcp
+      const selfFlow = await runPkceFlow(base, { secret: process.env.MCP_AUTH_TOKEN! });
+      const selfInit = await fetch(`${base}/mcp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${selfFlow.tokens.access_token}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }),
+      });
+      assert.equal(selfInit.status, 200);
+      const selfSid = selfInit.headers.get("mcp-session-id")!;
+      const selfCtx = await (
+        await fetch(`${base}/mcp`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${selfFlow.tokens.access_token}`,
+            "Mcp-Session-Id": selfSid,
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "mcp_get_session_context", arguments: {} } }),
+        })
+      ).json();
+      assert.equal(selfCtx.result?.structuredContent?.authMethod, "oauth_jwt");
+
+      // 2) Auth0 RS256 token works independently on /mcp
+      const auth0Jwt = signTestRs256Jwt(
+        privateKey,
+        { kid: "dual_key_1" },
+        {
+          iss: "https://dual-tenant.us.auth0.com/",
+          aud: "https://infdev-dual.example.com/mcp",
+          sub: "auth0|dual_user",
+          scope: "mcp:read",
+          iat: nowSec,
+          exp: nowSec + 3600,
+        }
+      );
+      const auth0Init = await fetch(`${base}/mcp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${auth0Jwt}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "initialize" }),
+      });
+      assert.equal(auth0Init.status, 200);
+      const auth0Sid = auth0Init.headers.get("mcp-session-id")!;
+      const auth0Ctx = await (
+        await fetch(`${base}/mcp`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${auth0Jwt}`,
+            "Mcp-Session-Id": auth0Sid,
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "mcp_get_session_context", arguments: {} } }),
+        })
+      ).json();
+      assert.equal(auth0Ctx.result?.structuredContent?.authMethod, "auth0_jwt");
+
+      // 3) Cross-provider confusion rejected: Auth0 token claiming token_provider="infdev_self_oauth" MUST fail (401)
+      const confusedJwt = signTestRs256Jwt(
+        privateKey,
+        { kid: "dual_key_1" },
+        {
+          token_provider: "infdev_self_oauth",
+          iss: "https://dual-tenant.us.auth0.com/",
+          aud: "https://infdev-dual.example.com/mcp",
+          sub: "auth0|confused",
+          iat: nowSec,
+          exp: nowSec + 3600,
+        }
+      );
+      const confusedRes = await fetch(`${base}/mcp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${confusedJwt}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 5, method: "ping" }),
+      });
+      assert.equal(confusedRes.status, 401);
+    } finally {
+      server.close();
+      globalThis.fetch = origFetch;
     }
   });
 });

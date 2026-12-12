@@ -11,6 +11,8 @@ services:
         value: production
       - key: RENDER
         value: "true"
+      - key: MCP_OAUTH_PROVIDER
+        value: "self"
       - key: MCP_AUTH_TOKEN
         sync: false
       - key: AUTH0_DOMAIN

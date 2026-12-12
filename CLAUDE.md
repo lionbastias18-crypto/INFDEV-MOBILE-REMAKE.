@@ -44,9 +44,10 @@ This file provides guidance to Claude Code (claude.ai/code) and MCP clients work
 
 ## Environment Variables
 
+- `MCP_OAUTH_PROVIDER` (recommended: `self` for ChatGPT; allowed: `auto`, `self`, `auth0`, `dual`, `bearer`) — Selects the active MCP auth provider without `AUTH0_DOMAIN` accidentally disabling self-hosted OAuth.
 - `MCP_AUTH_TOKEN` (recommended) — Master secret token accepted via `Authorization: Bearer <token>` and on `/oauth/authorize`.
 - `MCP_OAUTH_SECRET` (recommended for Render) — HMAC-SHA256 signing key for self-hosted OAuth JWT tokens so tokens survive restarts.
-- `AUTH0_DOMAIN` / `AUTH0_AUDIENCE` (optional) — Auth0 tenant domain and audience for RS256 JWT cryptographic validation via JWKS.
+- `AUTH0_DOMAIN` / `AUTH0_AUDIENCE` (optional) — Auth0 tenant domain and audience for RS256 JWT cryptographic validation via JWKS (used when `MCP_OAUTH_PROVIDER` is `auth0`, `dual`, or `auto` without self credentials).
 - `GOOGLE_CSE_API_KEY` + `GOOGLE_CSE_CX` or `SERPER_API_KEY` (optional) — Real external search provider credentials for `google_search`.
 - `MCP_HTTP_ALLOWLIST` (optional) — Comma-separated allowed external hostnames (supports `*.domain`) for `http_fetch` and `extract_web_page`.
 - `GEMINI_API_KEY` — Server-side Gemini API key (never prefixed with `VITE_`).
