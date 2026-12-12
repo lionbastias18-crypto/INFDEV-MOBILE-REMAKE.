@@ -31,23 +31,100 @@
         },
         "gameMode": {
           "type": "string",
-          "description": "Game mode: creative, survival, or adventure"
+          "enum": ["survival", "creative", "hardcore", "adventure", "spectator", "minigames", "custom", "supervivencia", "creativo", "aventura", "espectador", "minijuegos", "personalizado"],
+          "description": "One of the 7 official game modes (or legacy localized alias)"
         },
         "worldType": {
           "type": "string",
-          "description": "World generation style: flat, normal, or edge_farlands"
+          "enum": ["flat", "normal", "edge_farlands", "infdev", "debug"],
+          "description": "World generation style: flat, normal, edge_farlands, infdev, or debug"
         },
         "edits": {
           "type": "object",
           "description": "Record of coordinate keys and block types"
         },
+        "netherEdits": {
+          "type": "object",
+          "description": "Record of coordinate keys and block types in the Nether dimension"
+        },
         "blockColors": {
           "type": "object",
           "description": "Record of coordinate keys and custom hex color strings (#RRGGBB)"
         },
+        "netherBlockColors": {
+          "type": "object",
+          "description": "Record of coordinate keys and custom hex color strings in the Nether"
+        },
+        "survivalInventory": {
+          "type": "object",
+          "description": "Survival inventory quantities indexed by BlockType"
+        },
+        "chestInventories": {
+          "type": "object",
+          "description": "Persistent chest storage maps keyed by chest coordinates"
+        },
+        "furnaceStates": {
+          "type": "object",
+          "description": "Persistent furnace smelting snapshots keyed by furnace coordinates"
+        },
         "seed": {
           "type": "number",
           "description": "Deterministic world generation seed"
+        },
+        "templateId": {
+          "type": "string",
+          "description": "World creation template identifier"
+        },
+        "biomeProfile": {
+          "type": "string",
+          "description": "Biome generation preset profile"
+        },
+        "difficulty": {
+          "type": "string",
+          "enum": ["peaceful", "easy", "normal", "hard"],
+          "description": "World combat and survival difficulty"
+        },
+        "dayNightCycle": {
+          "type": "boolean",
+          "description": "Whether day/night time cycle advances automatically"
+        },
+        "weatherMode": {
+          "type": "string",
+          "enum": ["dynamic", "clear", "rain", "snow", "thunderstorm"],
+          "description": "World weather behavior setting"
+        },
+        "chunkPreset": {
+          "type": "string",
+          "enum": ["very_low", "low", "balanced", "high", "very_high", "custom"],
+          "description": "Per-world chunk streaming preset identifier"
+        },
+        "boundaryRadius": {
+          "type": "number",
+          "description": "World exploration boundary radius in blocks"
+        },
+        "activeAddons": {
+          "type": "array",
+          "description": "List of addon manifest IDs enabled in this world"
+        },
+        "customModeRules": {
+          "type": "object",
+          "description": "Custom rules configuration when gameMode is custom"
+        },
+        "minigameConfig": {
+          "type": "object",
+          "description": "Minigame configuration when gameMode is minigames"
+        },
+        "hardcoreDead": {
+          "type": "boolean",
+          "description": "True if player died in Hardcore mode locking world to spectator"
+        },
+        "updatedAt": {
+          "type": "number",
+          "description": "Last modification timestamp in milliseconds"
+        },
+        "revision": {
+          "type": "number",
+          "description": "Monotonic local/cloud world revision counter"
         },
         "worldDrops": {
           "type": "array",
@@ -116,6 +193,10 @@
         "ownedShopItems": {
           "type": "array",
           "description": "List of purchased VIP shop item IDs"
+        },
+        "installedAddons": {
+          "type": "object",
+          "description": "Map of installed addon states indexed by addonId"
         },
         "characterSkin": {
           "type": "string",

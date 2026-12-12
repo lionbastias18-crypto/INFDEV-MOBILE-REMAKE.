@@ -1,12 +1,16 @@
 import * as THREE from 'three';
-import { BlockType } from './types';
+import { BlockType, TextureProfileId } from './types';
 import { BLOCK_COLORS, SPAWN_EGG_BY_BLOCK } from './constants';
+import { getTextureProfileConfig } from './services/textureProfiles';
+
+let activeTextureProfile: TextureProfileId = 'normal';
 
 const createProceduralTexture = (
   blockType: BlockType, 
   face: 'top' | 'side' | 'bottom' | 'px' | 'nx' | 'pz' | 'nz'
 ): THREE.CanvasTexture | null => {
   if (blockType === BlockType.AIR) return null;
+  const profileCfg = getTextureProfileConfig(activeTextureProfile);
   const canvas = document.createElement('canvas');
   canvas.width = 16;
   canvas.height = 16;
@@ -26,9 +30,10 @@ const createProceduralTexture = (
 
     const drawNoise = (intensity: number, alpha: number = 0.1) => {
       try {
+        const scaledIntensity = intensity * profileCfg.noiseStrength;
         const imgData = ctx.getImageData(0, 0, 16, 16);
         for (let i = 0; i < imgData.data.length; i += 4) {
-          const noise = (Math.random() - 0.5) * intensity;
+          const noise = (Math.random() - 0.5) * scaledIntensity;
           imgData.data[i] = Math.min(255, Math.max(0, imgData.data[i] + noise));
           imgData.data[i+1] = Math.min(255, Math.max(0, imgData.data[i+1] + noise));
           imgData.data[i+2] = Math.min(255, Math.max(0, imgData.data[i+2] + noise));
@@ -1741,6 +1746,32 @@ const createProceduralTexture = (
   }
 } catch (e) {}
 
+  try {
+    if (profileCfg.saturationBoost !== 1 || profileCfg.contrastBoost !== 1) {
+      const imgData = ctx.getImageData(0, 0, 16, 16);
+      const d = imgData.data;
+      const sat = profileCfg.saturationBoost;
+      const con = profileCfg.contrastBoost;
+      for (let i = 0; i < d.length; i += 4) {
+        if (d[i + 3] === 0) continue;
+        let r = d[i];
+        let g = d[i + 1];
+        let b = d[i + 2];
+        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+        r = lum + (r - lum) * sat;
+        g = lum + (g - lum) * sat;
+        b = lum + (b - lum) * sat;
+        r = (r - 128) * con + 128;
+        g = (g - 128) * con + 128;
+        b = (b - 128) * con + 128;
+        d[i] = Math.min(255, Math.max(0, Math.round(r)));
+        d[i + 1] = Math.min(255, Math.max(0, Math.round(g)));
+        d[i + 2] = Math.min(255, Math.max(0, Math.round(b)));
+      }
+      ctx.putImageData(imgData, 0, 0);
+    }
+  } catch {}
+
   const texture = new THREE.CanvasTexture(canvas);
   texture.magFilter = THREE.NearestFilter;
   texture.minFilter = THREE.NearestFilter;
@@ -1797,193 +1828,284 @@ export const getBreakCrackTexture = (stage: number): THREE.CanvasTexture | null 
   return tex;
 };
 
+const createProfileMaterial = (
+  opts: THREE.MeshLambertMaterialParameters & { isMetallicOre?: boolean; isGlossy?: boolean },
+  profileId: TextureProfileId
+): THREE.Material => {
+  const cfg = getTextureProfileConfig(profileId);
+  if (cfg.materialModel === 'standard_vibrant' || cfg.materialModel === 'standard_mid') {
+    const stdParams: THREE.MeshStandardMaterialParameters = {
+      map: opts.map,
+      color: opts.color,
+      transparent: opts.transparent,
+      opacity: opts.opacity,
+      alphaTest: opts.alphaTest,
+      side: opts.side,
+      roughness: opts.isGlossy ? 0.25 : opts.isMetallicOre ? 0.48 : cfg.roughnessDefault,
+      metalness: opts.isMetallicOre ? cfg.metalnessOre : 0.04,
+    };
+    if (opts.emissive) {
+      stdParams.emissive = opts.emissive;
+      stdParams.emissiveIntensity = (opts.emissiveIntensity ?? 1) * cfg.emissiveBoost;
+    }
+    return new THREE.MeshStandardMaterial(stdParams);
+  }
+  const { isMetallicOre: _m, isGlossy: _g, ...lambertOpts } = opts;
+  if (lambertOpts.emissiveIntensity !== undefined) {
+    lambertOpts.emissiveIntensity *= cfg.emissiveBoost;
+  }
+  return new THREE.MeshLambertMaterial(lambertOpts);
+};
+
 // Singleton cache para texturas y materiales para evitar regenerar
 export const TextureCache = {
-  materials: new Map<BlockType, THREE.Material | THREE.Material[]>(),
+  materials: new Map<string, THREE.Material | THREE.Material[]>(),
 
-  getMaterial(blockType: BlockType): THREE.Material | THREE.Material[] | null {
+  getProfile(): TextureProfileId {
+    return activeTextureProfile;
+  },
+
+  setProfile(profile: TextureProfileId) {
+    if (activeTextureProfile === profile) return;
+    activeTextureProfile = profile;
+    this.clear();
+  },
+
+  clear() {
+    for (const entry of this.materials.values()) {
+      const list = Array.isArray(entry) ? entry : [entry];
+      for (const m of list) {
+        const anyM = m as any;
+        anyM?.map?.dispose?.();
+        m.dispose();
+      }
+    }
+    this.materials.clear();
+  },
+
+  getMaterial(blockType: BlockType, profileOverride?: TextureProfileId): THREE.Material | THREE.Material[] | null {
     if (blockType === BlockType.AIR) return null;
-    if (this.materials.has(blockType)) return this.materials.get(blockType)!;
+    const profile = profileOverride || activeTextureProfile;
+    const cacheKey = `${profile}:${blockType}`;
+    if (this.materials.has(cacheKey)) return this.materials.get(cacheKey)!;
 
-    let material: THREE.Material | THREE.Material[];
+    const cfg = getTextureProfileConfig(profile);
+    const prevProfile = activeTextureProfile;
+    activeTextureProfile = profile;
 
-    if (blockType === BlockType.WATER) {
-      material = new THREE.MeshLambertMaterial({
-        color: '#3b5ed9', transparent: true, opacity: 0.7
-      });
-      this.materials.set(blockType, material);
+    try {
+      let material: THREE.Material | THREE.Material[];
+      const isOre =
+        blockType === BlockType.COAL_ORE ||
+        blockType === BlockType.IRON_ORE ||
+        blockType === BlockType.GOLD_ORE ||
+        blockType === BlockType.DIAMOND_ORE ||
+        blockType === BlockType.COPPER_ORE ||
+        blockType === BlockType.COPPER_BLOCK;
+
+      if (blockType === BlockType.WATER) {
+        material = createProfileMaterial(
+          {
+            color: cfg.waterColor,
+            transparent: true,
+            opacity: cfg.waterOpacity,
+            isGlossy: true,
+          },
+          profile
+        );
+        this.materials.set(cacheKey, material);
+        return material;
+      }
+
+      const side = createProceduralTexture(blockType, 'side');
+      if (!side) return null;
+
+      if (blockType === BlockType.ICE) {
+        material = createProfileMaterial(
+          { map: side, transparent: true, opacity: 0.78, isGlossy: true },
+          profile
+        );
+      } else if (blockType === BlockType.BLUE_ICE) {
+        material = createProfileMaterial(
+          { map: side, emissive: '#38bdf8', emissiveIntensity: 0.14, isGlossy: true },
+          profile
+        );
+      } else if (blockType === BlockType.ICE_LANTERN || blockType === BlockType.XMAS_CANDY_LANTERN || blockType === BlockType.XMAS_STAR_TOPPER || blockType === BlockType.FROST_CRYSTAL_CLUSTER) {
+        material = createProfileMaterial(
+          {
+            map: side,
+            emissive:
+              blockType === BlockType.ICE_LANTERN || blockType === BlockType.FROST_CRYSTAL_CLUSTER
+                ? '#38bdf8'
+                : blockType === BlockType.XMAS_STAR_TOPPER
+                  ? '#facc15'
+                  : '#fb7185',
+            emissiveIntensity: blockType === BlockType.FROST_CRYSTAL_CLUSTER ? 0.35 : 0.55,
+          },
+          profile
+        );
+      } else if (blockType === BlockType.XMAS_LIGHTS) {
+        material = createProfileMaterial(
+          { map: side, emissive: '#fef08a', emissiveIntensity: 0.45, transparent: false, alphaTest: 0.5, side: THREE.DoubleSide },
+          profile
+        );
+      } else if (blockType === BlockType.LAVA) {
+        material = createProfileMaterial(
+          { color: '#ff5500', emissive: '#992200', map: side },
+          profile
+        );
+      } else if (blockType === BlockType.OBSIDIAN) {
+        material = createProfileMaterial(
+          { color: '#15101a', map: side, isGlossy: true },
+          profile
+        );
+      } else if (blockType === BlockType.REDSTONE_ORE) {
+        material = createProfileMaterial(
+          { map: side, emissive: '#ff2200', emissiveIntensity: 0.3, isMetallicOre: true },
+          profile
+        );
+      } else if (blockType === BlockType.GLOWSTONE) {
+        material = createProfileMaterial(
+          { map: side, emissive: '#b58428', emissiveIntensity: 0.65 },
+          profile
+        );
+      } else if (blockType === BlockType.PORTAL) {
+        material = createProfileMaterial(
+          { map: side, emissive: '#aa33ff', emissiveIntensity: 0.8, transparent: true, opacity: 0.8 },
+          profile
+        );
+      } else if (blockType === BlockType.END_PORTAL) {
+        material = createProfileMaterial(
+          { map: side, emissive: '#22d3ee', emissiveIntensity: 0.55, transparent: true, opacity: 0.92 },
+          profile
+        );
+      } else if (blockType === BlockType.DIAMOND_ORE) {
+        material = createProfileMaterial(
+          { map: side, emissive: '#4cebeb', emissiveIntensity: 0.14, isMetallicOre: true },
+          profile
+        );
+      } else if (blockType === BlockType.TORCH) {
+        const top = createProceduralTexture(blockType, 'top') || side;
+        const bottom = createProceduralTexture(blockType, 'bottom') || side;
+        material = [
+          createProfileMaterial({ map: side, emissive: '#ff7b14', emissiveIntensity: 0.55 }, profile),
+          createProfileMaterial({ map: side, emissive: '#ff7b14', emissiveIntensity: 0.55 }, profile),
+          createProfileMaterial({ map: top, emissive: '#ffbe33', emissiveIntensity: 1.2 }, profile),
+          createProfileMaterial({ map: bottom }, profile),
+          createProfileMaterial({ map: side, emissive: '#ff7b14', emissiveIntensity: 0.55 }, profile),
+          createProfileMaterial({ map: side, emissive: '#ff7b14', emissiveIntensity: 0.55 }, profile),
+        ];
+      } else if (blockType === BlockType.BED || blockType === BlockType.BED_HEAD) {
+        const px = createProceduralTexture(blockType, 'px') || side;
+        const nx = createProceduralTexture(blockType, 'nx') || side;
+        const top = createProceduralTexture(blockType, 'top') || side;
+        const bottom = createProceduralTexture(blockType, 'bottom') || side;
+        const pz = createProceduralTexture(blockType, 'pz') || side;
+        const nz = createProceduralTexture(blockType, 'nz') || side;
+        material = [
+          createProfileMaterial({ map: px, transparent: false, alphaTest: 0.5, side: THREE.DoubleSide }, profile),
+          createProfileMaterial({ map: nx, transparent: false, alphaTest: 0.5, side: THREE.DoubleSide }, profile),
+          createProfileMaterial({ map: top }, profile),
+          createProfileMaterial({ map: bottom }, profile),
+          createProfileMaterial({ map: pz, transparent: false, alphaTest: 0.5, side: THREE.DoubleSide }, profile),
+          createProfileMaterial({ map: nz, transparent: false, alphaTest: 0.5, side: THREE.DoubleSide }, profile),
+        ];
+      } else if (blockType === BlockType.GLASS) {
+        material = createProfileMaterial(
+          { map: side, transparent: true, opacity: 0.72, alphaTest: 0.1, isGlossy: true },
+          profile
+        );
+      } else if (
+        blockType === BlockType.GRASS || blockType === BlockType.LOG || blockType === BlockType.PINE_LOG || blockType === BlockType.CACTUS ||
+        blockType === BlockType.MUSHROOM_RED || blockType === BlockType.MUSHROOM_BROWN ||
+        blockType === BlockType.FLOWER_RED || blockType === BlockType.FLOWER_YELLOW ||
+        blockType === BlockType.DOOR || blockType === BlockType.CRAFTING_TABLE ||
+        blockType === BlockType.SWORD || blockType === BlockType.PICKAXE || blockType === BlockType.AXE || blockType === BlockType.SHOVEL ||
+        blockType === BlockType.WOOD_SWORD || blockType === BlockType.WOOD_PICKAXE || blockType === BlockType.WOOD_SHOVEL ||
+        blockType === BlockType.STONE_SWORD || blockType === BlockType.STONE_AXE ||
+        blockType === BlockType.IRON_PICKAXE || blockType === BlockType.IRON_AXE || blockType === BlockType.IRON_SHOVEL ||
+        blockType === BlockType.GOLD_SWORD || blockType === BlockType.GOLD_PICKAXE || blockType === BlockType.GOLD_AXE || blockType === BlockType.GOLD_SHOVEL ||
+        blockType === BlockType.DIAMOND_SWORD || blockType === BlockType.DIAMOND_PICKAXE || blockType === BlockType.DIAMOND_AXE || blockType === BlockType.DIAMOND_SHOVEL ||
+        blockType === BlockType.JUKEBOX || blockType === BlockType.MUSIC_DISC_CAT || blockType === BlockType.MUSIC_DISC_CHIRP ||
+        blockType === BlockType.MUSIC_DISC_BLOCKS || blockType === BlockType.MUSIC_DISC_MELLOHI ||
+        blockType === BlockType.AUTUMN_GRASS || blockType === BlockType.GREY_LOG || blockType === BlockType.AUTUMN_FLOWER ||
+        blockType === BlockType.CRIMSON_NYLIUM || blockType === BlockType.WARPED_NYLIUM ||
+        blockType === BlockType.VINES || blockType === BlockType.CUSHION || blockType === BlockType.CHEST ||
+        blockType === BlockType.FURNACE || blockType === BlockType.CARTOGRAPHY_TABLE ||
+        blockType === BlockType.CHERRY_LOG || blockType === BlockType.DARK_LOG || blockType === BlockType.DARK_GRASS ||
+        blockType === BlockType.FIRE || blockType === BlockType.SUGAR_CANE || blockType === BlockType.BAMBOO ||
+        blockType === BlockType.FROG_EGGS || blockType === BlockType.END_PORTAL_FRAME || blockType === BlockType.END_PORTAL_FRAME_LIT ||
+        blockType === BlockType.CHISELED_SANDSTONE || blockType === BlockType.ENDER_PEARL || blockType === BlockType.ENDER_EYE ||
+        blockType === BlockType.BOOKSHELF || blockType === BlockType.SANDSTONE ||
+        blockType === BlockType.COAL || blockType === BlockType.CHARCOAL || blockType === BlockType.STICK ||
+        blockType === BlockType.RAW_IRON || blockType === BlockType.IRON_INGOT ||
+        blockType === BlockType.RAW_GOLD || blockType === BlockType.GOLD_INGOT ||
+        blockType === BlockType.RAW_COPPER || blockType === BlockType.COPPER_INGOT ||
+        blockType === BlockType.APPLE || blockType === BlockType.WHEAT || blockType === BlockType.BREAD ||
+        blockType === BlockType.RAW_PORK || blockType === BlockType.COOKED_PORK ||
+        blockType === BlockType.RAW_MUTTON || blockType === BlockType.COOKED_MUTTON ||
+        blockType === BlockType.RAW_CHICKEN || blockType === BlockType.COOKED_CHICKEN ||
+        blockType === BlockType.ROTTEN_FLESH ||
+        (blockType >= BlockType.FROST_SHARD && blockType <= BlockType.CANDY_COIN_TOKEN) ||
+        Boolean(SPAWN_EGG_BY_BLOCK[blockType])
+      ) {
+        const top = createProceduralTexture(blockType, 'top') || side;
+        const bottom = createProceduralTexture(blockType, 'bottom') || side;
+        const isTransparentFlora =
+          blockType === BlockType.MUSHROOM_RED || blockType === BlockType.MUSHROOM_BROWN ||
+          blockType === BlockType.FLOWER_RED || blockType === BlockType.FLOWER_YELLOW ||
+          blockType === BlockType.AUTUMN_FLOWER || blockType === BlockType.DOOR ||
+          blockType === BlockType.SWORD || blockType === BlockType.PICKAXE || blockType === BlockType.AXE || blockType === BlockType.SHOVEL ||
+          blockType === BlockType.WOOD_SWORD || blockType === BlockType.WOOD_PICKAXE || blockType === BlockType.WOOD_SHOVEL ||
+          blockType === BlockType.STONE_SWORD || blockType === BlockType.STONE_AXE ||
+          blockType === BlockType.IRON_PICKAXE || blockType === BlockType.IRON_AXE || blockType === BlockType.IRON_SHOVEL ||
+          blockType === BlockType.GOLD_SWORD || blockType === BlockType.GOLD_PICKAXE || blockType === BlockType.GOLD_AXE || blockType === BlockType.GOLD_SHOVEL ||
+          blockType === BlockType.DIAMOND_SWORD || blockType === BlockType.DIAMOND_PICKAXE || blockType === BlockType.DIAMOND_AXE || blockType === BlockType.DIAMOND_SHOVEL ||
+          blockType === BlockType.MUSIC_DISC_CAT || blockType === BlockType.MUSIC_DISC_CHIRP ||
+          blockType === BlockType.MUSIC_DISC_BLOCKS || blockType === BlockType.MUSIC_DISC_MELLOHI ||
+          blockType === BlockType.VINES || blockType === BlockType.FIRE ||
+          blockType === BlockType.SUGAR_CANE || blockType === BlockType.BAMBOO ||
+          blockType === BlockType.FROG_EGGS || blockType === BlockType.ENDER_PEARL || blockType === BlockType.ENDER_EYE ||
+          blockType === BlockType.COAL || blockType === BlockType.CHARCOAL || blockType === BlockType.STICK ||
+          blockType === BlockType.RAW_IRON || blockType === BlockType.IRON_INGOT ||
+          blockType === BlockType.RAW_GOLD || blockType === BlockType.GOLD_INGOT ||
+          blockType === BlockType.RAW_COPPER || blockType === BlockType.COPPER_INGOT ||
+          blockType === BlockType.APPLE || blockType === BlockType.WHEAT || blockType === BlockType.BREAD ||
+          blockType === BlockType.RAW_PORK || blockType === BlockType.COOKED_PORK ||
+          blockType === BlockType.RAW_MUTTON || blockType === BlockType.COOKED_MUTTON ||
+          blockType === BlockType.RAW_CHICKEN || blockType === BlockType.COOKED_CHICKEN ||
+          blockType === BlockType.ROTTEN_FLESH ||
+          (blockType >= BlockType.FROST_SHARD && blockType <= BlockType.CANDY_COIN_TOKEN && blockType !== BlockType.XMAS_GIFT_BOX && blockType !== BlockType.XMAS_GIFT_GOLD) ||
+          Boolean(SPAWN_EGG_BY_BLOCK[blockType]);
+
+        material = isTransparentFlora
+          ? [
+              createProfileMaterial({ map: side, transparent: false, alphaTest: 0.5, side: THREE.DoubleSide }, profile),
+              createProfileMaterial({ map: side, transparent: false, alphaTest: 0.5, side: THREE.DoubleSide }, profile),
+              createProfileMaterial({ map: top, transparent: false, alphaTest: 0.5, side: THREE.DoubleSide }, profile),
+              createProfileMaterial({ map: bottom, transparent: false, alphaTest: 0.5, side: THREE.DoubleSide }, profile),
+              createProfileMaterial({ map: side, transparent: false, alphaTest: 0.5, side: THREE.DoubleSide }, profile),
+              createProfileMaterial({ map: side, transparent: false, alphaTest: 0.5, side: THREE.DoubleSide }, profile),
+            ]
+          : [
+              createProfileMaterial({ map: side }, profile),
+              createProfileMaterial({ map: side }, profile),
+              createProfileMaterial(
+                { map: top, ...(blockType === BlockType.END_PORTAL_FRAME_LIT ? { emissive: '#10b981', emissiveIntensity: 0.35 } : {}) },
+                profile
+              ),
+              createProfileMaterial({ map: bottom }, profile),
+              createProfileMaterial({ map: side }, profile),
+              createProfileMaterial({ map: side }, profile),
+            ];
+      } else {
+        material = createProfileMaterial({ map: side, isMetallicOre: isOre }, profile);
+      }
+
+      this.materials.set(cacheKey, material);
       return material;
+    } finally {
+      activeTextureProfile = prevProfile;
     }
-
-    const side = createProceduralTexture(blockType, 'side');
-    if (!side) return null;
-
-    if (blockType === BlockType.ICE) {
-      material = new THREE.MeshLambertMaterial({
-        map: side, transparent: true, opacity: 0.78
-      });
-    } else if (blockType === BlockType.BLUE_ICE) {
-      material = new THREE.MeshLambertMaterial({
-        map: side, emissive: '#38bdf8', emissiveIntensity: 0.12
-      });
-    } else if (blockType === BlockType.ICE_LANTERN || blockType === BlockType.XMAS_CANDY_LANTERN || blockType === BlockType.XMAS_STAR_TOPPER || blockType === BlockType.FROST_CRYSTAL_CLUSTER) {
-      material = new THREE.MeshLambertMaterial({
-        map: side,
-        emissive:
-          blockType === BlockType.ICE_LANTERN || blockType === BlockType.FROST_CRYSTAL_CLUSTER
-            ? '#38bdf8'
-            : blockType === BlockType.XMAS_STAR_TOPPER
-              ? '#facc15'
-              : '#fb7185',
-        emissiveIntensity: blockType === BlockType.FROST_CRYSTAL_CLUSTER ? 0.35 : 0.55,
-      });
-    } else if (blockType === BlockType.XMAS_LIGHTS) {
-      material = new THREE.MeshLambertMaterial({
-        map: side, emissive: '#fef08a', emissiveIntensity: 0.45, transparent: false, alphaTest: 0.5, side: THREE.DoubleSide
-      });
-    } else if (blockType === BlockType.LAVA) {
-      material = new THREE.MeshLambertMaterial({
-        color: '#ff5500', emissive: '#992200', map: side
-      });
-    } else if (blockType === BlockType.OBSIDIAN) {
-      material = new THREE.MeshLambertMaterial({
-        color: '#15101a', map: side
-      });
-    } else if (blockType === BlockType.REDSTONE_ORE) {
-      material = new THREE.MeshLambertMaterial({
-        map: side, emissive: '#ff2200', emissiveIntensity: 0.3
-      });
-    } else if (blockType === BlockType.GLOWSTONE) {
-      material = new THREE.MeshLambertMaterial({
-        map: side, emissive: '#b58428', emissiveIntensity: 0.6
-      });
-    } else if (blockType === BlockType.PORTAL) {
-      material = new THREE.MeshLambertMaterial({
-        map: side, emissive: '#aa33ff', emissiveIntensity: 0.8, transparent: true, opacity: 0.8
-      });
-    } else if (blockType === BlockType.END_PORTAL) {
-      material = new THREE.MeshLambertMaterial({
-        map: side, emissive: '#22d3ee', emissiveIntensity: 0.55, transparent: true, opacity: 0.92
-      });
-    } else if (blockType === BlockType.DIAMOND_ORE) {
-      material = new THREE.MeshLambertMaterial({
-        map: side, emissive: '#4cebeb', emissiveIntensity: 0.1
-      });
-    } else if (blockType === BlockType.TORCH) {
-      const top = createProceduralTexture(blockType, 'top') || side;
-      const bottom = createProceduralTexture(blockType, 'bottom') || side;
-      const torchSideMat = new THREE.MeshLambertMaterial({
-        map: side, emissive: '#ff7b14', emissiveIntensity: 0.55
-      });
-      const torchTopMat = new THREE.MeshLambertMaterial({
-        map: top, emissive: '#ffbe33', emissiveIntensity: 1.2
-      });
-      const torchBottomMat = new THREE.MeshLambertMaterial({
-        map: bottom
-      });
-      material = [torchSideMat, torchSideMat, torchTopMat, torchBottomMat, torchSideMat, torchSideMat];
-    } else if (blockType === BlockType.BED || blockType === BlockType.BED_HEAD) {
-      const px = createProceduralTexture(blockType, 'px') || side;
-      const nx = createProceduralTexture(blockType, 'nx') || side;
-      const top = createProceduralTexture(blockType, 'top') || side;
-      const bottom = createProceduralTexture(blockType, 'bottom') || side;
-      const pz = createProceduralTexture(blockType, 'pz') || side;
-      const nz = createProceduralTexture(blockType, 'nz') || side;
-      material = [
-        new THREE.MeshLambertMaterial({ map: px, transparent: false, alphaTest: 0.5, side: THREE.DoubleSide }),
-        new THREE.MeshLambertMaterial({ map: nx, transparent: false, alphaTest: 0.5, side: THREE.DoubleSide }),
-        new THREE.MeshLambertMaterial({ map: top }),
-        new THREE.MeshLambertMaterial({ map: bottom }),
-        new THREE.MeshLambertMaterial({ map: pz, transparent: false, alphaTest: 0.5, side: THREE.DoubleSide }),
-        new THREE.MeshLambertMaterial({ map: nz, transparent: false, alphaTest: 0.5, side: THREE.DoubleSide }),
-      ];
-    } else if (blockType === BlockType.GLASS) {
-      material = new THREE.MeshLambertMaterial({
-        map: side, transparent: true, opacity: 0.72, alphaTest: 0.1
-      });
-    } else if (blockType === BlockType.GRASS || blockType === BlockType.LOG || blockType === BlockType.PINE_LOG || blockType === BlockType.CACTUS || 
-               blockType === BlockType.MUSHROOM_RED || blockType === BlockType.MUSHROOM_BROWN || 
-               blockType === BlockType.FLOWER_RED || blockType === BlockType.FLOWER_YELLOW ||
-               blockType === BlockType.DOOR || blockType === BlockType.CRAFTING_TABLE ||
-               blockType === BlockType.SWORD || blockType === BlockType.PICKAXE || blockType === BlockType.AXE || blockType === BlockType.SHOVEL ||
-               blockType === BlockType.WOOD_SWORD || blockType === BlockType.WOOD_PICKAXE || blockType === BlockType.WOOD_SHOVEL ||
-               blockType === BlockType.STONE_SWORD || blockType === BlockType.STONE_AXE ||
-               blockType === BlockType.IRON_PICKAXE || blockType === BlockType.IRON_AXE || blockType === BlockType.IRON_SHOVEL ||
-               blockType === BlockType.GOLD_SWORD || blockType === BlockType.GOLD_PICKAXE || blockType === BlockType.GOLD_AXE || blockType === BlockType.GOLD_SHOVEL ||
-               blockType === BlockType.DIAMOND_SWORD || blockType === BlockType.DIAMOND_PICKAXE || blockType === BlockType.DIAMOND_AXE || blockType === BlockType.DIAMOND_SHOVEL ||
-               blockType === BlockType.JUKEBOX || blockType === BlockType.MUSIC_DISC_CAT || blockType === BlockType.MUSIC_DISC_CHIRP ||
-               blockType === BlockType.MUSIC_DISC_BLOCKS || blockType === BlockType.MUSIC_DISC_MELLOHI ||
-               blockType === BlockType.AUTUMN_GRASS || blockType === BlockType.GREY_LOG || blockType === BlockType.AUTUMN_FLOWER ||
-               blockType === BlockType.CRIMSON_NYLIUM || blockType === BlockType.WARPED_NYLIUM ||
-               blockType === BlockType.VINES || blockType === BlockType.CUSHION || blockType === BlockType.CHEST ||
-               blockType === BlockType.FURNACE || blockType === BlockType.CARTOGRAPHY_TABLE ||
-               blockType === BlockType.CHERRY_LOG || blockType === BlockType.DARK_LOG || blockType === BlockType.DARK_GRASS ||
-               blockType === BlockType.FIRE || blockType === BlockType.SUGAR_CANE || blockType === BlockType.BAMBOO ||
-               blockType === BlockType.FROG_EGGS || blockType === BlockType.END_PORTAL_FRAME || blockType === BlockType.END_PORTAL_FRAME_LIT ||
-               blockType === BlockType.CHISELED_SANDSTONE || blockType === BlockType.ENDER_PEARL || blockType === BlockType.ENDER_EYE ||
-               blockType === BlockType.BOOKSHELF || blockType === BlockType.SANDSTONE ||
-               blockType === BlockType.COAL || blockType === BlockType.CHARCOAL || blockType === BlockType.STICK ||
-               blockType === BlockType.RAW_IRON || blockType === BlockType.IRON_INGOT ||
-               blockType === BlockType.RAW_GOLD || blockType === BlockType.GOLD_INGOT ||
-               blockType === BlockType.RAW_COPPER || blockType === BlockType.COPPER_INGOT ||
-               blockType === BlockType.APPLE || blockType === BlockType.WHEAT || blockType === BlockType.BREAD ||
-               blockType === BlockType.RAW_PORK || blockType === BlockType.COOKED_PORK ||
-               blockType === BlockType.RAW_MUTTON || blockType === BlockType.COOKED_MUTTON ||
-               blockType === BlockType.RAW_CHICKEN || blockType === BlockType.COOKED_CHICKEN ||
-               blockType === BlockType.ROTTEN_FLESH ||
-               (blockType >= BlockType.FROST_SHARD && blockType <= BlockType.CANDY_COIN_TOKEN) ||
-               Boolean(SPAWN_EGG_BY_BLOCK[blockType])) {
-      const top = createProceduralTexture(blockType, 'top') || side;
-      const bottom = createProceduralTexture(blockType, 'bottom') || side;
-      const isTransparentFlora = blockType === BlockType.MUSHROOM_RED || blockType === BlockType.MUSHROOM_BROWN || 
-                                 blockType === BlockType.FLOWER_RED || blockType === BlockType.FLOWER_YELLOW || 
-                                 blockType === BlockType.AUTUMN_FLOWER ||
-                                 blockType === BlockType.DOOR ||
-                                 blockType === BlockType.SWORD || blockType === BlockType.PICKAXE || blockType === BlockType.AXE || blockType === BlockType.SHOVEL ||
-                                 blockType === BlockType.WOOD_SWORD || blockType === BlockType.WOOD_PICKAXE || blockType === BlockType.WOOD_SHOVEL ||
-                                 blockType === BlockType.STONE_SWORD || blockType === BlockType.STONE_AXE ||
-                                 blockType === BlockType.IRON_PICKAXE || blockType === BlockType.IRON_AXE || blockType === BlockType.IRON_SHOVEL ||
-                                 blockType === BlockType.GOLD_SWORD || blockType === BlockType.GOLD_PICKAXE || blockType === BlockType.GOLD_AXE || blockType === BlockType.GOLD_SHOVEL ||
-                                 blockType === BlockType.DIAMOND_SWORD || blockType === BlockType.DIAMOND_PICKAXE || blockType === BlockType.DIAMOND_AXE || blockType === BlockType.DIAMOND_SHOVEL ||
-                                 blockType === BlockType.MUSIC_DISC_CAT || blockType === BlockType.MUSIC_DISC_CHIRP ||
-                                 blockType === BlockType.MUSIC_DISC_BLOCKS || blockType === BlockType.MUSIC_DISC_MELLOHI ||
-                                 blockType === BlockType.VINES || blockType === BlockType.FIRE ||
-                                 blockType === BlockType.SUGAR_CANE || blockType === BlockType.BAMBOO ||
-                                 blockType === BlockType.FROG_EGGS ||
-                                 blockType === BlockType.ENDER_PEARL || blockType === BlockType.ENDER_EYE ||
-                                 blockType === BlockType.COAL || blockType === BlockType.CHARCOAL || blockType === BlockType.STICK ||
-                                 blockType === BlockType.RAW_IRON || blockType === BlockType.IRON_INGOT ||
-                                 blockType === BlockType.RAW_GOLD || blockType === BlockType.GOLD_INGOT ||
-                                 blockType === BlockType.RAW_COPPER || blockType === BlockType.COPPER_INGOT ||
-                                 blockType === BlockType.APPLE || blockType === BlockType.WHEAT || blockType === BlockType.BREAD ||
-                                 blockType === BlockType.RAW_PORK || blockType === BlockType.COOKED_PORK ||
-                                 blockType === BlockType.RAW_MUTTON || blockType === BlockType.COOKED_MUTTON ||
-                                 blockType === BlockType.RAW_CHICKEN || blockType === BlockType.COOKED_CHICKEN ||
-                                 blockType === BlockType.ROTTEN_FLESH ||
-                                 (blockType >= BlockType.FROST_SHARD && blockType <= BlockType.CANDY_COIN_TOKEN && blockType !== BlockType.XMAS_GIFT_BOX && blockType !== BlockType.XMAS_GIFT_GOLD) ||
-                                 Boolean(SPAWN_EGG_BY_BLOCK[blockType]);
-      material = isTransparentFlora
-        ? [
-            new THREE.MeshLambertMaterial({ map: side, transparent: false, alphaTest: 0.5, side: THREE.DoubleSide }),
-            new THREE.MeshLambertMaterial({ map: side, transparent: false, alphaTest: 0.5, side: THREE.DoubleSide }),
-            new THREE.MeshLambertMaterial({ map: top, transparent: false, alphaTest: 0.5, side: THREE.DoubleSide }),
-            new THREE.MeshLambertMaterial({ map: bottom, transparent: false, alphaTest: 0.5, side: THREE.DoubleSide }),
-            new THREE.MeshLambertMaterial({ map: side, transparent: false, alphaTest: 0.5, side: THREE.DoubleSide }),
-            new THREE.MeshLambertMaterial({ map: side, transparent: false, alphaTest: 0.5, side: THREE.DoubleSide }),
-          ]
-        : [
-            new THREE.MeshLambertMaterial({ map: side }),
-            new THREE.MeshLambertMaterial({ map: side }),
-            new THREE.MeshLambertMaterial({ map: top, ...(blockType === BlockType.END_PORTAL_FRAME_LIT ? { emissive: '#10b981', emissiveIntensity: 0.35 } : {}) }),
-            new THREE.MeshLambertMaterial({ map: bottom }),
-            new THREE.MeshLambertMaterial({ map: side }),
-            new THREE.MeshLambertMaterial({ map: side }),
-          ];
-    } else {
-      material = new THREE.MeshLambertMaterial({ map: side });
-    }
-
-    this.materials.set(blockType, material);
-    return material;
   }
 };

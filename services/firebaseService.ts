@@ -366,15 +366,19 @@ export async function saveWorldToFirestore(world: World): Promise<void> {
   if (isFirestoreWritePaused()) {
     throw new Error("FIRESTORE_QUOTA_EXCEEDED");
   }
+  if (world.worldType === "debug") return;
   const docPath = `worlds/${world.id}`;
   try {
     const docRef = doc(db, "worlds", world.id);
+    const now = Date.now();
     await setDoc(docRef, {
       id: world.id,
       name: world.name,
       creator: world.creator,
       creatorName: world.creatorName || world.creator,
       createdAt: world.createdAt,
+      updatedAt: world.updatedAt || now,
+      revision: (world.revision || 0) + 1,
       playerPos: world.playerPos,
       gameMode: world.gameMode || "survival",
       worldType: world.worldType || "normal",
@@ -386,27 +390,20 @@ export async function saveWorldToFirestore(world: World): Promise<void> {
       furnaceStates: world.furnaceStates || {},
       worldDrops: Array.isArray(world.worldDrops) ? world.worldDrops.slice(0, 64) : [],
       toolEnchantments: world.toolEnchantments || {},
-      equippedArmor: world.equippedArmor || {},
-    });
-
-    // Enforce 100-world limit per user
-    const q = query(collection(db, "worlds"), where("creator", "==", world.creator));
-    const snapshot = await getDocs(q);
-    const userWorlds: { id: string; createdAt: number }[] = [];
-    snapshot.forEach((doc) => {
-      const data = doc.data();
-      userWorlds.push({ id: doc.id, createdAt: data.createdAt || 0 });
-    });
-
-    if (userWorlds.length > 100 && !isFirestoreWritePaused()) {
-      // Sort oldest first (ascending createdAt)
-      userWorlds.sort((a, b) => a.createdAt - b.createdAt);
-      const excessCount = userWorlds.length - 100;
-      for (let i = 0; i < excessCount; i++) {
-        if (isFirestoreWritePaused()) break;
-        await deleteDoc(doc(db, "worlds", userWorlds[i].id));
-      }
-    }
+      equippedArmor: world.equippedArmor || { helmet: null, chestplate: null, leggings: null, boots: null },
+      waypoints: Array.isArray(world.waypoints) ? world.waypoints.slice(0, 100) : [],
+      difficulty: world.difficulty || "normal",
+      dayNightCycle: typeof world.dayNightCycle === "boolean" ? world.dayNightCycle : true,
+      weatherMode: world.weatherMode || "dynamic",
+      chunkPreset: world.chunkPreset || "balanced",
+      activeAddons: Array.isArray(world.activeAddons) ? world.activeAddons : [],
+      templateId: world.templateId || "classic_wild",
+      biomeProfile: world.biomeProfile || "default",
+      boundaryRadius: typeof world.boundaryRadius === "number" ? world.boundaryRadius : 1200,
+      ...(world.customModeRules ? { customModeRules: world.customModeRules } : {}),
+      ...(world.minigameConfig ? { minigameConfig: world.minigameConfig } : {}),
+      hardcoreDead: Boolean(world.hardcoreDead),
+    }, { merge: true });
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, docPath);
   }
@@ -418,14 +415,16 @@ export async function loadWorldsFromFirestore(userId: string): Promise<World[]> 
     const q = query(collection(db, "worlds"), where("creator", "==", userId));
     const snapshot = await getDocs(q);
     const resultWorlds: World[] = [];
-    snapshot.forEach((doc) => {
-      const d = doc.data();
+    snapshot.forEach((docSnap) => {
+      const d = docSnap.data();
       resultWorlds.push({
         id: d.id,
         name: d.name,
         creator: d.creator,
         creatorName: d.creatorName,
         createdAt: d.createdAt,
+        updatedAt: typeof d.updatedAt === "number" ? d.updatedAt : d.createdAt,
+        revision: typeof d.revision === "number" ? d.revision : 1,
         playerPos: d.playerPos || { x: 0, y: 80, z: 0 },
         gameMode: d.gameMode || "survival",
         worldType: d.worldType || "normal",
@@ -437,7 +436,19 @@ export async function loadWorldsFromFirestore(userId: string): Promise<World[]> 
         furnaceStates: d.furnaceStates || {},
         worldDrops: Array.isArray(d.worldDrops) ? d.worldDrops : [],
         toolEnchantments: d.toolEnchantments || {},
-        equippedArmor: d.equippedArmor || {},
+        equippedArmor: d.equippedArmor || { helmet: null, chestplate: null, leggings: null, boots: null },
+        waypoints: Array.isArray(d.waypoints) ? d.waypoints : [],
+        difficulty: d.difficulty || "normal",
+        dayNightCycle: typeof d.dayNightCycle === "boolean" ? d.dayNightCycle : true,
+        weatherMode: d.weatherMode || "dynamic",
+        chunkPreset: d.chunkPreset || "balanced",
+        activeAddons: Array.isArray(d.activeAddons) ? d.activeAddons : [],
+        templateId: d.templateId || "classic_wild",
+        biomeProfile: d.biomeProfile || "default",
+        boundaryRadius: typeof d.boundaryRadius === "number" ? d.boundaryRadius : 1200,
+        customModeRules: d.customModeRules,
+        minigameConfig: d.minigameConfig,
+        hardcoreDead: Boolean(d.hardcoreDead),
       });
     });
     return resultWorlds;

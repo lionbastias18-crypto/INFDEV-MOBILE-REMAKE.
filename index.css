@@ -298,3 +298,218 @@ html[data-gamepad-active="true"] a:focus {
 .infdev-build-step-5 {
   animation: infdev-block-drop 0.38s cubic-bezier(0.22, 1, 0.36, 1) 0.78s both;
 }
+
+/* VOXEL UI Beveled Pixel-Crisp Panels & Controls */
+@keyframes voxel-panel-in {
+  0% {
+    opacity: 0;
+    transform: translateY(8px) scale(0.985);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.voxel-enter {
+  animation: voxel-panel-in 0.2s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.voxel-panel {
+  background: linear-gradient(180deg, rgba(19, 22, 34, 0.96) 0%, rgba(11, 13, 21, 0.98) 100%);
+  border: 2px solid #454f6b;
+  box-shadow:
+    inset 2px 2px 0 rgba(255, 255, 255, 0.14),
+    inset -2px -2px 0 rgba(0, 0, 0, 0.6),
+    0 14px 34px rgba(0, 0, 0, 0.7);
+}
+
+.voxel-inset {
+  background: rgba(8, 10, 17, 0.84);
+  border: 2px solid #262c3f;
+  box-shadow:
+    inset 2px 2px 0 rgba(0, 0, 0, 0.65),
+    inset -1px -1px 0 rgba(255, 255, 255, 0.06);
+}
+
+.voxel-card {
+  background: linear-gradient(180deg, rgba(25, 30, 45, 0.92) 0%, rgba(17, 20, 31, 0.94) 100%);
+  border: 2px solid #353e57;
+  box-shadow:
+    inset 1px 1px 0 rgba(255, 255, 255, 0.11),
+    inset -1px -1px 0 rgba(0, 0, 0, 0.55);
+}
+
+.voxel-card-selected {
+  background: linear-gradient(180deg, rgba(16, 78, 56, 0.42) 0%, rgba(11, 44, 34, 0.56) 100%);
+  border: 2px solid #34d399;
+  box-shadow:
+    inset 1px 1px 0 rgba(167, 243, 208, 0.24),
+    inset -1px -1px 0 rgba(0, 0, 0, 0.5),
+    0 0 16px rgba(16, 185, 129, 0.2);
+}
+
+.voxel-btn,
+.voxel-btn-primary,
+.voxel-btn-sky,
+.voxel-btn-amber,
+.voxel-btn-purple,
+.voxel-btn-cyan,
+.voxel-btn-danger {
+  min-height: 44px;
+  border-radius: 0.75rem;
+  font-weight: 800;
+  transition: transform 0.1s ease, filter 0.12s ease, border-color 0.12s ease, box-shadow 0.12s ease;
+  cursor: pointer;
+  user-select: none;
+}
+
+.voxel-btn {
+  background: linear-gradient(180deg, #353e56 0%, #242a3b 100%);
+  border: 2px solid #525e80;
+  color: #f4f4f5;
+  box-shadow:
+    inset 2px 2px 0 rgba(255, 255, 255, 0.18),
+    inset -2px -2px 0 rgba(0, 0, 0, 0.58),
+    0 3px 0 rgba(0, 0, 0, 0.45);
+}
+
+.voxel-btn:hover:not(:disabled) {
+  filter: brightness(1.12);
+  border-color: #7c8cb8;
+}
+
+.voxel-btn-primary {
+  background: linear-gradient(180deg, #10b981 0%, #059669 100%);
+  border: 2px solid #6ee7b7;
+  color: #ffffff;
+  box-shadow:
+    inset 2px 2px 0 rgba(255, 255, 255, 0.28),
+    inset -2px -2px 0 rgba(4, 78, 56, 0.7),
+    0 4px 0 #064e3b;
+}
+
+.voxel-btn-primary:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+.voxel-btn-sky {
+  background: linear-gradient(180deg, #0ea5e9 0%, #0369a1 100%);
+  border: 2px solid #7dd3fc;
+  color: #ffffff;
+  box-shadow:
+    inset 2px 2px 0 rgba(255, 255, 255, 0.26),
+    inset -2px -2px 0 rgba(12, 74, 110, 0.72),
+    0 4px 0 #082f49;
+}
+
+.voxel-btn-sky:hover:not(:disabled) {
+  filter: brightness(1.1);
+}
+
+.voxel-btn-cyan {
+  background: linear-gradient(180deg, #06b6d4 0%, #0e7490 100%);
+  border: 2px solid #67e8f9;
+  color: #ffffff;
+  box-shadow:
+    inset 2px 2px 0 rgba(255, 255, 255, 0.26),
+    inset -2px -2px 0 rgba(21, 94, 117, 0.72),
+    0 4px 0 #083344;
+}
+
+.voxel-btn-cyan:hover:not(:disabled) {
+  filter: brightness(1.1);
+}
+
+.voxel-btn-amber {
+  background: linear-gradient(180deg, #f59e0b 0%, #b45309 100%);
+  border: 2px solid #fde68a;
+  color: #18181b;
+  box-shadow:
+    inset 2px 2px 0 rgba(255, 255, 255, 0.34),
+    inset -2px -2px 0 rgba(120, 53, 15, 0.65),
+    0 4px 0 #451a03;
+}
+
+.voxel-btn-amber:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+.voxel-btn-purple {
+  background: linear-gradient(180deg, #8b5cf6 0%, #6d28d9 100%);
+  border: 2px solid #d8b4fe;
+  color: #ffffff;
+  box-shadow:
+    inset 2px 2px 0 rgba(255, 255, 255, 0.26),
+    inset -2px -2px 0 rgba(76, 29, 149, 0.72),
+    0 4px 0 #2e1065;
+}
+
+.voxel-btn-purple:hover:not(:disabled) {
+  filter: brightness(1.1);
+}
+
+.voxel-btn-danger {
+  background: linear-gradient(180deg, #e11d48 0%, #9f1239 100%);
+  border: 2px solid #fda4af;
+  color: #ffffff;
+  box-shadow:
+    inset 2px 2px 0 rgba(255, 255, 255, 0.24),
+    inset -2px -2px 0 rgba(136, 19, 55, 0.72),
+    0 4px 0 #4c0519;
+}
+
+.voxel-btn-danger:hover:not(:disabled) {
+  filter: brightness(1.1);
+}
+
+.voxel-btn:active:not(:disabled),
+.voxel-btn-primary:active:not(:disabled),
+.voxel-btn-sky:active:not(:disabled),
+.voxel-btn-cyan:active:not(:disabled),
+.voxel-btn-amber:active:not(:disabled),
+.voxel-btn-purple:active:not(:disabled),
+.voxel-btn-danger:active:not(:disabled) {
+  transform: translateY(2px);
+  box-shadow: inset 2px 2px 0 rgba(0, 0, 0, 0.55);
+}
+
+.voxel-btn:disabled,
+.voxel-btn-primary:disabled,
+.voxel-btn-sky:disabled,
+.voxel-btn-cyan:disabled,
+.voxel-btn-amber:disabled,
+.voxel-btn-purple:disabled,
+.voxel-btn-danger:disabled {
+  opacity: 0.45;
+  filter: grayscale(0.45);
+  cursor: not-allowed;
+  box-shadow: inset 1px 1px 0 rgba(0, 0, 0, 0.45);
+}
+
+.voxel-tab {
+  min-height: 44px;
+  background: rgba(20, 24, 36, 0.75);
+  border: 2px solid #2e364d;
+  color: #a1a1aa;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.1s ease;
+  cursor: pointer;
+}
+
+.voxel-tab:hover {
+  background: rgba(34, 41, 60, 0.9);
+  border-color: #4f5d84;
+  color: #ffffff;
+}
+
+.voxel-tab-active {
+  min-height: 44px;
+  background: linear-gradient(180deg, rgba(16, 185, 129, 0.28) 0%, rgba(6, 95, 70, 0.44) 100%);
+  border: 2px solid #34d399;
+  color: #ffffff;
+  box-shadow:
+    inset 1px 1px 0 rgba(167, 243, 208, 0.28),
+    inset -1px -1px 0 rgba(0, 0, 0, 0.45);
+  cursor: pointer;
+}
+

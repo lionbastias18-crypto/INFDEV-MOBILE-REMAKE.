@@ -70,7 +70,8 @@ service cloud.firestore {
              (!('ownedHolidayItems' in data) || (data.ownedHolidayItems is list && data.ownedHolidayItems.size() <= 100)) &&
              (!('savedOutfits' in data) || (data.savedOutfits is list && data.savedOutfits.size() <= 16)) &&
              (!('christmasProgress' in data) || data.christmasProgress is map) &&
-             (!('playerProgression' in data) || data.playerProgression is map);
+             (!('playerProgression' in data) || data.playerProgression is map) &&
+             (!('installedAddons' in data) || data.installedAddons is map);
     }
 
     // Validates a Realm document (Basic: 2 friends / 3 worlds, Plus: 4 friends / 6 worlds)
@@ -205,14 +206,19 @@ service cloud.firestore {
              (!('creatorName' in data) || data.creatorName is string) &&
              data.createdAt is number &&
              data.gameMode is string &&
-             (data.gameMode == "creative" || data.gameMode == "survival" || data.gameMode == "adventure" || data.gameMode == "spectator") &&
+             data.gameMode in ["creative", "survival", "hardcore", "adventure", "spectator", "minigames", "custom", "supervivencia", "creativo", "aventura", "espectador", "minijuegos", "personalizado"] &&
              data.worldType is string &&
-             (data.worldType == "flat" || data.worldType == "normal" || data.worldType == "edge_farlands") &&
+             data.worldType in ["flat", "normal", "edge_farlands", "infdev", "debug"] &&
              (!('playerPos' in data) || data.playerPos is map) &&
              (!('edits' in data) || data.edits is map) &&
+             (!('netherEdits' in data) || data.netherEdits is map) &&
              (!('blockColors' in data) || data.blockColors is map) &&
+             (!('netherBlockColors' in data) || data.netherBlockColors is map) &&
              (!('survivalInventory' in data) || data.survivalInventory is map) &&
+             (!('chestInventories' in data) || data.chestInventories is map) &&
+             (!('furnaceStates' in data) || data.furnaceStates is map) &&
              (!('seed' in data) || data.seed is number) &&
+             (!('activeAddons' in data) || (data.activeAddons is list && data.activeAddons.size() <= 64)) &&
              (!('worldDrops' in data) || (data.worldDrops is list && data.worldDrops.size() <= 128)) &&
              (!('toolEnchantments' in data) || data.toolEnchantments is map) &&
              (!('equippedArmor' in data) || data.equippedArmor is map) &&

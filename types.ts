@@ -280,6 +280,126 @@ export interface NoiseConfig {
   tempFreq: number;
 }
 
+export type OfficialGameMode =
+  | 'survival'
+  | 'creative'
+  | 'hardcore'
+  | 'adventure'
+  | 'spectator'
+  | 'minigames'
+  | 'custom';
+
+export type ChunkPresetId =
+  | 'very_low'
+  | 'low'
+  | 'balanced'
+  | 'high'
+  | 'very_high'
+  | 'custom';
+
+export type TextureProfileId =
+  | 'simplified'
+  | 'normal'
+  | 'vibrant_visual'
+  | 'vibrant_mid';
+
+export type WorldTemplateId =
+  | 'classic_wild'
+  | 'survival_island'
+  | 'alpine_peaks'
+  | 'creative_flat'
+  | 'desert_canyon'
+  | 'winter_village'
+  | 'infdev_2010';
+
+export type WorldDifficulty = 'peaceful' | 'easy' | 'normal' | 'hard';
+
+export interface CustomModeRules {
+  allowFly: boolean;
+  allowBreak: boolean;
+  allowPlace: boolean;
+  invulnerable: boolean;
+  keepInventory: boolean;
+  infiniteItems: boolean;
+  hungerEnabled: boolean;
+  pvpEnabled: boolean;
+  mobSpawning: boolean;
+  dayNightSpeed: number; // 0 = frozen, 1 = normal, 2 = fast
+  gravityScale: number; // 0.3 to 2.0
+  moveSpeedMultiplier: number; // 0.5 to 2.5
+  damageMultiplier: number; // 0 to 3.0
+  dropMultiplier: number; // 1 to 5
+}
+
+export interface MinigameConfig {
+  type: 'parkour' | 'spleef' | 'target_arena' | 'treasure_rush';
+  timeLimitSec: number;
+  targetScore: number;
+  bestScore?: number;
+  lastScore?: number;
+}
+
+export interface AddonPermission {
+  id: 'blocks' | 'player_physics' | 'loot' | 'worldgen' | 'audio' | 'visuals' | 'entities' | 'hud';
+  labelEs: string;
+  labelEn: string;
+}
+
+export type AddonCategory = 'gameplay' | 'world' | 'visuals' | 'tech' | 'creatures' | 'audio';
+
+export interface AddonManifest {
+  id: string;
+  nameEs: string;
+  nameEn: string;
+  descriptionEs: string;
+  descriptionEn: string;
+  version: string;
+  minEngineVersion: string;
+  author: string;
+  category: AddonCategory;
+  tier: 'free' | 'paid';
+  priceIndefs: number;
+  icon: string;
+  accentColor: string;
+  permissions: AddonPermission['id'][];
+  dependencies?: string[];
+  conflictsWith?: string[];
+  effectsSummaryEs: string;
+  effectsSummaryEn: string;
+}
+
+export interface InstalledAddonState {
+  id: string;
+  installedVersion: string;
+  latestVersion: string;
+  installedAt: number;
+  enabledGlobal: boolean;
+  purchased: boolean;
+  customConfig?: Record<string, any>;
+}
+
+export interface WorldBackupSnapshot {
+  backupId: string;
+  worldId: string;
+  worldName: string;
+  reason: 'auto' | 'manual' | 'recovery' | 'pre_overwrite' | 'pre_import' | 'pre_sync' | 'pre_delete';
+  createdAt: number;
+  sizeBytes: number;
+  editCount: number;
+  worldData: any;
+}
+
+export interface RecoveryReport {
+  timestamp: number;
+  scannedSources: string[];
+  recoveredWorlds: number;
+  repairedWorlds: number;
+  restoredEditsCount: number;
+  quarantinedEntries: number;
+  recoveredEconomyFields: string[];
+  issuesFixed: string[];
+}
+
 export interface PerformanceConfig {
   renderDistance: number;
   simulationDistance: number;
@@ -291,6 +411,11 @@ export interface PerformanceConfig {
   reduceVisualEffects?: boolean;
   ambientEffects?: boolean;
   autoQuality?: boolean;
+  chunkPreset?: ChunkPresetId;
+  textureProfile?: TextureProfileId;
+  shadowQuality?: 'off' | 'low' | 'medium' | 'high';
+  unloadMargin?: number;
+  meshBudgetMs?: number;
 }
 
 export type MultiplayerConnectionStatus = 'connected' | 'connecting' | 'reconnecting' | 'disconnected';
@@ -534,7 +659,7 @@ export type RealmPlanTier = 'none' | 'basic' | 'plus';
 export interface RealmWorldMeta {
   id: string;
   name: string;
-  gameMode: 'creative' | 'survival' | 'adventure' | 'spectator';
+  gameMode: OfficialGameMode;
   worldType: 'flat' | 'normal' | 'edge_farlands' | 'infdev' | 'debug';
   createdAt: number;
 }

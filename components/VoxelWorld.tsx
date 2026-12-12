@@ -4,8 +4,8 @@ import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import { Stars, Html } from '@react-three/drei';
 import * as THREE from 'three';
 import { CHUNK_SIZE, WORLD_HEIGHT, BLOCK_COLORS, VIEW_DISTANCE, BLOCK_NAMES, SPAWN_EGG_BY_BLOCK, SPAWN_EGG_LIST, FOOD_STATS, isNonPlaceableItem } from '../constants';
-import { BlockType, EntityType, EntityData, Vector3D, NoiseConfig, PerformanceConfig, CharacterSkinId, CustomCharacterConfig, ActivePlayerInfo, GeminiAgentConfig, GeminiAgentTelemetry, RealmEditorConfig, RealmBatchEditPayload, WorldDropData, EquippedArmorState, PlayerAnimSyncState } from '../types';
-import { playPlaceSound, playBreakSound, playStepSound, resumeAudio, playSleepSound, playHurtSound, playZombieSound, playCreeperSizzle, playExplosionSound, playBowShootSound, updateAmbientEnvironment, playJukeboxMusic, stopJukeboxMusic, stopAllJukeboxMusic, playCatSound, playAttackSwingSound, playMiningTickSound, playIceSkateSound, playDropPickupSound, playCandyCoinSound } from '../services/audioService';
+import { BlockType, EntityType, EntityData, Vector3D, NoiseConfig, PerformanceConfig, CharacterSkinId, CustomCharacterConfig, ActivePlayerInfo, GeminiAgentConfig, GeminiAgentTelemetry, RealmEditorConfig, RealmBatchEditPayload, WorldDropData, EquippedArmorState, PlayerAnimSyncState, OfficialGameMode, ChunkPresetId, TextureProfileId, WorldDifficulty, CustomModeRules, MinigameConfig } from '../types';
+import { playPlaceSound, playBreakSound, playStepSound, resumeAudio, playSleepSound, playHurtSound, playZombieSound, playCreeperSizzle, playExplosionSound, playBowShootSound, updateAmbientEnvironment, playJukeboxMusic, stopJukeboxMusic, stopAllJukeboxMusic, playCatSound, playAttackSwingSound, playMiningTickSound, playIceSkateSound, playDropPickupSound, playCandyCoinSound, setAudioListenerPose, playCreatureSound } from '../services/audioService';
 import { CharacterModel, FirstPersonHand, CHARACTER_SKINS, resolveCharacterSkin } from './CharacterModel';
 import { applyCharacterProceduralPose } from '../services/characterAnimator';
 import GeminiAutonomousAgent, { AutonomousAgentCombatState, HitEntityOptions } from './GeminiAutonomousAgent';
@@ -16,6 +16,9 @@ import { EnchantmentId, getBaseBlockBreakDurationMs, getToolMiningSpeedMultiplie
 import { isChristmasEventActive } from '../services/christmasEvent';
 import { DEBUG_CATEGORIES, DEBUG_FLOOR_Y, DEBUG_PEDESTAL_Y, DEBUG_BLOCK_Y, getDebugWorldLayout } from '../services/debugWorldCatalog';
 import { getBreakCrackTexture, TextureCache } from '../textures';
+import { ActiveAddonEffects, EMPTY_ADDON_EFFECTS, isLogBlockForTimber, isOreBlockForVeinMiner } from '../services/addonsRuntime';
+import { canAdventureInteractOrBreak, normalizeGameMode } from '../services/gameModes';
+import { getTextureProfileConfig } from '../services/textureProfiles';
 
 // High-performance bounded height cache (numeric keys avoid template string churn)
 const worldHeightCache = new Map<number, { h: number; biome: string }>();
@@ -244,10 +247,33 @@ const caveNoise = (x: number, y: number, z: number, cave3DOverride?: (x: number,
 };
 
 let activeWorldId = 'temp';
+let activeWorldSeed = 0;
 let activeWorldType = 'normal';
 let activeDimension = 'overworld';
 let activeUserRole = 'user';
 let activeBiomeConfig: { surface: number; underground: number; flora: number } | null = null;
+let activeWorldDifficulty: WorldDifficulty = 'normal';
+let activeCustomModeRules: CustomModeRules | null = null;
+
+const getDifficultyDamageMultiplier = (diff: WorldDifficulty, customRules?: CustomModeRules | null): number => {
+  if (diff === 'peaceful') return 0;
+  let mult = diff === 'easy' ? 0.65 : diff === 'hard' ? 1.45 : 1.0;
+  if (gameState.normalizedMode() === 'hardcore') mult *= 1.35;
+  if (customRules && typeof customRules.damageMultiplier === 'number') {
+    mult *= Math.max(0, customRules.damageMultiplier);
+  }
+  return mult;
+};
+
+const isSurvivalOrAdventureOrCustomDamage = (gm: string): boolean => {
+  const m = normalizeGameMode(gm);
+  return m === 'survival' || m === 'hardcore' || m === 'adventure' || m === 'minigames' || m === 'custom';
+};
+
+const isInventoryDropMode = (gm: string): boolean => {
+  const m = normalizeGameMode(gm);
+  return m === 'survival' || m === 'hardcore' || m === 'minigames' || m === 'custom';
+};
 
 const worldSeeds = new Map<string, { 
     noise: (x: number, z: number) => number; 
@@ -265,16 +291,22 @@ const getSeededRandom = (seed: number, x: number, z: number, offset: number) => 
 };
 
 const getNoiseForWorld = (worldId: string) => {
-  const existing = worldSeeds.get(worldId);
+  const cacheKey = `${worldId}:${activeWorldSeed || 0}`;
+  const existing = worldSeeds.get(cacheKey);
   if (existing) return existing;
 
-  // Generate stable seed from worldId hash
-  let hash = 0;
-  for (let i = 0; i < worldId.length; i++) {
-    hash = (hash << 5) - hash + worldId.charCodeAt(i);
-    hash |= 0;
+  // Prefer deterministic numeric seed when provided, falling back to worldId hash
+  let seed = 0;
+  if (activeWorldSeed && Number.isFinite(activeWorldSeed) && activeWorldSeed > 0) {
+    seed = Math.abs(Math.floor(activeWorldSeed)) % 100000;
+  } else {
+    let hash = 0;
+    for (let i = 0; i < worldId.length; i++) {
+      hash = (hash << 5) - hash + worldId.charCodeAt(i);
+      hash |= 0;
+    }
+    seed = Math.abs(hash) % 100000;
   }
-  const seed = Math.abs(hash) % 100000;
   
   const wNoise = createNoise(seed);
   const wBiomeNoise = createNoise(seed + 500);
@@ -292,7 +324,7 @@ const getNoiseForWorld = (worldId: string) => {
     tempNoiseFun: wTemp,
     seed 
   };
-  worldSeeds.set(worldId, res);
+  worldSeeds.set(cacheKey, res);
   return res;
 };
 
@@ -978,8 +1010,19 @@ interface VoxelWorldProps {
   worldId?: string;
   initialEdits?: Record<string, number>;
   onBlockEdit?: (x: number, y: number, z: number, blockType: BlockType, oldBlockType?: BlockType, isSystemUpdate?: boolean, skipInventoryDrop?: boolean) => void;
-  gameMode?: 'creative' | 'survival' | 'adventure' | 'spectator' | 'creativo' | 'supervivencia' | 'aventura' | 'espectador';
+  gameMode?: OfficialGameMode | string;
   worldType?: 'flat' | 'normal' | 'edge_farlands' | 'plano' | 'plano_infinito' | 'infdev' | 'infdev_mobile' | 'debug';
+  seed?: number;
+  difficulty?: WorldDifficulty;
+  dayNightCycle?: boolean;
+  boundaryRadius?: number;
+  customModeRules?: CustomModeRules | null;
+  minigameConfig?: MinigameConfig | null;
+  hardcoreDead?: boolean;
+  onHardcoreDeath?: () => void;
+  addonEffects?: ActiveAddonEffects;
+  chunkPreset?: ChunkPresetId;
+  textureProfile?: TextureProfileId;
   onSelectBlock?: (block: BlockType) => void;
   onOpenCraftingTable?: () => void;
   onOpenFurnace?: (furnaceKey?: string) => void;
@@ -1392,12 +1435,12 @@ const Animal = React.memo<{
     setFlashRed(true);
     setTimeout(() => setFlashRed(false), 200);
 
-    // Play entity hurt sound
-    playHurtSound();
+    // Play spatial creature hurt sound
+    playCreatureSound(data.type, 'hurt', data.pos);
 
     // Neutral mobs retaliate when struck by non-creative players or AI companion
-    const gm = (gameState as any).gameMode;
-    const isPlayerImmune = gm === 'creative' || gm === 'creativo' || gm === 'spectator' || gm === 'espectador';
+    const gm = normalizeGameMode((gameState as any).gameMode);
+    const isPlayerImmune = gm === 'creative' || gm === 'spectator' || Boolean(activeCustomModeRules?.invulnerable);
     if ((opts?.isCompanion || !isPlayerImmune) && (data.type === EntityType.ZOMBIFIED_PIGLIN || data.type === EntityType.ENDERMAN)) {
       (data as any).isAngry = true;
     }
@@ -1542,7 +1585,7 @@ const Animal = React.memo<{
 
   // Creeper TNT blast logic
   const explodeCreeper = () => {
-    playExplosionSound();
+    playExplosionSound(data.pos);
     
     const ex = data.pos.x;
     const ey = data.pos.y;
@@ -1647,10 +1690,11 @@ const Animal = React.memo<{
       );
 
       if (dist < 4.8) {
-        const gm = (gameState as any).gameMode;
-        const isPlayerImmune = gm === 'creative' || gm === 'creativo' || gm === 'spectator' || gm === 'espectador';
+        const gm = normalizeGameMode((gameState as any).gameMode);
+        const isPlayerImmune = gm === 'creative' || gm === 'spectator' || Boolean(activeCustomModeRules?.invulnerable) || activeWorldDifficulty === 'peaceful';
         if (!isPlayerImmune) {
-          const rawDamage = Math.max(2, Math.round((4.8 - dist) * 3.2));
+          const diffMult = getDifficultyDamageMultiplier(activeWorldDifficulty, activeCustomModeRules);
+          const rawDamage = Math.max(2, Math.round((4.8 - dist) * 3.2 * diffMult));
           const damage = applyArmorMitigation(rawDamage, equippedArmorRef?.current);
           gameState.setHealth(Math.max(0, gameState.health - damage));
           playHurtSound();
@@ -1677,9 +1721,8 @@ const Animal = React.memo<{
   // Skeleton archery bow fire
   const shootBow = (targetPos?: Vector3D, targetIsCompanion = false) => {
     if (!spawnArrow) return;
-    playBowShootSound();
-
     const headPos = { x: data.pos.x, y: data.pos.y + 1.2, z: data.pos.z };
+    playBowShootSound(headPos);
     const aimTarget = targetPos || playerPosRef.current;
     if (!aimTarget) return;
 
@@ -2591,13 +2634,27 @@ const Animal = React.memo<{
 
     if (data.type === EntityType.CAT) {
       if (state.clock.elapsedTime - lastSoundPlayRef.current > 12 && Math.random() < 0.04) {
-        playCatSound();
+        playCatSound(data.pos);
         lastSoundPlayRef.current = state.clock.elapsedTime;
       }
+    } else if (
+      (data.type === EntityType.SHEEP ||
+        data.type === EntityType.PIG ||
+        data.type === EntityType.CHICKEN ||
+        data.type === EntityType.FROG ||
+        data.type === EntityType.WOLF ||
+        data.type === EntityType.VILLAGER ||
+        data.type === EntityType.SKELETON ||
+        data.type === EntityType.ENDERMAN) &&
+      state.clock.elapsedTime - lastSoundPlayRef.current > 14 &&
+      Math.random() < 0.025
+    ) {
+      playCreatureSound(data.type, 'ambient', data.pos);
+      lastSoundPlayRef.current = state.clock.elapsedTime;
     }
 
     // --- Hoglin logic (targets non-immune player or AI companion) ---
-    if (data.type === EntityType.HOGLIN) {
+    if (data.type === EntityType.HOGLIN && activeWorldDifficulty !== 'peaceful') {
       if (combatTargetPos && combatTargetDist < 18) {
         isAggro = true;
         targetRot = Math.atan2(combatTargetPos.x - data.pos.x, combatTargetPos.z - data.pos.z);
@@ -2607,12 +2664,13 @@ const Animal = React.memo<{
 
     // --- Hostile Overworld Mobs (target non-immune player or AI companion) ---
     if (
-      data.type === EntityType.ZOMBIE ||
-      data.type === EntityType.FROZEN_ZOMBIE ||
-      data.type === EntityType.CREEPER ||
-      data.type === EntityType.SKELETON ||
-      data.type === EntityType.SNOW_SKELETON ||
-      data.type === EntityType.SWAMP_SKELETON
+      activeWorldDifficulty !== 'peaceful' &&
+      (data.type === EntityType.ZOMBIE ||
+        data.type === EntityType.FROZEN_ZOMBIE ||
+        data.type === EntityType.CREEPER ||
+        data.type === EntityType.SKELETON ||
+        data.type === EntityType.SNOW_SKELETON ||
+        data.type === EntityType.SWAMP_SKELETON)
     ) {
       if (combatTargetPos && combatTargetDist < 16) {
         isAggro = true;
@@ -2621,7 +2679,7 @@ const Animal = React.memo<{
         if (data.type === EntityType.ZOMBIE || data.type === EntityType.FROZEN_ZOMBIE) {
           speed = data.type === EntityType.FROZEN_ZOMBIE ? 1.68 : 1.5;
           if (state.clock.elapsedTime - lastSoundPlayRef.current > 8 && Math.random() < 0.05) {
-            playZombieSound();
+            playZombieSound(data.pos);
             lastSoundPlayRef.current = state.clock.elapsedTime;
           }
         } else if (data.type === EntityType.CREEPER) {
@@ -2630,7 +2688,7 @@ const Animal = React.memo<{
             if (!fuseActiveRef.current) {
               fuseActiveRef.current = true;
               setFusePulse(true);
-              playCreeperSizzle();
+              playCreeperSizzle(data.pos);
             }
             fuseTimerRef.current += minDelta;
             if (fuseTimerRef.current >= 1.5) {
@@ -3152,8 +3210,9 @@ const Animal = React.memo<{
                 ? 1.05
                 : 0;
 
-    if (meleeThresh > 0) {
-      const playerHit = !isPlayerImmune && dist < meleeThresh && Math.abs((pPos.y - 1.5) - data.pos.y) < 2.2;
+    if (meleeThresh > 0 && activeWorldDifficulty !== 'peaceful') {
+      const customImmune = Boolean(activeCustomModeRules?.invulnerable);
+      const playerHit = !isPlayerImmune && !customImmune && dist < meleeThresh && Math.abs((pPos.y - 1.5) - data.pos.y) < 2.2;
       const compHit =
         canTargetCompanion &&
         compPos &&
@@ -3164,7 +3223,8 @@ const Animal = React.memo<{
         attackCooldownRef.current -= minDelta;
         if (attackCooldownRef.current <= 0) {
           attackCooldownRef.current = data.type === EntityType.HOGLIN ? 1.15 : 1.0;
-          const meleeDmg = data.type === EntityType.HOGLIN || data.type === EntityType.ENDERMAN ? 4 : isSkelType ? 2 : 3;
+          const baseMeleeDmg = data.type === EntityType.HOGLIN || data.type === EntityType.ENDERMAN ? 4 : isSkelType ? 2 : 3;
+          const meleeDmg = Math.max(1, Math.round(baseMeleeDmg * getDifficultyDamageMultiplier(activeWorldDifficulty, activeCustomModeRules)));
           if (compHit && (!playerHit || compDist <= dist) && compCombat) {
             const mobLabel =
               data.type === EntityType.HOGLIN
@@ -3180,6 +3240,7 @@ const Animal = React.memo<{
           } else if (playerHit) {
             const mitigatedDmg = applyArmorMitigation(meleeDmg, equippedArmorRef?.current);
             gameState.setHealth(Math.max(0, gameState.health - mitigatedDmg));
+            playCreatureSound(data.type, 'attack', data.pos);
             playHurtSound();
           }
         }
@@ -5069,7 +5130,8 @@ const ChunkLayer = React.memo<{
   doorAxes: Record<string, boolean>;
   bedRots?: Record<string, number>;
   currentBlockRef: React.MutableRefObject<BlockType>;
-}>(({ type, instances, onInteraction, cx, cz, openDoors, doorAxes, bedRots, currentBlockRef }) => {
+  textureRevision?: number;
+}>(({ type, instances, onInteraction, cx, cz, openDoors, doorAxes, bedRots, currentBlockRef, textureRevision = 0 }) => {
   const meshRef = useRef<THREE.InstancedMesh>(null);
   const count = instances.length / 3;
   // Monotonic capacity per (cx, cz, type) bucket so breaking a block NEVER tears down/recreates the InstancedMesh
@@ -5177,7 +5239,7 @@ const ChunkLayer = React.memo<{
 
   const material = useMemo(
     () => TextureCache.getMaterial(type) || new THREE.MeshLambertMaterial({ color: BLOCK_COLORS[type] || '#ffffff' }),
-    [type]
+    [type, textureRevision]
   );
 
   const meshArgs = useMemo(
@@ -5227,7 +5289,8 @@ const DoorChunkLayer = React.memo<{
   cz: number;
   doorAxes: Record<string, boolean>;
   currentBlockRef: React.MutableRefObject<BlockType>;
-}>(({ type, instances, onInteraction, cx, cz, doorAxes, currentBlockRef }) => {
+  textureRevision?: number;
+}>(({ type, instances, onInteraction, cx, cz, doorAxes, currentBlockRef, textureRevision = 0 }) => {
   const openDoors = React.useContext(DoorStateContext);
   return (
     <ChunkLayer
@@ -5239,6 +5302,7 @@ const DoorChunkLayer = React.memo<{
       openDoors={openDoors}
       doorAxes={doorAxes}
       currentBlockRef={currentBlockRef}
+      textureRevision={textureRevision}
     />
   );
 });
@@ -5254,6 +5318,7 @@ interface ChunkProps {
   onInteraction: (pos: THREE.Vector3, n: THREE.Vector3, clientX: number, clientY: number, button?: number) => void;
   currentBlockRef: React.MutableRefObject<BlockType>;
   chunkColorMap?: Record<string, string>;
+  textureRevision?: number;
 }
 
 const isChunkBlockTransparent = (b: number) =>
@@ -5316,7 +5381,7 @@ const isColorableCubeBlock = (type: BlockType): boolean =>
   type !== BlockType.PORTAL &&
   type !== BlockType.END_PORTAL;
 
-const Chunk = React.memo<ChunkProps>(({ cx, cz, blocks, neighborPX, neighborNX, neighborPZ, neighborNZ, onInteraction, currentBlockRef, chunkColorMap }) => {
+const Chunk = React.memo<ChunkProps>(({ cx, cz, blocks, neighborPX, neighborNX, neighborPZ, neighborNZ, onInteraction, currentBlockRef, chunkColorMap, textureRevision = 0 }) => {
   // Split interior (14x14 = 196 columns, never depends on neighbor chunks!) from perimeter (60 columns)
   // and bound every column loop by getChunkMaxY(blocks) so streaming neighbors never re-scans all 56,320 voxels.
   const maxY = useMemo(() => Math.min(WORLD_HEIGHT - 1, getChunkMaxY(blocks) + 1), [blocks]);
@@ -5508,6 +5573,7 @@ const Chunk = React.memo<ChunkProps>(({ cx, cz, blocks, neighborPX, neighborNX, 
             cz={cz}
             doorAxes={doorAxes}
             currentBlockRef={currentBlockRef}
+            textureRevision={textureRevision}
           />
         ) : (
           <ChunkLayer
@@ -5521,6 +5587,7 @@ const Chunk = React.memo<ChunkProps>(({ cx, cz, blocks, neighborPX, neighborNX, 
             doorAxes={EMPTY_DOOR_AXES}
             bedRots={type === BlockType.BED || type === BlockType.BED_HEAD ? bedRots : undefined}
             currentBlockRef={currentBlockRef}
+            textureRevision={textureRevision}
           />
         )
       )}
@@ -5816,7 +5883,7 @@ const Player: React.FC<{
   getCollisionHeight: (x: number, z: number, currentY: number) => number;
   checkSolid: (x: number, y: number, z: number) => boolean;
   perspective: 'first' | 'second' | 'third';
-  gameMode?: 'creative' | 'survival' | 'adventure' | 'spectator' | 'creativo' | 'supervivencia' | 'aventura' | 'espectador';
+  gameMode?: OfficialGameMode | string;
   worldType?: string;
   chunks: Record<string, Uint8Array>;
   playerPosRef: React.MutableRefObject<Vector3D>;
@@ -5842,7 +5909,14 @@ const Player: React.FC<{
   celebrateTrigger?: number;
   interactTrigger?: number;
   localAnimStateRef?: React.MutableRefObject<PlayerAnimSyncState>;
-}> = ({ moveVector, lookOffsetRef, onUpdatePos, isJumping, getCollisionHeight, checkSolid, perspective, gameMode = 'survival', worldType = 'normal', chunks, playerPosRef, playerPos, onPortalTeleport, autoJumpEnabled = true, isZooming = false, fov = 65, particlesRef, attackTrigger, characterSkin = 'cyber', customSkin, currentBlock, playerPoseRef, externalMoveVectorRef, localSwingSeqRef, playerRuntimeFlagsRef, hasIceSkates = false, reduceVisualEffects = false, equippedArmor, isSprinting = false, isCrouching = false, celebrateTrigger = 0, interactTrigger = 0, localAnimStateRef }) => {
+  difficulty?: WorldDifficulty;
+  customModeRules?: CustomModeRules | null;
+  boundaryRadius?: number;
+  addonEffects?: ActiveAddonEffects;
+  hardcoreDead?: boolean;
+  onHardcoreDeath?: () => void;
+  weather?: 'clear' | 'rain' | 'snow' | 'thunderstorm' | 'snow_rain';
+}> = ({ moveVector, lookOffsetRef, onUpdatePos, isJumping, getCollisionHeight, checkSolid, perspective, gameMode = 'survival', worldType = 'normal', chunks, playerPosRef, playerPos, onPortalTeleport, autoJumpEnabled = true, isZooming = false, fov = 65, particlesRef, attackTrigger, characterSkin = 'cyber', customSkin, currentBlock, playerPoseRef, externalMoveVectorRef, localSwingSeqRef, playerRuntimeFlagsRef, hasIceSkates = false, reduceVisualEffects = false, equippedArmor, isSprinting = false, isCrouching = false, celebrateTrigger = 0, interactTrigger = 0, localAnimStateRef, difficulty = 'normal', customModeRules = null, boundaryRadius, addonEffects = EMPTY_ADDON_EFFECTS, hardcoreDead = false, onHardcoreDeath, weather = 'clear' }) => {
   const onPortalTeleportRef = useRef(onPortalTeleport);
   onPortalTeleportRef.current = onPortalTeleport;
   const { camera } = useThree();
@@ -5931,11 +6005,17 @@ const Player: React.FC<{
   const moveVectorRef = externalMoveVectorRef || internalMoveVectorRef;
   const isJumpingRef = useRef(isJumping);
   isJumpingRef.current = isJumping;
-  const gameModeRef = useRef(gameMode);
+  const gameModeRef = useRef<string>(gameMode);
   gameModeRef.current = gameMode;
   const perspectiveRef = useRef(perspective);
   perspectiveRef.current = perspective;
-  const isSpectator = gameMode === 'spectator' || gameMode === 'espectador';
+  const normPlayerMode = normalizeGameMode(gameMode);
+  const isSpectator = normPlayerMode === 'spectator';
+  const hasDoubleJumpedRef = useRef(false);
+  const hardcoreTriggeredRef = useRef(false);
+  useEffect(() => {
+    if (!hardcoreDead) hardcoreTriggeredRef.current = false;
+  }, [hardcoreDead]);
   const onUpdatePosRef = useRef(onUpdatePos);
   onUpdatePosRef.current = onUpdatePos;
   const recentReportedRef = useRef<Vector3D[]>([]);
@@ -5998,6 +6078,9 @@ const Player: React.FC<{
         }
     }
     const minDelta = Math.min(delta, 0.05);
+    if (hardcoreDead && normalizeGameMode(gameModeRef.current) !== 'spectator') {
+      return;
+    }
     const lookSpeed = 0.004;
     
     // Slow down speed dynamically when approaching or entering Far Lands (X/Z boundaries)
@@ -6039,8 +6122,12 @@ const Player: React.FC<{
     const hTop = 0.3;
     const eps = 0.001;
 
-    const isCreative = gameModeRef.current === 'creative' || gameModeRef.current === 'creativo';
-    const isSpectator = gameModeRef.current === 'spectator' || gameModeRef.current === 'espectador';
+    const modeNorm = normalizeGameMode(gameModeRef.current);
+    const isCreative = modeNorm === 'creative';
+    const isSpectator = modeNorm === 'spectator';
+    const isInvulnerableMode = isCreative || isSpectator || Boolean(customModeRules?.invulnerable);
+    const isFlyCapable = isCreative || Boolean(customModeRules?.allowFly);
+    const hungerEnabledForMode = !isInvulnerableMode && (customModeRules ? customModeRules.hungerEnabled : modeNorm !== 'minigames');
 
     // Water detection at feet, waist, and eyes
     const blockAtFeet = !isSpectator && getBlockTypeAt(px, py - 1.42, pz) === BlockType.WATER;
@@ -6056,15 +6143,21 @@ const Player: React.FC<{
       !effectiveCrouch &&
       !isHeadUnderwater &&
       !isSpectator &&
-      (isCreative || gameState.food > 4);
+      (!hungerEnabledForMode || gameState.food > 4);
 
     if (isInWater && !isFlying.current) {
-      moveSpeed *= gameState.aquaticPerk ? 1.18 : 0.76;
+      moveSpeed *= (gameState.aquaticPerk || addonEffects?.aquaLungs) ? 1.2 : 0.76;
     }
     if (effectiveCrouch) {
       moveSpeed *= 0.56;
     } else if (effectiveSprint) {
       moveSpeed *= 1.38;
+    }
+    if (addonEffects?.speedMultiplier && addonEffects.speedMultiplier !== 1) {
+      moveSpeed *= addonEffects.speedMultiplier;
+    }
+    if (customModeRules?.moveSpeedMultiplier && customModeRules.moveSpeedMultiplier > 0) {
+      moveSpeed *= customModeRules.moveSpeedMultiplier;
     }
 
     let dx = 0;
@@ -6142,7 +6235,7 @@ const Player: React.FC<{
       }
     }
 
-    if (isCreative) {
+    if (isFlyCapable) {
       if (isJumpingRef.current && !wasJumping.current) {
         if (state.clock.elapsedTime - lastJumpTime.current < 0.3) {
           isFlying.current = !isFlying.current;
@@ -6157,6 +6250,7 @@ const Player: React.FC<{
     } else {
       isFlying.current = false;
     }
+    const pressedJumpNow = isJumpingRef.current && !wasJumping.current;
     wasJumping.current = isJumpingRef.current;
 
     let dy = 0;
@@ -6177,8 +6271,9 @@ const Player: React.FC<{
       }
       dy = velocityY.current * minDelta;
     } else if (isInWater) {
+      hasDoubleJumpedRef.current = false;
       // Swimming & buoyancy physics in water
-      const swimUpSpeed = gameState.aquaticPerk ? 5.8 : 4.7;
+      const swimUpSpeed = (gameState.aquaticPerk || addonEffects?.aquaLungs) ? 5.8 : 4.7;
       if (isJumpingRef.current) {
         if (!isHeadUnderwater && isDeepSwim) {
           // Strong surface bob / shore exit jump
@@ -6188,7 +6283,7 @@ const Player: React.FC<{
         }
       } else if (dirLen > 0.05 && Math.abs(pitch.current) > 0.22 && isDeepSwim) {
         // Dive or rise along look pitch when swimming forward
-        const pitchVy = Math.sin(pitch.current) * (gameState.aquaticPerk ? 5.2 : 3.9);
+        const pitchVy = Math.sin(pitch.current) * ((gameState.aquaticPerk || addonEffects?.aquaLungs) ? 5.2 : 3.9);
         velocityY.current = THREE.MathUtils.damp(velocityY.current, pitchVy, 8, minDelta);
       } else if (isHeadUnderwater) {
         // Gentle neutral sink when underwater and idle
@@ -6203,7 +6298,12 @@ const Player: React.FC<{
       velocityY.current = Math.max(-6.5, Math.min(6.8, velocityY.current));
       dy = velocityY.current * minDelta;
     } else {
-      velocityY.current -= 25.0 * minDelta;
+      if (addonEffects?.jetpackThrusters && isJumpingRef.current) {
+        velocityY.current = Math.min(8.2, velocityY.current + 38.0 * minDelta);
+      } else {
+        const gravScale = customModeRules?.gravityScale ?? 1.0;
+        velocityY.current -= 25.0 * gravScale * minDelta;
+      }
       dy = velocityY.current * minDelta;
     }
 
@@ -6318,6 +6418,14 @@ const Player: React.FC<{
     py = pMinY + hBottom;
     pz = pMinZ + r;
 
+    if (boundaryRadius && boundaryRadius > 0) {
+      px = Math.max(-boundaryRadius, Math.min(boundaryRadius, px));
+      pz = Math.max(-boundaryRadius, Math.min(boundaryRadius, pz));
+    }
+    if (isGrounded) {
+      hasDoubleJumpedRef.current = false;
+    }
+
     const actualMoved = Math.hypot(px - startPx, pz - startPz);
     if (actualMoved > 0.001 && !isFlying.current) {
       stepTimer.current += actualMoved * 2.5;
@@ -6389,8 +6497,25 @@ const Player: React.FC<{
 
     if (isJumpingRef.current && isGrounded && !isFlying.current && !isDeepSwim) {
         velocityY.current = 8.5;
-        if (!isCreative) {
+        if (hungerEnabledForMode) {
             gameState.addExhaustion(0.1);
+        }
+    } else if (pressedJumpNow && !isGrounded && !isFlying.current && !isInWater && addonEffects?.doubleJump && !hasDoubleJumpedRef.current) {
+        hasDoubleJumpedRef.current = true;
+        velocityY.current = 8.2;
+        if (particlesRef?.current && particlesRef.current.length < 110) {
+          particlesRef.current.push({
+            id: Date.now() + Math.random(),
+            x: px,
+            y: py - 1.4,
+            z: pz,
+            vx: 0,
+            vy: -0.6,
+            vz: 0,
+            color: '#38bdf8',
+            size: 0.14,
+            life: 0.45,
+          });
         }
     }
 
@@ -6411,7 +6536,7 @@ const Player: React.FC<{
     }
 
     // Oxygen / drowning update
-    if (!isSpectator) {
+    if (!isInvulnerableMode && !addonEffects?.aquaLungs) {
       const tookDrownDamage = gameState.updateWaterState(isInWater, isHeadUnderwater, minDelta);
       if (tookDrownDamage) {
         playHurtSound();
@@ -6422,23 +6547,27 @@ const Player: React.FC<{
 
     // Exhaustion for walking, sprinting, or swimming
     if ((isGrounded || isInWater) && (dx !== 0 || dz !== 0)) {
-        if (!isCreative) {
+        if (hungerEnabledForMode) {
             const dist = Math.sqrt(dx*dx + dz*dz);
             gameState.addExhaustion(dist * (isInWater ? 0.065 : effectiveSprint ? 0.08 : 0.05));
         }
     }
 
-    if (isCreative || isSpectator) {
+    if (isInvulnerableMode) {
         if (gameState.health < 20) gameState.setHealth(20);
         if (gameState.food < 20) gameState.setFood(20);
-        if (py < 0 && isCreative) {
+        if (py < 0 && (isCreative || customModeRules?.invulnerable)) {
             py = (isFlat ? 55 : getWorldHeight(0, 0).h) + 2;
             px = 0;
             pz = 0;
             velocityY.current = 0;
         }
     } else {
-        gameState.applyStarvation(minDelta);
+        if (hungerEnabledForMode) {
+          gameState.applyStarvation(minDelta);
+        } else if (addonEffects?.phoenixRegen && gameState.health < 20 && Math.random() < minDelta * 0.6) {
+          gameState.setHealth(Math.min(20, gameState.health + 1));
+        }
         if (py < 0) {
             gameState.setHealth(gameState.health - minDelta * 10);
         }
@@ -6458,15 +6587,22 @@ const Player: React.FC<{
         }
     }
 
-    if (gameState.health <= 0) {
-        px = 0;
-        pz = 0;
-        py = (isFlat ? 55 : getWorldHeight(0, 0).h) + 2;
-        velocityY.current = 0;
-        gameState.setHealth(20);
-        gameState.setFood(20);
-        gameState.air = 20;
-        gameState.exhaustion = 0;
+    if (gameState.health <= 0 && !isInvulnerableMode) {
+        if (modeNorm === 'hardcore') {
+          if (!hardcoreTriggeredRef.current) {
+            hardcoreTriggeredRef.current = true;
+            onHardcoreDeath?.();
+          }
+        } else {
+          px = 0;
+          pz = 0;
+          py = (isFlat ? 55 : getWorldHeight(0, 0).h) + 2;
+          velocityY.current = 0;
+          gameState.setHealth(20);
+          gameState.setFood(20);
+          gameState.air = 20;
+          gameState.exhaustion = 0;
+        }
     }
 
     // Lava and Portal fluid checks
@@ -6512,13 +6648,17 @@ const Player: React.FC<{
       const isInsideLava = getBlockTypeAt(px, py, pz) === BlockType.LAVA || 
                            getBlockTypeAt(px, py - 0.8, pz) === BlockType.LAVA || 
                            getBlockTypeAt(px, py - 1.5, pz) === BlockType.LAVA;
-      if (isInsideLava && !isCreative && !isSpectator) {
+      if (isInsideLava && !isInvulnerableMode) {
         lavaDamageTimerRef.current += minDelta;
         if (lavaDamageTimerRef.current >= 0.5) {
           lavaDamageTimerRef.current = 0;
-          const lavaDmg = applyArmorMitigation(4, equippedArmor);
-          gameState.setHealth(Math.max(0, gameState.health - lavaDmg));
-          playHurtSound();
+          const dmgMult = difficulty === 'peaceful' ? 0 : getDifficultyDamageMultiplier(difficulty, customModeRules);
+          const addonMult = addonEffects?.incomingDamageMultiplier ?? 1;
+          const lavaDmg = Math.max(0, Math.round(applyArmorMitigation(4, equippedArmor) * dmgMult * addonMult));
+          if (lavaDmg > 0) {
+            gameState.setHealth(Math.max(0, gameState.health - lavaDmg));
+            playHurtSound();
+          }
         }
       } else {
         lavaDamageTimerRef.current = 0;
@@ -6689,6 +6829,8 @@ const Player: React.FC<{
         }
     }
 
+    setAudioListenerPose({ x: px, y: py, z: pz }, yaw.current);
+
     if (now - lastAmbientUpdate.current > 250) {
         lastAmbientUpdate.current = now;
         try {
@@ -6699,8 +6841,8 @@ const Player: React.FC<{
             getBlockTypeAt(px - 1, py - 1, pz) === BlockType.WATER ||
             getBlockTypeAt(px, py - 1, pz + 1) === BlockType.WATER ||
             getBlockTypeAt(px, py - 1, pz - 1) === BlockType.WATER;
-
-          updateAmbientEnvironment(isUnder, isNear, py);
+          const curBiome = getWorldHeight(px, pz).biome;
+          updateAmbientEnvironment(isUnder, isNear, py, curBiome, weather);
         } catch (e) {}
     }
   });
@@ -6771,8 +6913,14 @@ const NightMobSpawner: React.FC<NightMobSpawnerProps> = ({
       const sunY = Math.sin(gameTimeRef.current) * 150;
       const isNight = sunY < 0; // properly night
       
-      const isCreative = gameState.gameMode === 'creative' || gameState.gameMode === 'creativo';
-      const isNoMobWorld = activeWorldType === 'debug' || activeWorldType === 'flat' || activeWorldType === 'plano' || activeWorldType === 'plano_infinito';
+      const isCreative = gameState.isCreative() || gameState.isSpectator();
+      const isNoMobWorld =
+        activeWorldType === 'debug' ||
+        activeWorldType === 'flat' ||
+        activeWorldType === 'plano' ||
+        activeWorldType === 'plano_infinito' ||
+        activeWorldDifficulty === 'peaceful' ||
+        (activeCustomModeRules ? !activeCustomModeRules.mobSpawning : false);
       if (isNight && !isCreative && !isNoMobWorld) {
         const currentEntities = { ...entitiesRef.current };
         let hostileCount = 0;
@@ -7343,6 +7491,17 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
     perspective = 'first', fov = 65, isZooming = false, ultraOptimization = false,
     worldId, initialEdits, onBlockEdit,
     gameMode = 'survival', worldType = 'normal',
+    seed,
+    difficulty = 'normal',
+    dayNightCycle = true,
+    boundaryRadius,
+    customModeRules = null,
+    minigameConfig = null,
+    hardcoreDead = false,
+    onHardcoreDeath,
+    addonEffects = EMPTY_ADDON_EFFECTS,
+    chunkPreset,
+    textureProfile = 'normal',
     onSelectBlock,
     onOpenCraftingTable,
     onOpenFurnace,
@@ -7400,11 +7559,21 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
     onPerfTelemetry,
 }) => {
   activeWorldId = worldId || 'temp';
+  activeWorldSeed = typeof seed === 'number' && !isNaN(seed) ? seed : 0;
   activeWorldType = worldType || 'normal';
   activeDimension = dimension;
   activeUserRole = userRole;
   activeBiomeConfig = biomeConfig;
   activeNoiseConfig = noiseConfig || DEFAULT_NOISE_CONFIG;
+  activeWorldDifficulty = difficulty;
+  activeCustomModeRules = customModeRules || null;
+  const addonEffectsRef = useRef<ActiveAddonEffects>(addonEffects || EMPTY_ADDON_EFFECTS);
+  addonEffectsRef.current = addonEffects || EMPTY_ADDON_EFFECTS;
+  const [textureRevision, setTextureRevision] = useState(0);
+  useEffect(() => {
+    TextureCache.setProfile(textureProfile || 'normal');
+    setTextureRevision((prev) => prev + 1);
+  }, [textureProfile]);
   const playerPosRef = useRef(playerPos);
   const lastWorldReportedRef = useRef<Vector3D[]>([]);
   const onFrozenZombieDefeatedRef = useRef(onFrozenZombieDefeated);
@@ -7657,7 +7826,7 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
     activeBreakRef.current = null;
     isHoldingBreakRef.current = false;
     clearNoiseCaches();
-  }, [dimension, worldId]);
+  }, [dimension, worldId, seed]);
 
   const spawnWorldDrops = useCallback((items: Array<{ type: BlockType; count: number }>, origin: Vector3D) => {
     if (!Array.isArray(items) || items.length === 0) return;
@@ -10120,7 +10289,7 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
     }
 
     // Prune far-away chunks to free up GPU and system memory (keep 3x3 simulation window around autonomous AI at ANY distance)
-    const PRUNE_DISTANCE = viewDist + 1;
+    const PRUNE_DISTANCE = viewDist + Math.max(1, perfConfig?.unloadMargin ?? 1);
     const agentActivePos = geminiAgentConfig?.enabled ? (geminiAgentPosRef?.current || autonomousAgentCombatRef.current.pos) : null;
     const ccx = agentActivePos ? Math.floor(agentActivePos.x / CHUNK_SIZE) : pcx;
     const ccz = agentActivePos ? Math.floor(agentActivePos.z / CHUNK_SIZE) : pcz;
@@ -10196,7 +10365,7 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
         while (
           processedCount < maxBatches &&
           pendingChunksRef.current.length > 0 &&
-          (processedCount === 0 || performance.now() - batchStartMs < 4.0)
+          (processedCount === 0 || performance.now() - batchStartMs < (perfConfig?.meshBudgetMs ?? 4.0))
         ) {
           const nextKey = pendingChunksRef.current.shift();
           if (!nextKey) break;
@@ -10313,15 +10482,17 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
   }, []);
 
   const executeBreak = useCallback((point: THREE.Vector3, normal: THREE.Vector3, opts?: { skipEntityAssist?: boolean; spawnPhysicalDrop?: boolean }): McpActionResult => {
-    if (gameModeRef.current === 'adventure' || gameModeRef.current === 'aventura' || gameModeRef.current === 'spectator' || gameModeRef.current === 'espectador') {
+    const breakNormMode = normalizeGameMode(gameModeRef.current);
+    if (breakNormMode === 'spectator' || (breakNormMode === 'custom' && activeCustomModeRules && !activeCustomModeRules.allowBreak)) {
       return { ok: false, action: 'break_blocked', message: `Cannot break blocks in ${gameModeRef.current} mode` };
     }
 
-    // Limit reach distance using stable playerPosRef
+    // Limit reach distance using stable playerPosRef (+ addons)
+    const maxReach = 7.5 + (addonEffectsRef.current?.extraReachBlocks ?? 0);
     const currPos = playerPosRef.current;
     const playerVec = new THREE.Vector3(currPos.x, currPos.y, currPos.z);
-    if (playerVec.distanceTo(point) > 7.5) {
-      return { ok: false, action: 'out_of_reach', message: 'Target is out of reach (>7.5 blocks)' };
+    if (playerVec.distanceTo(point) > maxReach) {
+      return { ok: false, action: 'out_of_reach', message: `Target is out of reach (>${maxReach} blocks)` };
     }
 
     // Melee Hitbox Assist: only intercept break if click point is strictly inside/close to the entity's actual hitbox
@@ -10396,6 +10567,11 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
     }
 
     const { wx, wy, wz, k, lx, ly, lz, idx, block: brokenBlock } = hit;
+
+    if (breakNormMode === 'adventure' && !canAdventureInteractOrBreak(brokenBlock, currentBlockRef.current, 'break')) {
+      triggerInGameMessageRef.current('🛡️ En modo Aventura necesitas la herramienta correcta o un bloque frágil.');
+      return { ok: false, action: 'break_blocked', message: 'Adventure mode prevents breaking this block with current tool' };
+    }
 
     // Break block
     const mutatedChunks: Record<string, Uint8Array> = {};
@@ -10492,11 +10668,99 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
         return next;
       });
     }
-    const isSurvivalMode = gameModeRef.current === 'survival' || gameModeRef.current === 'supervivencia';
-    const shouldSpawnPhysicalDrop = Boolean(opts?.spawnPhysicalDrop && isSurvivalMode);
+    const isInventoryMode = isInventoryDropMode(gameModeRef.current);
+    const shouldSpawnPhysicalDrop = Boolean(opts?.spawnPhysicalDrop && isInventoryMode);
     if (onBlockEditRef.current) {
       const dropType = brokenBlock === BlockType.BED_HEAD ? BlockType.BED : brokenBlock;
       (onBlockEditRef.current as any)(wx, wy, wz, BlockType.AIR, dropType, false, shouldSpawnPhysicalDrop);
+    }
+
+    const extraAddonBrokenBlocks: Array<{ x: number; y: number; z: number; block: BlockType }> = [];
+    const activeAddons = addonEffectsRef.current;
+    const extraBreakTargets: Array<[number, number, number]> = [];
+    if (activeAddons?.veinMiner && isOreBlockForVeinMiner(brokenBlock)) {
+      const visited = new Set<string>([`${wx},${wy},${wz}`]);
+      const queue: Array<[number, number, number]> = [[wx, wy, wz]];
+      const dirs: Array<[number, number, number]> = [[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]];
+      while (queue.length > 0 && extraBreakTargets.length < 6) {
+        const [qx, qy, qz] = queue.shift()!;
+        for (const [dx, dy, dz] of dirs) {
+          const nx = qx + dx, ny = qy + dy, nz = qz + dz;
+          const nkKey = `${nx},${ny},${nz}`;
+          if (ny <= 0 || ny >= WORLD_HEIGHT || visited.has(nkKey)) continue;
+          visited.add(nkKey);
+          const ncx = Math.floor(nx / CHUNK_SIZE), ncz = Math.floor(nz / CHUNK_SIZE);
+          const ncKey = `${ncx},${ncz}`;
+          const nChunk = mutatedChunks[ncKey] || chunksRef.current[ncKey];
+          if (!nChunk) continue;
+          const nlx = ((nx % CHUNK_SIZE) + CHUNK_SIZE) % CHUNK_SIZE;
+          const nlz = ((nz % CHUNK_SIZE) + CHUNK_SIZE) % CHUNK_SIZE;
+          const nIdx = (nlx * CHUNK_SIZE * WORLD_HEIGHT) + (ny * CHUNK_SIZE) + nlz;
+          if (nChunk[nIdx] === brokenBlock) {
+            extraBreakTargets.push([nx, ny, nz]);
+            queue.push([nx, ny, nz]);
+            if (extraBreakTargets.length >= 6) break;
+          }
+        }
+      }
+    } else if (activeAddons?.treecapitator && isLogBlockForTimber(brokenBlock)) {
+      for (let dy = 1; dy <= 8; dy++) {
+        const ny = wy + dy;
+        if (ny >= WORLD_HEIGHT) break;
+        const nIdx = (lx * CHUNK_SIZE * WORLD_HEIGHT) + (ny * CHUNK_SIZE) + lz;
+        const cBuf = mutatedChunks[k] || chunksRef.current[k];
+        if (cBuf && cBuf[nIdx] === brokenBlock) {
+          extraBreakTargets.push([wx, ny, wz]);
+        } else {
+          break;
+        }
+      }
+    } else if (activeAddons?.titanHammer3x1 && (brokenBlock === BlockType.STONE || brokenBlock === BlockType.DIRT || brokenBlock === BlockType.GRASS || brokenBlock === BlockType.SAND || brokenBlock === BlockType.COBBLESTONE)) {
+      const hammerDirs: Array<[number, number, number]> = [[1,0,0],[-1,0,0],[0,0,1],[0,0,-1]];
+      for (const [dx, dy, dz] of hammerDirs) {
+        const nx = wx + dx, ny = wy + dy, nz = wz + dz;
+        const ncx = Math.floor(nx / CHUNK_SIZE), ncz = Math.floor(nz / CHUNK_SIZE);
+        const ncKey = `${ncx},${ncz}`;
+        const nChunk = mutatedChunks[ncKey] || chunksRef.current[ncKey];
+        if (!nChunk) continue;
+        const nlx = ((nx % CHUNK_SIZE) + CHUNK_SIZE) % CHUNK_SIZE;
+        const nlz = ((nz % CHUNK_SIZE) + CHUNK_SIZE) % CHUNK_SIZE;
+        const nIdx = (nlx * CHUNK_SIZE * WORLD_HEIGHT) + (ny * CHUNK_SIZE) + nlz;
+        if (nChunk[nIdx] === brokenBlock) {
+          extraBreakTargets.push([nx, ny, nz]);
+        }
+      }
+    }
+    if (extraBreakTargets.length > 0) {
+      const chainChunks: Record<string, Uint8Array> = {};
+      for (const [ex, ey, ez] of extraBreakTargets) {
+        const ecx = Math.floor(ex / CHUNK_SIZE), ecz = Math.floor(ez / CHUNK_SIZE);
+        const eck = `${ecx},${ecz}`;
+        if (!chainChunks[eck]) {
+          const baseBuf = chunksRef.current[eck];
+          if (!baseBuf) continue;
+          chainChunks[eck] = new Uint8Array(baseBuf);
+        }
+        const elx = ((ex % CHUNK_SIZE) + CHUNK_SIZE) % CHUNK_SIZE;
+        const elz = ((ez % CHUNK_SIZE) + CHUNK_SIZE) % CHUNK_SIZE;
+        const eIdx = (elx * CHUNK_SIZE * WORLD_HEIGHT) + (ey * CHUNK_SIZE) + elz;
+        const eBlock = chainChunks[eck][eIdx] as BlockType;
+        if (eBlock !== BlockType.AIR && eBlock !== BlockType.BEDROCK) {
+          chainChunks[eck][eIdx] = BlockType.AIR;
+          extraAddonBrokenBlocks.push({ x: ex, y: ey, z: ez, block: eBlock });
+          if (editsRef.current) editsRef.current[`${ex},${ey},${ez}`] = BlockType.AIR;
+          if (onBlockEditRef.current) {
+            (onBlockEditRef.current as any)(ex, ey, ez, BlockType.AIR, eBlock, false, shouldSpawnPhysicalDrop);
+          }
+        }
+      }
+      if (extraAddonBrokenBlocks.length > 0) {
+        for (const ck in chainChunks) {
+          chunksRef.current[ck] = chainChunks[ck];
+          savedChunksRef.current[ck] = chainChunks[ck];
+        }
+        setChunks((prev) => ({ ...prev, ...chainChunks }));
+      }
     }
 
     if (shouldSpawnPhysicalDrop) {
@@ -10504,8 +10768,23 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
       const toolEnchs = toolEnchantmentsRef.current?.[heldTool] || [];
       const dropTarget = brokenBlock === BlockType.BED_HEAD ? BlockType.BED : brokenBlock;
       const resolvedDrops = getEnchantedBlockDrops(dropTarget, toolEnchs);
+      const fortuneBoost = activeAddons?.fortuneOreMultiplier && isOreBlockForVeinMiner(dropTarget) ? activeAddons.fortuneOreMultiplier : 1;
+      const customDropMult = activeCustomModeRules?.dropMultiplier ? Math.max(1, Math.round(activeCustomModeRules.dropMultiplier)) : 1;
+      const totalMult = Math.max(1, fortuneBoost * customDropMult);
       if (resolvedDrops.length > 0) {
-        spawnWorldDrops(resolvedDrops, { x: wx, y: wy, z: wz });
+        spawnWorldDrops(
+          resolvedDrops.map((d) => ({ type: d.type, count: d.count * totalMult })),
+          { x: wx, y: wy, z: wz }
+        );
+      }
+      for (const ex of extraAddonBrokenBlocks) {
+        const extraDrops = getEnchantedBlockDrops(ex.block, toolEnchs);
+        if (extraDrops.length > 0) {
+          spawnWorldDrops(
+            extraDrops.map((d) => ({ type: d.type, count: d.count * totalMult })),
+            { x: ex.x, y: ex.y, z: ex.z }
+          );
+        }
       }
     }
 
@@ -10519,7 +10798,7 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
           delete copy[jbKey];
           return copy;
         });
-        if (gameModeRef.current === 'survival' || gameModeRef.current === 'supervivencia') {
+        if (isInventoryMode) {
           if (onUpdateSurvivalInventoryRef.current) {
             onUpdateSurvivalInventoryRef.current(prev => ({
               ...prev,
@@ -10531,7 +10810,7 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
       }
     }
     
-    playBreakSound(brokenBlock);
+    playBreakSound(brokenBlock, { x: wx, y: wy, z: wz });
 
     // Spawn block breaking particles (bounded & disabled if reduceVisualEffects/particles off)
     if ((perfConfig?.particlesEnabled ?? true) && !perfConfig?.reduceVisualEffects) {
@@ -11141,15 +11420,17 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
     if (isSleepingRef.current) {
       return { ok: false, action: 'blocked', message: 'Cannot place or interact while sleeping' };
     }
-    if (gameModeRef.current === 'adventure' || gameModeRef.current === 'aventura' || gameModeRef.current === 'spectator' || gameModeRef.current === 'espectador') {
+    const placeNormMode = normalizeGameMode(gameModeRef.current);
+    if (placeNormMode === 'spectator') {
       return { ok: false, action: 'blocked', message: `Action not allowed in ${gameModeRef.current} mode` };
     }
 
-    // Limit reach distance using stable playerPosRef
+    // Limit reach distance using stable playerPosRef (+ addons)
+    const maxReach = 7.5 + (addonEffectsRef.current?.extraReachBlocks ?? 0);
     const currPos = playerPosRef.current;
     const playerVec = new THREE.Vector3(currPos.x, currPos.y, currPos.z);
-    if (playerVec.distanceTo(point) > 7.5) {
-      return { ok: false, action: 'out_of_reach', message: 'Target is out of reach (>7.5 blocks)' };
+    if (playerVec.distanceTo(point) > maxReach) {
+      return { ok: false, action: 'out_of_reach', message: `Target is out of reach (>${maxReach} blocks)` };
     }
 
     const blockToPlace = currentBlockRef.current;
@@ -11394,11 +11675,18 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
     if (!allowPlacement) {
       return { ok: false, action: 'no_interactive_target', message: 'Target is not a supported interactive block' };
     }
+    if (placeNormMode === 'adventure' && !canAdventureInteractOrBreak(blockToPlace, blockToPlace, 'place')) {
+      triggerInGameMessageRef.current('🛡️ En modo Aventura no puedes colocar este bloque.');
+      return { ok: false, action: 'blocked', message: 'Adventure mode forbids placing this block' };
+    }
+    if (placeNormMode === 'custom' && activeCustomModeRules && !activeCustomModeRules.allowPlace) {
+      return { ok: false, action: 'blocked', message: 'Custom rules forbid placing blocks' };
+    }
 
     // --- FOOD CONSUMPTION (Eat held food when not targeting an interactive block) ---
     const foodMeta = FOOD_STATS[blockToPlace];
     if (foodMeta) {
-      const isSurvivalFood = gameModeRef.current === 'survival' || gameModeRef.current === 'supervivencia';
+      const isSurvivalFood = isInventoryDropMode(gameModeRef.current) && !(placeNormMode === 'custom' && activeCustomModeRules?.infiniteItems);
       const heldQty = isSurvivalFood ? ((survivalInventoryRef.current || {})[blockToPlace] || 0) : Infinity;
       if (isSurvivalFood && heldQty <= 0) {
         triggerInGameMessageRef.current(`¡No te queda ${BLOCK_NAMES[blockToPlace] || 'comida'}!`);
@@ -11536,7 +11824,7 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
       return { ok: false, action: 'place_blocked', message: 'No block selected' };
     }
     if (
-      (gameModeRef.current === 'creative' || gameModeRef.current === 'creativo') &&
+      placeNormMode === 'creative' &&
       (blockToPlace === BlockType.XMAS_GIFT_BOX || blockToPlace === BlockType.XMAS_GIFT_GOLD)
     ) {
       triggerInGameMessageRef.current("🎁 Los regalos están deshabilitados en Modo Creativo.");
@@ -11547,7 +11835,7 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
       return { ok: false, action: 'place_blocked', message: 'Selected item is a weapon/tool and cannot be placed' };
     }
 
-    const isSurvival = gameModeRef.current === 'survival' || gameModeRef.current === 'supervivencia';
+    const isSurvival = isInventoryDropMode(gameModeRef.current) && !(placeNormMode === 'custom' && activeCustomModeRules?.infiniteItems);
     let remainingInv = isSurvival ? ((survivalInventoryRef.current || {})[blockToPlace] || 0) : Infinity;
 
     // --- SPAWN EGGS FOR ALL MOBS ---
@@ -12161,7 +12449,7 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
       onSelectBlockRef.current(BlockType.BUCKET_EMPTY);
     }
 
-    playPlaceSound(blockToActuallyPlace);
+    playPlaceSound(blockToActuallyPlace, { x: baseWx, y: baseWy, z: baseWz });
     return {
       ok: true,
       action: 'place_block',
@@ -13410,8 +13698,7 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
     }
     isHoldingBreakRef.current = false;
 
-    const isSurvivalBreak =
-      gameModeRef.current === 'survival' || gameModeRef.current === 'supervivencia';
+    const isSurvivalBreak = isInventoryDropMode(gameModeRef.current);
     const realmCfgNow = realmEditorConfigRef.current;
     const realmToolArmed = !!(realmCfgNow?.enabled && realmCfgNow.tool !== 'none');
 
@@ -13502,6 +13789,7 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
       </div>
       <Canvas 
         id="voxel-canvas"
+        shadows={perfConfig?.shadowQuality !== 'off' && !isSoftwareGL && !ultraOptimization}
         resize={{ offsetSize: true }}
         style={{ width: '100%', height: '100%', display: 'block' }}
         dpr={
@@ -13569,8 +13857,7 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
 
             const realmCfgNow = realmEditorConfigRef.current;
             const realmToolArmed = !!(realmCfgNow?.enabled && realmCfgNow.tool !== 'none');
-            const isSurvivalTap =
-              gameModeRef.current === 'survival' || gameModeRef.current === 'supervivencia';
+            const isSurvivalTap = isInventoryDropMode(gameModeRef.current);
             if (!realmToolArmed && isInteractiveBlock(tappedBlock)) {
               executePlace(tapPt, tapNorm);
             } else if (!realmToolArmed && e.button === 0 && interactionModeRef.current === 'break') {
@@ -13603,6 +13890,9 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
           playerPosRef={playerPosRef}
           weatherRef={weatherRef}
           currentBlockRef={currentBlockRef}
+          dayNightCycle={dayNightCycle}
+          textureProfile={textureProfile}
+          torchLightBoost={addonEffects?.handLightBoost ? 6 : 0}
         />
 
         <WeatherSystem
@@ -13637,6 +13927,7 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
                 onInteraction={handleInteraction}
                 currentBlockRef={currentBlockRef}
                 chunkColorMap={chunkColorMaps[k] || EMPTY_CHUNK_COLORS}
+                textureRevision={textureRevision}
               />
             );
           })}
@@ -13739,6 +14030,13 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
           celebrateTrigger={celebrateTrigger}
           interactTrigger={interactTrigger}
           localAnimStateRef={localAnimStateRef}
+          difficulty={difficulty}
+          customModeRules={customModeRules}
+          boundaryRadius={boundaryRadius}
+          addonEffects={addonEffects}
+          hardcoreDead={hardcoreDead}
+          onHardcoreDeath={onHardcoreDeath}
+          weather={weather}
         />
         <BreakProgressController
           isHoldingBreakRef={isHoldingBreakRef}
@@ -13752,6 +14050,7 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
           particlesRef={particlesRef}
           particlesEnabled={perfConfig?.particlesEnabled ?? true}
           reduceVisualEffects={perfConfig?.reduceVisualEffects ?? false}
+          miningSpeedMultiplier={addonEffects?.miningSpeedMultiplier ?? 1}
           onCompleteBreak={(pt, norm) =>
             executeBreak(pt, norm, { skipEntityAssist: true, spawnPhysicalDrop: true })
           }
@@ -13761,6 +14060,7 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
           playerPosRef={playerPosRef}
           getCollisionHeight={getCollisionHeight}
           reduceVisualEffects={perfConfig?.reduceVisualEffects ?? false}
+          pickupRadius={2.55 * (addonEffects?.dropMagnetMultiplier ?? 1)}
           onPickupDrop={(drop) => {
             if (drop.blockType === BlockType.CANDY_COIN_TOKEN) {
               playCandyCoinSound();
@@ -14160,6 +14460,9 @@ interface MinecraftEnvironmentProps {
   playerPosRef: React.MutableRefObject<Vector3D>;
   weatherRef: React.MutableRefObject<'clear' | 'rain' | 'snow' | 'thunderstorm' | 'snow_rain'>;
   currentBlockRef: React.MutableRefObject<BlockType>;
+  dayNightCycle?: boolean;
+  textureProfile?: TextureProfileId;
+  torchLightBoost?: number;
 }
 
 const MinecraftEnvironment: React.FC<MinecraftEnvironmentProps> = ({ 
@@ -14170,7 +14473,10 @@ const MinecraftEnvironment: React.FC<MinecraftEnvironmentProps> = ({
   lightingQuality = 'low',
   playerPosRef,
   weatherRef,
-  currentBlockRef
+  currentBlockRef,
+  dayNightCycle = true,
+  textureProfile = 'normal',
+  torchLightBoost = 0,
 }) => {
   const ambientLightRef = useRef<THREE.AmbientLight>(null);
   const dirLightRef = useRef<THREE.DirectionalLight>(null);
@@ -14189,8 +14495,9 @@ const MinecraftEnvironment: React.FC<MinecraftEnvironmentProps> = ({
 
   useFrame((state, delta) => {
     const dt = Math.min(delta, 0.1);
+    const profileCfg = getTextureProfileConfig(textureProfile);
 
-    // 1. Advance time
+    // 1. Advance time (respects dayNightCycle & custom dayNightSpeed)
     if (isSleepingRef.current) {
       gameTimeRef.current += dt * 4; // speed up time enormously!
       if (gameTimeRef.current >= Math.PI * 2) {
@@ -14200,18 +14507,21 @@ const MinecraftEnvironment: React.FC<MinecraftEnvironmentProps> = ({
         isSleepingRef.current = false;
         setIsSleeping(false);
       }
-    } else {
-      const isDaytime = Math.sin(gameTimeRef.current) >= 0;
-      gameTimeRef.current += (dt * Math.PI) / (isDaytime ? 600 : 210);
-      if (gameTimeRef.current >= Math.PI * 2) {
-        gameTimeRef.current -= Math.PI * 2;
+    } else if (dayNightCycle !== false) {
+      const cycleSpeed = activeCustomModeRules?.dayNightSpeed ?? 1;
+      if (cycleSpeed > 0) {
+        const isDaytime = Math.sin(gameTimeRef.current) >= 0;
+        gameTimeRef.current += ((dt * Math.PI) / (isDaytime ? 600 : 210)) * cycleSpeed;
+        if (gameTimeRef.current >= Math.PI * 2) {
+          gameTimeRef.current -= Math.PI * 2;
+        }
       }
     }
 
     const pPos = playerPosRef.current;
-    const holdingTorch = currentBlockRef.current === BlockType.TORCH;
+    const holdingTorch = currentBlockRef.current === BlockType.TORCH || torchLightBoost > 0;
 
-    // Fast-path handheld torch flicker only when actively holding a torch
+    // Fast-path handheld torch flicker only when actively holding a torch or aura addon
     if (pointLightRef.current && pPos && holdingTorch) {
       const flicker = Math.sin(state.clock.elapsedTime * 9.5) * 0.9 + Math.cos(state.clock.elapsedTime * 15) * 0.4;
       pointLightRef.current.visible = true;
@@ -14219,10 +14529,10 @@ const MinecraftEnvironment: React.FC<MinecraftEnvironmentProps> = ({
       if (lastPointModeRef.current !== 'torch') {
         lastPointModeRef.current = 'torch';
         pointLightRef.current.color.set('#ffb347');
-        pointLightRef.current.distance = 19;
+        pointLightRef.current.distance = 19 + torchLightBoost;
         pointLightRef.current.decay = 0.9;
       }
-      pointLightRef.current.intensity = 14 + flicker;
+      pointLightRef.current.intensity = 14 + torchLightBoost + flicker;
     }
 
     // Throttle slow atmospheric sky/sun/fog recomputation (~10Hz) unless sleeping or storm flash
@@ -14378,10 +14688,10 @@ const MinecraftEnvironment: React.FC<MinecraftEnvironmentProps> = ({
     }
 
     if (ambientLightRef.current) {
-      ambientLightRef.current.intensity = ambientIntensity * depthDimming;
+      ambientLightRef.current.intensity = ambientIntensity * depthDimming * profileCfg.ambientBoost;
     }
     if (dirLightRef.current) {
-      dirLightRef.current.intensity = dirIntensity * depthDimming;
+      dirLightRef.current.intensity = dirIntensity * depthDimming * profileCfg.sunIntensityBoost;
       if (lastDirColorRef.current !== dirColor) {
         lastDirColorRef.current = dirColor;
         dirLightRef.current.color.set(dirColor);
@@ -14622,6 +14932,7 @@ const BreakProgressController: React.FC<{
   particlesRef: React.MutableRefObject<any[]>;
   particlesEnabled: boolean;
   reduceVisualEffects: boolean;
+  miningSpeedMultiplier?: number;
   onCompleteBreak: (point: THREE.Vector3, normal: THREE.Vector3) => void;
 }> = ({
   isHoldingBreakRef,
@@ -14635,6 +14946,7 @@ const BreakProgressController: React.FC<{
   particlesRef,
   particlesEnabled,
   reduceVisualEffects,
+  miningSpeedMultiplier = 1,
   onCompleteBreak,
 }) => {
   const crackMeshRef = useRef<THREE.Mesh>(null);
@@ -14659,7 +14971,7 @@ const BreakProgressController: React.FC<{
     const mat = crackMatRef.current;
     if (!mesh || !mat) return;
 
-    const isSurvival = gameModeRef.current === 'survival' || gameModeRef.current === 'supervivencia';
+    const isSurvival = isInventoryDropMode(gameModeRef.current);
     const aimed = aimedVoxelRef.current;
     if (!isSurvival || !isHoldingBreakRef.current || !aimed || aimed.hitBlock === BlockType.AIR || aimed.hitBlock === BlockType.BEDROCK) {
       if (activeBreakRef.current) activeBreakRef.current = null;
@@ -14680,8 +14992,8 @@ const BreakProgressController: React.FC<{
     const heldTool = currentBlockRef.current;
     const enchs = toolEnchantmentsRef.current?.[heldTool] || [];
     const baseMs = getBaseBlockBreakDurationMs(aimed.hitBlock, heldTool);
-    const speedMult = getToolMiningSpeedMultiplier(enchs);
-    const durationMs = Math.max(95, Math.round(baseMs / speedMult));
+    const speedMult = getToolMiningSpeedMultiplier(enchs) * Math.max(0.5, miningSpeedMultiplier);
+    const durationMs = Math.max(85, Math.round(baseMs / speedMult));
 
     const cur = activeBreakRef.current;
     const now = performance.now();
@@ -14780,9 +15092,10 @@ const WorldDropSystem: React.FC<{
   playerPosRef: React.MutableRefObject<Vector3D>;
   getCollisionHeight: (x: number, z: number, currentY: number) => number;
   reduceVisualEffects: boolean;
+  pickupRadius?: number;
   onPickupDrop: (drop: WorldDropData) => void;
   onDropsMutated: (drops: WorldDropData[]) => void;
-}> = ({ worldDropsRef, playerPosRef, getCollisionHeight, reduceVisualEffects, onPickupDrop, onDropsMutated }) => {
+}> = ({ worldDropsRef, playerPosRef, getCollisionHeight, reduceVisualEffects, pickupRadius = 2.55, onPickupDrop, onDropsMutated }) => {
   const slotMeshesRef = useRef<(THREE.Mesh | null)[]>([]);
   const slotBlockTypesRef = useRef<number[]>(new Array(MAX_WORLD_DROP_SLOTS).fill(-1));
   const onPickupDropRef = useRef(onPickupDrop);
@@ -14846,7 +15159,7 @@ const WorldDropSystem: React.FC<{
       const dz = p.z - d.z;
       const dy = p.y - 0.78 - d.y;
       const horizDist = Math.hypot(dx, dz);
-      if (ageMs > 280 && horizDist < 2.55 && Math.abs(dy) < 2.2) {
+      if (ageMs > 280 && horizDist < pickupRadius && Math.abs(dy) < 2.2) {
         const pull = 8.5 * dt;
         const inv = 1 / Math.max(0.08, horizDist);
         d.x += dx * inv * pull;

@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import { CustomModeRules } from './types';
 
 type Listener = () => void;
 
@@ -8,6 +9,8 @@ class GameState {
   air: number = 20; // 0 to 20 underwater oxygen
   exhaustion: number = 0; // 0 to 4
   gameMode: string = 'survival';
+  customRules: CustomModeRules | null = null;
+  hardcoreDead: boolean = false;
   isInWater: boolean = false;
   isUnderwater: boolean = false;
   aquaticPerk: boolean = false;
@@ -25,8 +28,66 @@ class GameState {
     this.listeners.forEach(l => l());
   }
 
+  normalizedMode(): 'survival' | 'creative' | 'hardcore' | 'adventure' | 'spectator' | 'minigames' | 'custom' {
+    const m = (this.gameMode || 'survival').toLowerCase();
+    if (m === 'creative' || m === 'creativo') return 'creative';
+    if (m === 'hardcore' || m === 'extremo') return 'hardcore';
+    if (m === 'adventure' || m === 'aventura') return 'adventure';
+    if (m === 'spectator' || m === 'espectador') return 'spectator';
+    if (m === 'minigames' || m === 'minijuegos') return 'minigames';
+    if (m === 'custom' || m === 'personalizado') return 'custom';
+    return 'survival';
+  }
+
   isCreative() {
-    return this.gameMode === 'creative' || this.gameMode === 'creativo';
+    return this.normalizedMode() === 'creative';
+  }
+
+  isSpectator() {
+    return this.normalizedMode() === 'spectator' || (this.normalizedMode() === 'hardcore' && this.hardcoreDead);
+  }
+
+  isHardcore() {
+    return this.normalizedMode() === 'hardcore';
+  }
+
+  isAdventure() {
+    return this.normalizedMode() === 'adventure';
+  }
+
+  isMinigames() {
+    return this.normalizedMode() === 'minigames';
+  }
+
+  isCustom() {
+    return this.normalizedMode() === 'custom';
+  }
+
+  isInvulnerable() {
+    const mode = this.normalizedMode();
+    if (mode === 'creative' || mode === 'spectator') return true;
+    if (mode === 'hardcore' && this.hardcoreDead) return true;
+    if (mode === 'custom' && this.customRules?.invulnerable) return true;
+    return false;
+  }
+
+  getDamageMultiplier(): number {
+    const mode = this.normalizedMode();
+    if (mode === 'hardcore') return 1.5;
+    if (mode === 'custom' && this.customRules) return this.customRules.damageMultiplier;
+    return 1.0;
+  }
+
+  setModeAndRules(mode: string, customRules?: CustomModeRules | null, hardcoreDead = false) {
+    this.gameMode = mode || 'survival';
+    this.customRules = customRules || null;
+    this.hardcoreDead = hardcoreDead;
+    if (this.isInvulnerable()) {
+      this.health = 20;
+      this.food = 20;
+      this.air = 20;
+    }
+    this.notify();
   }
 
   setAquaticPerk(enabled: boolean) {
@@ -51,13 +112,13 @@ class GameState {
     }
 
     const oldAirInt = Math.ceil(this.air);
-    if (underwater && !this.isCreative() && !this.aquaticPerk) {
+    if (underwater && !this.isInvulnerable() && !this.aquaticPerk) {
       this.air = Math.max(0, this.air - delta * 1.45);
       if (this.air <= 0) {
         this.drownTimer += delta;
         if (this.drownTimer >= 1.0) {
           this.drownTimer = 0;
-          this.setHealth(this.health - 2);
+          this.setHealth(this.health - 2 * this.getDamageMultiplier());
           tookDrownDamage = true;
         }
       } else {
@@ -80,7 +141,7 @@ class GameState {
   }
 
   setHealth(val: number) {
-    if (this.isCreative()) {
+    if (this.isInvulnerable()) {
       val = 20;
     }
     const oldInt = Math.ceil(this.health);
@@ -91,7 +152,7 @@ class GameState {
   }
 
   setFood(val: number) {
-    if (this.isCreative()) {
+    if (this.isInvulnerable() || (this.isCustom() && this.customRules && !this.customRules.hungerEnabled)) {
       val = 20;
     }
     const oldInt = Math.ceil(this.food);
@@ -105,7 +166,7 @@ class GameState {
   private regenTimer: number = 0;
 
   addExhaustion(amount: number) {
-    if (this.isCreative()) return;
+    if (this.isInvulnerable() || (this.isCustom() && this.customRules && !this.customRules.hungerEnabled)) return;
     this.exhaustion += amount;
     if (this.exhaustion >= 4.0) {
       this.exhaustion -= 4.0;
@@ -116,7 +177,7 @@ class GameState {
   }
 
   applyStarvation(delta: number) {
-    if (this.isCreative()) {
+    if (this.isInvulnerable() || (this.isCustom() && this.customRules && !this.customRules.hungerEnabled)) {
       this.health = 20;
       this.food = 20;
       this.air = 20;
@@ -134,7 +195,9 @@ class GameState {
         this.notify();
       }
       // Starvation damage when hunger is completely depleted
-      this.setHealth(this.health - delta * 0.4);
+      const minHp = this.isHardcore() ? 0 : 1;
+      const nextHp = this.health - delta * 0.4 * this.getDamageMultiplier();
+      this.setHealth(Math.max(minHp, nextHp));
     } else if (this.food >= 18 && this.health < 20) {
       // Natural health regeneration when well-fed (Minecraft survival loop)
       const wasRegen = this.isRegenerating;

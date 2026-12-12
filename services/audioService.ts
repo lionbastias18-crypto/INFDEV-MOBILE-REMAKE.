@@ -1,6 +1,6 @@
-import { BlockType } from "../types";
+import { BlockType, EntityType, Vector3D } from "../types";
 
-export type AudioChannel = "master" | "music" | "ambient" | "ui" | "sfx";
+export type AudioChannel = "master" | "music" | "ambient" | "ui" | "sfx" | "creatures";
 export type AudioChannelVolumes = Record<AudioChannel, number>;
 export type SfxPriority = "low" | "normal" | "high" | "critical";
 export type MusicMode = "soundtrack" | "c418" | "chiptune" | "custom";
@@ -14,6 +14,7 @@ const DEFAULT_CHANNEL_VOLUMES: AudioChannelVolumes = {
   ambient: 0.65,
   ui: 0.85,
   sfx: 0.85,
+  creatures: 0.85,
 };
 
 const loadStoredVolumes = (): AudioChannelVolumes => {
@@ -28,6 +29,7 @@ const loadStoredVolumes = (): AudioChannelVolumes => {
       ambient: clamp01(typeof parsed.ambient === "number" ? parsed.ambient : DEFAULT_CHANNEL_VOLUMES.ambient),
       ui: clamp01(typeof parsed.ui === "number" ? parsed.ui : DEFAULT_CHANNEL_VOLUMES.ui),
       sfx: clamp01(typeof parsed.sfx === "number" ? parsed.sfx : DEFAULT_CHANNEL_VOLUMES.sfx),
+      creatures: clamp01(typeof parsed.creatures === "number" ? parsed.creatures : DEFAULT_CHANNEL_VOLUMES.creatures),
     };
   } catch {
     return { ...DEFAULT_CHANNEL_VOLUMES };
@@ -53,6 +55,20 @@ let musicBusGain: GainNode | null = null;
 let ambientBusGain: GainNode | null = null;
 let uiBusGain: GainNode | null = null;
 let sfxBusGain: GainNode | null = null;
+let creaturesBusGain: GainNode | null = null;
+
+// Listener pose for distance attenuation & stereo panning
+let listenerPos: Vector3D = { x: 0, y: 64, z: 0 };
+let listenerYaw = 0;
+
+export const setAudioListenerPose = (pos: Vector3D, yaw: number = 0) => {
+  if (pos && Number.isFinite(pos.x) && Number.isFinite(pos.y) && Number.isFinite(pos.z)) {
+    listenerPos = { x: pos.x, y: pos.y, z: pos.z };
+  }
+  if (Number.isFinite(yaw)) {
+    listenerYaw = yaw;
+  }
+};
 
 let isAppInBackground = typeof document !== "undefined" ? document.hidden : false;
 
@@ -128,6 +144,11 @@ const ensureBuses = (ctx: AudioContext) => {
     sfxBusGain.gain.setValueAtTime(channelVolumes.sfx, ctx.currentTime);
     sfxBusGain.connect(masterGainNode);
   }
+  if (!creaturesBusGain) {
+    creaturesBusGain = ctx.createGain();
+    creaturesBusGain.gain.setValueAtTime(channelVolumes.creatures, ctx.currentTime);
+    creaturesBusGain.connect(masterGainNode);
+  }
 };
 
 const initAudio = (): AudioContext | null => {
@@ -149,6 +170,11 @@ const getSfxDest = (ctx: AudioContext): AudioNode => {
   return sfxBusGain || ctx.destination;
 };
 
+const getCreaturesDest = (ctx: AudioContext): AudioNode => {
+  ensureBuses(ctx);
+  return creaturesBusGain || sfxBusGain || ctx.destination;
+};
+
 const getUiDest = (ctx: AudioContext): AudioNode => {
   ensureBuses(ctx);
   return uiBusGain || ctx.destination;
@@ -162,6 +188,38 @@ const getAmbientDest = (ctx: AudioContext): AudioNode => {
 const getMusicDest = (ctx: AudioContext): AudioNode => {
   ensureBuses(ctx);
   return musicBusGain || ctx.destination;
+};
+
+const createSpatialDest = (
+  ctx: AudioContext,
+  baseDest: AudioNode,
+  worldPos?: Vector3D,
+  maxDistance: number = 28
+): AudioNode | null => {
+  if (!worldPos) return baseDest;
+  const dx = worldPos.x - listenerPos.x;
+  const dy = worldPos.y - listenerPos.y;
+  const dz = worldPos.z - listenerPos.z;
+  const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+  if (dist > maxDistance) return null;
+
+  const atten = Math.max(0.04, Math.pow(1 - dist / maxDistance, 1.4));
+  const attenGain = ctx.createGain();
+  attenGain.gain.setValueAtTime(atten, ctx.currentTime);
+
+  // Stereo pan relative to listener right vector (cos(yaw), -sin(yaw) in Three.js camera space)
+  if (typeof ctx.createStereoPanner === "function" && dist > 0.35) {
+    const rightX = Math.cos(listenerYaw);
+    const rightZ = -Math.sin(listenerYaw);
+    const pan = Math.max(-0.88, Math.min(0.88, (dx * rightX + dz * rightZ) / Math.max(2, dist)));
+    const panner = ctx.createStereoPanner();
+    panner.pan.setValueAtTime(pan, ctx.currentTime);
+    attenGain.connect(panner);
+    panner.connect(baseDest);
+  } else {
+    attenGain.connect(baseDest);
+  }
+  return attenGain;
 };
 
 // --- COOLDOWN DEBOUNCER & POLYPHONY VOICE LIMITER ---
@@ -251,6 +309,8 @@ export const setAudioChannelVolume = (channel: AudioChannel, value: number) => {
       uiBusGain.gain.setTargetAtTime(v, now, 0.04);
     } else if (channel === "sfx" && sfxBusGain) {
       sfxBusGain.gain.setTargetAtTime(v, now, 0.04);
+    } else if (channel === "creatures" && creaturesBusGain) {
+      creaturesBusGain.gain.setTargetAtTime(v, now, 0.04);
     }
   }
 };
@@ -312,12 +372,13 @@ export const playUiClickSound = (variant: "tap" | "confirm" | "back" | "error" =
 
 // --- BLOCK / GAMEPLAY SFX ---
 
-export const playPlaceSound = (blockType?: BlockType) => {
+export const playPlaceSound = (blockType?: BlockType, pos?: Vector3D) => {
   if (!tryAcquireSfxSlot("place", 48, "normal", 160)) return;
   const ctx = initAudio();
   if (!ctx || ctx.state === "suspended") return;
   const currentTime = ctx.currentTime;
-  const dest = getSfxDest(ctx);
+  const dest = createSpatialDest(ctx, getSfxDest(ctx), pos, 26);
+  if (!dest) return;
   const type = blockType !== undefined ? blockType : BlockType.GRASS;
 
   if (type === BlockType.WATER || type === BlockType.LAVA) {
@@ -467,12 +528,13 @@ export const playPlaceSound = (blockType?: BlockType) => {
   }
 };
 
-export const playBreakSound = (blockType?: BlockType) => {
+export const playBreakSound = (blockType?: BlockType, pos?: Vector3D) => {
   if (!tryAcquireSfxSlot("break", 48, "normal", 200)) return;
   const ctx = initAudio();
   if (!ctx || ctx.state === "suspended") return;
   const currentTime = ctx.currentTime;
-  const dest = getSfxDest(ctx);
+  const dest = createSpatialDest(ctx, getSfxDest(ctx), pos, 26);
+  if (!dest) return;
   const type = blockType !== undefined ? blockType : BlockType.GRASS;
 
   if (type === BlockType.WATER || type === BlockType.LAVA) {
@@ -609,6 +671,8 @@ export const playBreakSound = (blockType?: BlockType) => {
     } catch {}
   }
 };
+
+export const playBlockBreakSound = playBreakSound;
 
 export const playStepSound = (blockType: BlockType, volume = 0.04) => {
   if (!tryAcquireSfxSlot("step", 170, "low", 150)) return;
@@ -841,16 +905,40 @@ export const startAmbientSounds = () => {
   }
 };
 
-export const updateAmbientEnvironment = (isUnderwater: boolean, isNearWater: boolean, altitude: number) => {
+export const updateAmbientEnvironment = (
+  isUnderwater: boolean,
+  isNearWater: boolean,
+  altitude: number,
+  biome?: string,
+  weather?: string
+) => {
   const ctx = initAudio();
   if (!ctx || ctx.state === "suspended" || !isAmbientStarted) return;
 
   try {
-    const baseVolume = 0.012;
-    const altitudeFactor = Math.max(0, (altitude - 55) * 0.0003);
-    const targetWindVolume = isUnderwater ? 0.002 : baseVolume + altitudeFactor;
-    const targetWindFrequency = isUnderwater ? 120 : 350;
-    const targetWaterVolume = isUnderwater ? 0.035 : isNearWater ? 0.01 : 0;
+    const isCave = altitude < 46;
+    const isWindyBiome = biome === "mountains" || biome === "desert" || biome === "mesa";
+    const stormBoost =
+      weather === "thunderstorm" ? 0.022 : weather === "rain" || weather === "snow_rain" ? 0.012 : 0;
+    const baseVolume = isCave ? 0.005 : isWindyBiome ? 0.016 : 0.011;
+    const altitudeFactor = Math.max(0, (altitude - 55) * 0.00032);
+    const targetWindVolume = isUnderwater ? 0.002 : Math.min(0.048, baseVolume + altitudeFactor + stormBoost);
+    const targetWindFrequency = isUnderwater
+      ? 120
+      : isCave
+        ? 165
+        : biome === "desert"
+          ? 440
+          : biome === "mountains"
+            ? 520
+            : stormBoost > 0
+              ? 480
+              : 340;
+    const rainWaterFloor =
+      weather === "rain" || weather === "thunderstorm" ? 0.018 : weather === "snow_rain" ? 0.009 : 0;
+    const targetWaterVolume = isUnderwater
+      ? 0.036
+      : Math.max(isNearWater ? 0.011 : 0, rainWaterFloor);
 
     if (windGain) {
       windGain.gain.setTargetAtTime(targetWindVolume, ctx.currentTime, 0.8);
@@ -1790,101 +1878,25 @@ export const playHurtSound = () => {
   } catch {}
 };
 
-export const playZombieSound = () => {
-  if (!tryAcquireSfxSlot("zombie", 1100, "low", 400)) return;
-  try {
-    const ctx = initAudio();
-    if (!ctx) return;
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-
-    osc.type = "sawtooth";
-    osc.frequency.setValueAtTime(80, ctx.currentTime);
-    osc.frequency.linearRampToValueAtTime(55, ctx.currentTime + 0.4);
-
-    const filter = ctx.createBiquadFilter();
-    filter.type = "lowpass";
-    filter.frequency.setValueAtTime(160, ctx.currentTime);
-
-    gain.gain.setValueAtTime(0.06, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.4);
-
-    osc.connect(filter);
-    filter.connect(gain);
-    gain.connect(getSfxDest(ctx));
-    osc.start();
-    osc.stop(ctx.currentTime + 0.4);
-  } catch {}
+export const playZombieSound = (pos?: Vector3D) => {
+  playCreatureSound(EntityType.ZOMBIE, "ambient", pos);
 };
 
-export const playCatSound = () => {
-  if (!tryAcquireSfxSlot("cat", 1200, "low", 360)) return;
-  try {
-    const ctx = initAudio();
-    if (!ctx) return;
-    const currentTime = ctx.currentTime;
-    const dest = getSfxDest(ctx);
-
-    const osc = ctx.createOscillator();
-    const osc2 = ctx.createOscillator();
-    const gain = ctx.createGain();
-    const filter = ctx.createBiquadFilter();
-
-    osc.type = "triangle";
-    osc.frequency.setValueAtTime(450, currentTime);
-    osc.frequency.exponentialRampToValueAtTime(750, currentTime + 0.12);
-    osc.frequency.exponentialRampToValueAtTime(380, currentTime + 0.35);
-
-    osc2.type = "sine";
-    osc2.frequency.setValueAtTime(900, currentTime);
-    osc2.frequency.exponentialRampToValueAtTime(1500, currentTime + 0.12);
-    osc2.frequency.exponentialRampToValueAtTime(760, currentTime + 0.35);
-
-    filter.type = "lowpass";
-    filter.frequency.setValueAtTime(1400, currentTime);
-    filter.frequency.exponentialRampToValueAtTime(900, currentTime + 0.35);
-
-    gain.gain.setValueAtTime(0, currentTime);
-    gain.gain.linearRampToValueAtTime(0.06, currentTime + 0.08);
-    gain.gain.linearRampToValueAtTime(0.04, currentTime + 0.22);
-    gain.gain.exponentialRampToValueAtTime(0.001, currentTime + 0.35);
-
-    osc.connect(filter);
-    osc2.connect(filter);
-    filter.connect(gain);
-    gain.connect(dest);
-
-    osc.start(currentTime);
-    osc2.start(currentTime);
-    osc.stop(currentTime + 0.35);
-    osc2.stop(currentTime + 0.35);
-  } catch {}
+export const playCatSound = (pos?: Vector3D) => {
+  playCreatureSound(EntityType.CAT, "ambient", pos);
 };
 
-export const playCreeperSizzle = () => {
-  if (!tryAcquireSfxSlot("creeper", 450, "high", 500)) return;
-  try {
-    const ctx = initAudio();
-    if (!ctx) return;
-    const filter = ctx.createBiquadFilter();
-    filter.type = "highpass";
-    filter.frequency.setValueAtTime(4000, ctx.currentTime);
-
-    const gain = ctx.createGain();
-    gain.gain.setValueAtTime(0.12, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + 0.5);
-
-    filter.connect(gain);
-    gain.connect(getSfxDest(ctx));
-    playNoiseSnippet(ctx, filter, "medium", ctx.currentTime, 0.5);
-  } catch {}
+export const playCreeperSizzle = (pos?: Vector3D) => {
+  playCreatureSound(EntityType.CREEPER, "attack", pos);
 };
 
-export const playExplosionSound = () => {
+export const playExplosionSound = (pos?: Vector3D) => {
   if (!tryAcquireSfxSlot("explosion", 180, "critical", 800)) return;
   try {
     const ctx = initAudio();
     if (!ctx) return;
+    const dest = createSpatialDest(ctx, getSfxDest(ctx), pos, 44);
+    if (!dest) return;
     const filter = ctx.createBiquadFilter();
     filter.type = "lowpass";
     filter.frequency.setValueAtTime(300, ctx.currentTime);
@@ -1895,16 +1907,18 @@ export const playExplosionSound = () => {
     gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.8);
 
     filter.connect(gain);
-    gain.connect(getSfxDest(ctx));
+    gain.connect(dest);
     playNoiseSnippet(ctx, filter, "medium", ctx.currentTime, 0.8);
   } catch {}
 };
 
-export const playBowShootSound = () => {
+export const playBowShootSound = (pos?: Vector3D) => {
   if (!tryAcquireSfxSlot("bow", 110, "normal", 110)) return;
   try {
     const ctx = initAudio();
     if (!ctx) return;
+    const dest = createSpatialDest(ctx, getSfxDest(ctx), pos, 28);
+    if (!dest) return;
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
 
@@ -1916,9 +1930,198 @@ export const playBowShootSound = () => {
     gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.1);
 
     osc.connect(gain);
-    gain.connect(getSfxDest(ctx));
+    gain.connect(dest);
     osc.start();
     osc.stop(ctx.currentTime + 0.1);
+  } catch {}
+};
+
+export const playCreatureSound = (
+  entityType: EntityType | string,
+  mood: "ambient" | "hurt" | "attack" | "step" = "ambient",
+  pos?: Vector3D
+) => {
+  const kind = String(entityType || "pig").toLowerCase();
+  const cooldown = mood === "hurt" || mood === "attack" ? 260 : 1200;
+  const prio: SfxPriority = mood === "hurt" || mood === "attack" ? "normal" : "low";
+  if (!tryAcquireSfxSlot(`creature_${kind}_${mood}`, cooldown, prio, 420)) return;
+
+  try {
+    const ctx = initAudio();
+    if (!ctx || isHiddenOrBackground()) return;
+    if (ctx.state === "suspended") {
+      ctx.resume().catch(() => {});
+    }
+    const baseDest = getCreaturesDest(ctx);
+    const dest = createSpatialDest(ctx, baseDest, pos, mood === "attack" ? 32 : 24);
+    if (!dest) return;
+
+    const now = ctx.currentTime;
+    const jitter = 0.94 + Math.random() * 0.12;
+
+    if (kind === "creeper" && mood === "attack") {
+      const filter = ctx.createBiquadFilter();
+      filter.type = "highpass";
+      filter.frequency.setValueAtTime(3800, now);
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.11, now);
+      gain.gain.exponentialRampToValueAtTime(0.008, now + 0.48);
+      filter.connect(gain);
+      gain.connect(dest);
+      playNoiseSnippet(ctx, filter, "medium", now, 0.48);
+      return;
+    }
+
+    if (kind === "cat") {
+      const osc = ctx.createOscillator();
+      const osc2 = ctx.createOscillator();
+      const gain = ctx.createGain();
+      const filter = ctx.createBiquadFilter();
+      osc.type = "triangle";
+      osc2.type = "sine";
+      const pitchShift = mood === "hurt" ? 1.25 : jitter;
+      osc.frequency.setValueAtTime(440 * pitchShift, now);
+      osc.frequency.exponentialRampToValueAtTime(760 * pitchShift, now + 0.11);
+      osc.frequency.exponentialRampToValueAtTime(360 * pitchShift, now + 0.34);
+      osc2.frequency.setValueAtTime(880 * pitchShift, now);
+      osc2.frequency.exponentialRampToValueAtTime(1480 * pitchShift, now + 0.11);
+      osc2.frequency.exponentialRampToValueAtTime(720 * pitchShift, now + 0.34);
+      filter.type = "lowpass";
+      filter.frequency.setValueAtTime(1350, now);
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(0.06, now + 0.07);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.35);
+      osc.connect(filter);
+      osc2.connect(filter);
+      filter.connect(gain);
+      gain.connect(dest);
+      osc.start(now);
+      osc2.start(now);
+      osc.stop(now + 0.36);
+      osc2.stop(now + 0.36);
+      return;
+    }
+
+    const osc = ctx.createOscillator();
+    const filter = ctx.createBiquadFilter();
+    const gain = ctx.createGain();
+
+    let wave: OscillatorType = "triangle";
+    let f0 = 180;
+    let f1 = 140;
+    let dur = 0.24;
+    let peak = mood === "hurt" ? 0.14 : 0.065;
+    let cutoff = 700;
+
+    if (kind === "cow") {
+      wave = "sawtooth";
+      f0 = mood === "hurt" ? 150 : 95 * jitter;
+      f1 = mood === "hurt" ? 95 : 72 * jitter;
+      dur = 0.42;
+      cutoff = 280;
+    } else if (kind === "sheep") {
+      wave = "sawtooth";
+      f0 = 260 * jitter;
+      f1 = 210 * jitter;
+      dur = 0.32;
+      cutoff = 620;
+    } else if (kind === "pig") {
+      wave = "triangle";
+      f0 = mood === "hurt" ? 410 : 190 * jitter;
+      f1 = mood === "hurt" ? 240 : 280 * jitter;
+      dur = 0.18;
+      cutoff = 850;
+    } else if (kind === "chicken") {
+      wave = "square";
+      f0 = 640 * jitter;
+      f1 = 420 * jitter;
+      dur = 0.09;
+      peak = 0.032;
+      cutoff = 1400;
+    } else if (kind === "wolf") {
+      wave = mood === "attack" ? "sawtooth" : "triangle";
+      f0 = mood === "attack" ? 190 : 320 * jitter;
+      f1 = mood === "attack" ? 115 : 440 * jitter;
+      dur = mood === "attack" ? 0.28 : 0.34;
+      cutoff = mood === "attack" ? 540 : 900;
+    } else if (kind === "frog") {
+      wave = "sine";
+      f0 = 145 * jitter;
+      f1 = 230 * jitter;
+      dur = 0.14;
+      cutoff = 600;
+    } else if (kind === "villager") {
+      wave = "triangle";
+      f0 = mood === "hurt" ? 240 : 175 * jitter;
+      f1 = mood === "hurt" ? 155 : 148 * jitter;
+      dur = 0.22;
+      cutoff = 520;
+    } else if (kind === "zombie" || kind === "frozen_zombie") {
+      wave = "sawtooth";
+      f0 = kind === "frozen_zombie" ? 105 * jitter : 82 * jitter;
+      f1 = 52 * jitter;
+      dur = 0.4;
+      cutoff = 190;
+    } else if (kind === "skeleton") {
+      wave = "square";
+      f0 = 920 * jitter;
+      f1 = 340 * jitter;
+      dur = 0.08;
+      peak = 0.038;
+      cutoff = 1600;
+    } else if (kind === "spider") {
+      wave = "sawtooth";
+      f0 = 510 * jitter;
+      f1 = 220 * jitter;
+      dur = 0.16;
+      cutoff = 1200;
+    } else if (kind === "enderman") {
+      wave = "sawtooth";
+      f0 = mood === "attack" ? 680 : 165 * jitter;
+      f1 = mood === "attack" ? 140 : 90 * jitter;
+      dur = 0.38;
+      cutoff = 1100;
+    } else if (kind === "ender_dragon") {
+      wave = "sawtooth";
+      f0 = 64 * jitter;
+      f1 = 38 * jitter;
+      dur = 0.6;
+      peak = 0.16;
+      cutoff = 360;
+    } else if (kind === "iron_golem") {
+      wave = "triangle";
+      f0 = 98;
+      f1 = 44;
+      dur = 0.28;
+      peak = 0.11;
+      cutoff = 320;
+    }
+
+    if (mood === "hurt") {
+      f0 *= 1.18;
+      f1 *= 0.82;
+      dur = Math.min(dur, 0.2);
+    } else if (mood === "step") {
+      dur = 0.06;
+      peak *= 0.45;
+    }
+
+    osc.type = wave;
+    osc.frequency.setValueAtTime(f0, now);
+    osc.frequency.exponentialRampToValueAtTime(Math.max(25, f1), now + dur);
+
+    filter.type = "lowpass";
+    filter.frequency.setValueAtTime(cutoff, now);
+
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(peak, now + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+
+    osc.connect(filter);
+    filter.connect(gain);
+    gain.connect(dest);
+    osc.start(now);
+    osc.stop(now + dur + 0.02);
   } catch {}
 };
 

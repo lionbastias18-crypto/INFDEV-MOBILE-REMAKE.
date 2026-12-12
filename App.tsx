@@ -3,11 +3,75 @@ import VoxelWorld, { DEFAULT_NOISE_CONFIG, VoxelActionsBridge, getArmorDefensePo
 import Joystick from "./components/Joystick";
 import { FpsCounter } from "./components/FpsCounter";
 import { MenuPanorama3D } from "./components/MenuPanorama3D";
-import { BlockType, ToolType, Vector3D, NoiseConfig, PerformanceConfig, CharacterSkinId, CustomCharacterConfig, ActivePlayerInfo, GeminiAgentConfig, GeminiAgentTelemetry, GlobalChatMessage, GoogleAccountSummary, RealmData, RealmPlanTier, RealmWorldMeta, RealmEditorTool, RealmEditorConfig, RealmBatchEditPayload, EquippedArmorState, SavedOutfit, WorldDropData, WorldWaypoint, MultiplayerConnectionStatus, PlayerAnimSyncState } from "./types";
+import {
+  BlockType,
+  ToolType,
+  Vector3D,
+  NoiseConfig,
+  PerformanceConfig,
+  CharacterSkinId,
+  CustomCharacterConfig,
+  ActivePlayerInfo,
+  GeminiAgentConfig,
+  GeminiAgentTelemetry,
+  GlobalChatMessage,
+  GoogleAccountSummary,
+  RealmData,
+  RealmPlanTier,
+  RealmWorldMeta,
+  RealmEditorTool,
+  RealmEditorConfig,
+  RealmBatchEditPayload,
+  EquippedArmorState,
+  SavedOutfit,
+  WorldDropData,
+  WorldWaypoint,
+  MultiplayerConnectionStatus,
+  PlayerAnimSyncState,
+  OfficialGameMode,
+  ChunkPresetId,
+  TextureProfileId,
+  WorldTemplateId,
+  WorldDifficulty,
+  CustomModeRules,
+  MinigameConfig,
+  AddonManifest,
+  InstalledAddonState,
+  RecoveryReport,
+} from "./types";
 import { CharacterModel, CHARACTER_SKINS, DEFAULT_CUSTOM_SKIN } from "./components/CharacterModel";
 import { CharacterPreviewCard } from "./components/CharacterPreviewCard";
 import { CatEasterEggs, CatEasterEggType } from "./components/CatEasterEggs";
 import { CopitoMemorialModal } from "./components/CopitoMemorialModal";
+import { AddonsHubModal } from "./components/AddonsHubModal";
+import { DataRecoveryModal } from "./components/DataRecoveryModal";
+import { VoxelSubmenuHeader, VoxelMenuTile } from "./components/VoxelUiShell";
+import { ADDONS_CATALOG } from "./services/addonsCatalog";
+import { computeActiveAddonEffects, resolveAddonDependencies } from "./services/addonsRuntime";
+import { detectDeviceCapabilities, canUseTextureProfile } from "./services/deviceCapabilities";
+import { CHUNK_PRESETS, applyChunkPreset } from "./services/chunkPresets";
+import { TEXTURE_PROFILES } from "./services/textureProfiles";
+import {
+  OFFICIAL_GAME_MODES,
+  DEFAULT_CUSTOM_MODE_RULES,
+  resolveEffectiveRules,
+  generateMinigameArenaEdits,
+} from "./services/gameModes";
+import {
+  WORLD_TEMPLATES,
+  buildConfiguredWorld,
+  duplicateWorldRecord,
+  renameWorldRecord,
+  exportWorldAsJsonString,
+  parseAndImportWorldJson,
+} from "./services/worldsManager";
+import {
+  runFullDataRecovery,
+  mergeWorldsSafe,
+  idbLoadWorlds,
+  createWorldBackup,
+  normalizeGameModeValue,
+} from "./services/storageEngine";
 import {
   AccountConnectionModal,
   ConnectedChatModal,
@@ -2218,27 +2282,25 @@ const App: React.FC = () => {
     }
     return DEFAULT_NOISE_CONFIG;
   });
+  const deviceCapabilities = useMemo(() => detectDeviceCapabilities(), []);
+
   const [perfConfig, setPerfConfig] = useState<PerformanceConfig>(() => {
+    const caps = detectDeviceCapabilities();
+    const recPreset = applyChunkPreset(caps.recommendedChunkPreset);
     const safeDefault: PerformanceConfig = {
-      renderDistance: 2,
-      simulationDistance: 2,
-      maxConcurrentChunks: 2,
-      lightingQuality: "low",
-      particlesEnabled: true,
-      maxEntities: 15,
-      effectsQuality: "low",
-      reduceVisualEffects: false,
-      ambientEffects: true,
-      autoQuality: true,
+      ...recPreset,
+      textureProfile: caps.recommendedTextureProfile,
     };
     if (typeof window !== "undefined") {
       try {
         const saved = localStorage.getItem("minecraft_performance_config");
         if (saved) {
           const parsed = JSON.parse(saved);
+          const rawTex = parsed.textureProfile as TextureProfileId | undefined;
+          const texCheck = canUseTextureProfile(rawTex || caps.recommendedTextureProfile, caps);
           return {
-            renderDistance: (parsed.renderDistance >= 1 && parsed.renderDistance <= 5) ? Number(parsed.renderDistance) : safeDefault.renderDistance,
-            simulationDistance: (parsed.simulationDistance >= 1 && parsed.simulationDistance <= 4) ? Number(parsed.simulationDistance) : safeDefault.simulationDistance,
+            renderDistance: (parsed.renderDistance >= 1 && parsed.renderDistance <= 8) ? Number(parsed.renderDistance) : safeDefault.renderDistance,
+            simulationDistance: (parsed.simulationDistance >= 1 && parsed.simulationDistance <= 5) ? Number(parsed.simulationDistance) : safeDefault.simulationDistance,
             maxConcurrentChunks: (parsed.maxConcurrentChunks >= 1 && parsed.maxConcurrentChunks <= 8) ? Number(parsed.maxConcurrentChunks) : safeDefault.maxConcurrentChunks,
             lightingQuality: (parsed.lightingQuality === "high" || parsed.lightingQuality === "low") ? parsed.lightingQuality : safeDefault.lightingQuality,
             particlesEnabled: typeof parsed.particlesEnabled === "boolean" ? parsed.particlesEnabled : safeDefault.particlesEnabled,
@@ -2247,6 +2309,15 @@ const App: React.FC = () => {
             reduceVisualEffects: typeof parsed.reduceVisualEffects === "boolean" ? parsed.reduceVisualEffects : safeDefault.reduceVisualEffects,
             ambientEffects: typeof parsed.ambientEffects === "boolean" ? parsed.ambientEffects : safeDefault.ambientEffects,
             autoQuality: typeof parsed.autoQuality === "boolean" ? parsed.autoQuality : safeDefault.autoQuality,
+            chunkPreset: (["very_low", "low", "balanced", "high", "very_high", "custom"].includes(parsed.chunkPreset)
+              ? parsed.chunkPreset
+              : safeDefault.chunkPreset) as ChunkPresetId,
+            textureProfile: texCheck.resolvedProfile,
+            shadowQuality: (["off", "low", "medium", "high"].includes(parsed.shadowQuality)
+              ? parsed.shadowQuality
+              : safeDefault.shadowQuality) as PerformanceConfig["shadowQuality"],
+            unloadMargin: typeof parsed.unloadMargin === "number" ? parsed.unloadMargin : (safeDefault.unloadMargin ?? 2),
+            meshBudgetMs: typeof parsed.meshBudgetMs === "number" ? parsed.meshBudgetMs : (safeDefault.meshBudgetMs ?? 4.5),
           };
         }
       } catch (err) {
@@ -2255,6 +2326,38 @@ const App: React.FC = () => {
     }
     return safeDefault;
   });
+
+  // Addons Hub, Data Recovery, Hardcore & Minigame runtime states
+  const [installedAddons, setInstalledAddons] = useState<Record<string, InstalledAddonState>>(() => {
+    try {
+      const raw = localStorage.getItem("infdev_installed_addons_v1");
+      if (raw) return JSON.parse(raw);
+    } catch {}
+    return {};
+  });
+  const [customAddons, setCustomAddons] = useState<AddonManifest[]>(() => {
+    try {
+      const raw = localStorage.getItem("infdev_custom_addons_v1");
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {}
+    return [];
+  });
+  const [isAddonsHubOpen, setIsAddonsHubOpen] = useState(false);
+  const [isRecoveryModalOpen, setIsRecoveryModalOpen] = useState(false);
+  const [recoveryReport, setRecoveryReport] = useState<RecoveryReport | null>(null);
+  const [confirmDeleteWorldId, setConfirmDeleteWorldId] = useState<string | null>(null);
+  const [renamingWorldId, setRenamingWorldId] = useState<string | null>(null);
+  const [renameWorldInput, setRenameWorldInput] = useState("");
+  const [hardcoreSpectating, setHardcoreSpectating] = useState(false);
+  const [minigameRuntime, setMinigameRuntime] = useState<{
+    active: boolean;
+    elapsedSec: number;
+    score: number;
+    completed: boolean;
+  }>({ active: false, elapsedSec: 0, score: 0, completed: false });
 
   // --- CHRISTMAS 2026 EVENT, CANDY SHOP, ARMOR, ENCHANTMENTS & OUTFITS STATE ---
   const [christmasNowMs, setChristmasNowMs] = useState<number>(() => Date.now());
@@ -2467,6 +2570,22 @@ const App: React.FC = () => {
   const [appState, setAppState] = useState<"login-prompt" | "login" | "menu" | "settings" | "playing" | "worlds-list">(
     getActiveSession() ? "menu" : "login-prompt"
   );
+  const [menuSection, setMenuSection] = useState<"home" | "multiplayer" | "customization" | "events" | "profile">("home");
+  const [worldsMobileView, setWorldsMobileView] = useState<"list" | "create">("list");
+  const [hudUtilityDrawerOpen, setHudUtilityDrawerOpen] = useState<boolean>(false);
+  const [touchHudScale, setTouchHudScale] = useState<number>(() => {
+    if (typeof window !== "undefined") {
+      const val = parseFloat(localStorage.getItem("minecraft_touch_hud_scale") || "1");
+      if (!Number.isNaN(val) && val >= 0.8 && val <= 1.25) return val;
+    }
+    return 1;
+  });
+  const [touchLeftHanded, setTouchLeftHanded] = useState<boolean>(() => {
+    if (typeof window !== "undefined") {
+      return localStorage.getItem("minecraft_touch_lefthanded") === "true";
+    }
+    return false;
+  });
   const [isJumping, setIsJumping] = useState(false);
   const [isSprinting, setIsSprinting] = useState(false);
   const [isCrouching, setIsCrouching] = useState(false);
@@ -2927,9 +3046,15 @@ const App: React.FC = () => {
   const [selectedCraftItem, setSelectedCraftItem] = useState<BlockType | null>(null);
   const [showRecipeBook, setShowRecipeBook] = useState<boolean>(true);
   const [craftOnlyAvailable, setCraftOnlyAvailable] = useState<boolean>(false);
-  const [settingsSection, setSettingsSection] = useState<"game" | "graphics" | "audio" | "world" | "multiplayer" | "diagnostics">("game");
+  const [settingsSection, setSettingsSection] = useState<
+    "graphics" | "performance" | "textures" | "chunks" | "audio" | "controls" | "interface" | "language" | "account" | "security"
+  >("graphics");
   const [inventoryCategory, setInventoryCategory] = useState<"all" | "food" | "building" | "nature" | "tools" | "holiday">("all");
   const [inventorySearch, setInventorySearch] = useState<string>("");
+  const [selectedInventoryItem, setSelectedInventoryItem] = useState<BlockType | null>(null);
+  const [shopSearch, setShopSearch] = useState<string>("");
+  const [shopOwnershipFilter, setShopOwnershipFilter] = useState<"all" | "available" | "owned" | "free">("all");
+  const [shopInspectorProductId, setShopInspectorProductId] = useState<string | null>(null);
 
   const dimensionEdits = useMemo(() => {
     if (!currentWorld) return {};
@@ -3634,7 +3759,7 @@ const App: React.FC = () => {
   const isUltraWide = screenSize.aspectRatio >= 1.92 || screenSize.aspectRatio <= 0.52;
   const autoMinDim = Math.min(screenSize.width, screenSize.height);
   const autoJoystickPx = Math.round(
-    Math.max(76, Math.min(146, autoMinDim * (isPortrait ? 0.215 : 0.225)))
+    Math.max(72, Math.min(168, autoMinDim * (isPortrait ? 0.215 : 0.225) * touchHudScale))
   );
 
   // Automatic TV detection & adaptive safe-area / living-room scaling
@@ -3959,8 +4084,22 @@ const App: React.FC = () => {
 
   // World Creator inputs
   const [worldNameInput, setWorldNameInput] = useState("");
-  const [newWorldGameMode, setNewWorldGameMode] = useState<"creative" | "survival" | "adventure" | "spectator">("survival");
-  const [newWorldType, setNewWorldType] = useState<"flat" | "normal" | "edge_farlands">("normal");
+  const [newWorldGameMode, setNewWorldGameMode] = useState<OfficialGameMode>("survival");
+  const [newWorldType, setNewWorldType] = useState<"flat" | "normal" | "edge_farlands" | "infdev">("normal");
+  const [newWorldSeedInput, setNewWorldSeedInput] = useState("");
+  const [newWorldTemplateId, setNewWorldTemplateId] = useState<WorldTemplateId>("classic_wild");
+  const [newWorldDifficulty, setNewWorldDifficulty] = useState<WorldDifficulty>("normal");
+  const [newWorldDayNight, setNewWorldDayNight] = useState<boolean>(true);
+  const [newWorldWeather, setNewWorldWeather] = useState<"dynamic" | "clear" | "rain" | "snow" | "thunderstorm">("dynamic");
+  const [newWorldBoundary, setNewWorldBoundary] = useState<number>(1200);
+  const [newWorldChunkPreset, setNewWorldChunkPreset] = useState<ChunkPresetId>(perfConfig.chunkPreset || "balanced");
+  const [newWorldCustomRules, setNewWorldCustomRules] = useState<CustomModeRules>({ ...DEFAULT_CUSTOM_MODE_RULES });
+  const [newWorldMinigameConfig, setNewWorldMinigameConfig] = useState<MinigameConfig>({
+    type: "parkour",
+    timeLimitSec: 120,
+    targetScore: 100,
+  });
+  const [newWorldActiveAddons, setNewWorldActiveAddons] = useState<string[]>([]);
 
   const [googleUser, setGoogleUser] = useState<any | null>(null);
   const googleAccountSummary = useMemo<GoogleAccountSummary | null>(() => {
@@ -4114,7 +4253,7 @@ const App: React.FC = () => {
   }, [geminiServerStatus.model]);
 
   useEffect(() => {
-    if (settingsSection === "diagnostics") {
+    if (settingsSection === "performance") {
       void runSystemDiagnostics();
     }
   }, [settingsSection, runSystemDiagnostics]);
@@ -6651,14 +6790,27 @@ const App: React.FC = () => {
         setCurrentUser(user.displayName || user.email || "Usuario de Google");
         setActiveSession(user.uid);
         try {
-          const dbWorlds = await loadWorldsFromFirestore(user.uid);
-          const localWorlds = loadWorlds();
-          const mergedById = new Map<string, World>();
-          localWorlds.forEach((lw) => mergedById.set(lw.id, lw));
-          dbWorlds.forEach((dw) => mergedById.set(dw.id, dw));
-          const mergedList = Array.from(mergedById.values());
+          const [dbWorlds, idbWorlds] = await Promise.all([
+            loadWorldsFromFirestore(user.uid),
+            idbLoadWorlds(),
+          ]);
+          const localWorlds = mergeWorldsSafe(loadWorlds(), idbWorlds);
+          const mergedList = mergeWorldsSafe(localWorlds, dbWorlds);
           setWorlds(mergedList);
           saveWorlds(mergedList);
+
+          // Sync any local-only or dirty worlds back to Firestore safely without deleting anything
+          if (!isFirestoreWritePaused()) {
+            const dbIds = new Set(dbWorlds.map((dw) => dw.id));
+            for (const lw of mergedList) {
+              const belongsToUser =
+                (lw.creator || "").toLowerCase() === user.uid.toLowerCase() ||
+                lw.dirtyLocal;
+              if (belongsToUser && (!dbIds.has(lw.id) || lw.dirtyLocal)) {
+                saveWorldToFirestore({ ...lw, creator: user.uid, dirtyLocal: false }).catch(() => {});
+              }
+            }
+          }
         } catch (e) {
           console.error("Error loading worlds from firestore:", e);
         }
@@ -6709,7 +6861,11 @@ const App: React.FC = () => {
     customSkin,
     vipActive,
     mvpActive,
+    indefCoins,
+    unlockedWorldsPass,
+    realmPlan,
     playerProgression,
+    installedAddons,
   });
   latestAccountSyncRef.current = {
     candyCoins,
@@ -6720,7 +6876,11 @@ const App: React.FC = () => {
     customSkin,
     vipActive,
     mvpActive,
+    indefCoins,
+    unlockedWorldsPass,
+    realmPlan,
     playerProgression,
+    installedAddons,
   };
 
   // Real-time listener for user role, custom biome config, presence, and logs
@@ -6795,22 +6955,28 @@ const App: React.FC = () => {
           setUserRole(data.role);
         }
 
-        // Sync VIP, Indefs (Minecoins), Owned Items, Progression, and Custom Character States
+        // Sync VIP, Indefs (Minecoins), Owned Items, Addons, Progression, and Custom Character States safely (never downgrade local purchases)
         if (data) {
-          const isVip = data.vipActive === true;
-          const isMvp = data.mvpActive === true;
-          const hasPass = data.unlockedWorldsPass === true;
-          const coins =
+          const isVip = data.vipActive === true || Boolean(localSnap.vipActive);
+          const isMvp = data.mvpActive === true || Boolean(localSnap.mvpActive);
+          const hasPass = data.unlockedWorldsPass === true || Boolean(localSnap.unlockedWorldsPass);
+          const cloudCoins =
             typeof data.indefCoins === "number"
               ? data.indefCoins
               : typeof data.goldCoins === "number"
                 ? data.goldCoins
                 : 0;
+          const coins = Math.max(cloudCoins, localSnap.indefCoins || 0);
           const cloudShopItems = Array.isArray(data.ownedShopItems) ? data.ownedShopItems : [];
           const mergedShopItems = Array.from(new Set([...cloudShopItems, ...(localSnap.ownedShopItems || [])]));
 
           const cloudHolidayItems = Array.isArray(data.ownedHolidayItems) ? data.ownedHolidayItems : [];
           const mergedHolidayItems = Array.from(new Set([...cloudHolidayItems, ...(localSnap.ownedHolidayItems || [])]));
+
+          const mergedInstalledAddons: Record<string, InstalledAddonState> = {
+            ...(localSnap.installedAddons || {}),
+            ...(data.installedAddons && typeof data.installedAddons === "object" ? data.installedAddons : {}),
+          };
 
           const outfitMap = new Map<string, SavedOutfit>();
           for (const o of [...(localSnap.savedOutfits || []), ...(Array.isArray(data.savedOutfits) ? data.savedOutfits : [])]) {
@@ -6845,8 +7011,12 @@ const App: React.FC = () => {
           setOwnedShopItems(finalShopItems);
           setOwnedHolidayItems(mergedHolidayItems);
           setSavedOutfits(mergedOutfits);
-          localStorage.setItem("alpha_owned_holiday_items", JSON.stringify(mergedHolidayItems));
-          localStorage.setItem("alpha_saved_outfits", JSON.stringify(mergedOutfits));
+          setInstalledAddons(mergedInstalledAddons);
+          try {
+            localStorage.setItem("alpha_owned_holiday_items", JSON.stringify(mergedHolidayItems));
+            localStorage.setItem("alpha_saved_outfits", JSON.stringify(mergedOutfits));
+            localStorage.setItem("infdev_installed_addons_v1", JSON.stringify(mergedInstalledAddons));
+          } catch {}
 
           if (data.characterSkin && CHARACTER_SKINS[data.characterSkin as CharacterSkinId]) {
             setCharacterSkin(data.characterSkin as CharacterSkinId);
@@ -6870,7 +7040,23 @@ const App: React.FC = () => {
             localStorage.setItem("alpha_candy_coins", String(bestCandy));
           }
           if (data.christmasProgress && typeof data.christmasProgress === "object") {
-            const mergedProg = { ...createInitialChristmasProgress(), ...data.christmasProgress };
+            const cProg = data.christmasProgress as Partial<ChristmasProgressState>;
+            const lProg = localSnap.christmasProgress;
+            const mergedStats: Record<string, number> = { ...(lProg.missionStats || {}) };
+            for (const [k, v] of Object.entries(cProg.missionStats || {})) {
+              mergedStats[k] = Math.max(mergedStats[k] || 0, Number(v) || 0);
+            }
+            const mergedProg: ChristmasProgressState = {
+              ...createInitialChristmasProgress(),
+              ...lProg,
+              ...cProg,
+              candyCoins: Math.max(Number(cProg.candyCoins) || 0, lProg.candyCoins || 0),
+              giftsOpenedCount: Math.max(Number(cProg.giftsOpenedCount) || 0, lProg.giftsOpenedCount || 0),
+              lastDailyGiftClaimAt: Math.max(Number(cProg.lastDailyGiftClaimAt) || 0, lProg.lastDailyGiftClaimAt || 0),
+              claimedMissions: Array.from(new Set([...(lProg.claimedMissions || []), ...(Array.isArray(cProg.claimedMissions) ? cProg.claimedMissions : [])])),
+              ownedHolidayItems: mergedHolidayItems,
+              missionStats: mergedStats as any,
+            };
             setChristmasProgress(mergedProg);
             localStorage.setItem("alpha_christmas_progress", JSON.stringify(mergedProg));
           }
@@ -6903,19 +7089,7 @@ const App: React.FC = () => {
         if (emailKey !== "lionbastias18@gmail.com") {
           setUserRole("user");
           setBiomeConfig(null);
-          setVipActive(false);
-          setMvpActive(false);
-          setUnlockedWorldsPass(false);
-          setIndefCoins(0);
-          setOwnedShopItems([]);
-          setRealmPlan("none");
-          localStorage.setItem("minecraft_vip_active", "false");
-          localStorage.setItem("minecraft_mvp_active", "false");
-          localStorage.setItem("minecraft_unlocked_worlds", "false");
-          localStorage.setItem("minecraft_indef_coins", "0");
-          localStorage.setItem("minecraft_owned_shop_items", "[]");
-          localStorage.setItem("minecraft_realm_plan", "none");
-
+          // Non-destructive seeding: seed Firestore from local state instead of wiping local purchases/coins
           if (!isFirestoreWritePaused()) {
             setDoc(roleRef, {
               email: emailKey,
@@ -6926,12 +7100,13 @@ const App: React.FC = () => {
               worldsCreated: 0,
               score: 0,
               lastActive: Date.now(),
-              vipActive: false,
-              mvpActive: false,
-              unlockedWorldsPass: false,
-              indefCoins: 0,
-              ownedShopItems: [],
-              realmPlan: "none",
+              vipActive: Boolean(localSnap.vipActive),
+              mvpActive: Boolean(localSnap.mvpActive),
+              unlockedWorldsPass: Boolean(localSnap.unlockedWorldsPass),
+              indefCoins: localSnap.indefCoins || 0,
+              ownedShopItems: localSnap.ownedShopItems || [],
+              realmPlan: localSnap.realmPlan || "none",
+              installedAddons: localSnap.installedAddons || {},
               candyCoins: localSnap.candyCoins,
               ownedHolidayItems: localSnap.ownedHolidayItems,
               savedOutfits: localSnap.savedOutfits,
@@ -7837,6 +8012,7 @@ const App: React.FC = () => {
 
   // Keep latest state in a ref to avoid resetting the auto-save interval on every block/inventory change!
   const latestSaveDataRef = useRef({
+    worlds,
     currentWorld,
     survivalInventory,
     chestInventories,
@@ -7849,6 +8025,7 @@ const App: React.FC = () => {
     appState,
   });
   latestSaveDataRef.current = {
+    worlds,
     currentWorld,
     survivalInventory,
     chestInventories,
@@ -7860,6 +8037,72 @@ const App: React.FC = () => {
     googleUser,
     appState,
   };
+
+  // Startup Data Recovery & Migration (scans IndexedDB + localStorage + backups + economy mirrors)
+  const recoveryStartedRef = useRef(false);
+  useEffect(() => {
+    if (recoveryStartedRef.current) return;
+    recoveryStartedRef.current = true;
+    runFullDataRecovery()
+      .then(({ worlds: recovered, report }) => {
+        setRecoveryReport(report);
+        if (recovered.length > 0) {
+          setWorlds((prev) => {
+            const merged = mergeWorldsSafe(prev, recovered);
+            saveWorlds(merged);
+            return merged;
+          });
+        }
+        try {
+          const restoredIndefs = Number(localStorage.getItem("minecraft_indef_coins") || 0) || 0;
+          if (restoredIndefs > 0) setIndefCoins((c) => Math.max(c, restoredIndefs));
+          const restoredCandy = Number(localStorage.getItem("alpha_candy_coins") || 0) || 0;
+          if (restoredCandy > 0) setCandyCoins((c) => Math.max(c, restoredCandy));
+        } catch {}
+        if (report.repairedWorlds > 0 || report.recoveredEconomyFields.length > 0) {
+          setHudToast(
+            lang === "es"
+              ? `🛡️ Recuperación automática: ${report.recoveredWorlds} mundos íntegros (${report.issuesFixed.length} reparaciones)`
+              : `🛡️ Auto-recovery complete: ${report.recoveredWorlds} worlds verified`
+          );
+          setTimeout(() => setHudToast(null), 3500);
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  // Unified local + ref state persistence for inventory/chest/furnace/armor/drops/waypoints
+  const persistCurrentWorldState = useCallback((partial: Partial<World>) => {
+    const activeW = latestSaveDataRef.current.currentWorld;
+    if (!activeW || activeW.worldType === "debug") return;
+    const updated: World = {
+      ...activeW,
+      ...partial,
+      updatedAt: Date.now(),
+      revision: (activeW.revision || 1) + 1,
+      dirtyLocal: true,
+    };
+    latestSaveDataRef.current = {
+      ...latestSaveDataRef.current,
+      currentWorld: updated,
+    };
+    setCurrentWorld(updated);
+    setWorlds((prev) => {
+      const next = prev.map((w) => (w.id === updated.id ? updated : w));
+      scheduleSaveWorlds(next, 650);
+      return next;
+    });
+  }, []);
+
+  // Compute active addon effects from per-world + global installed addons
+  const allAddonManifests = useMemo(
+    () => [...ADDONS_CATALOG, ...customAddons],
+    [customAddons]
+  );
+  const activeAddonEffects = useMemo(
+    () => computeActiveAddonEffects(currentWorld?.activeAddons, installedAddons, allAddonManifests),
+    [currentWorld?.activeAddons, installedAddons, allAddonManifests]
+  );
 
   // Startup migration: reconcile customSkin & accessory ownership once while preserving customized gear
   useEffect(() => {
@@ -7883,10 +8126,199 @@ const App: React.FC = () => {
     }
   }, [customSkin, vipActive, mvpActive, ownedShopItems, ownedHolidayItems, savedOutfits]);
 
-  // Keep gameState.gameMode synchronized with active world mode
+  // Keep gameState mode & custom rules synchronized with active world mode (all 7 official modes)
   useEffect(() => {
-    gameState.gameMode = (currentWorld?.gameMode as any) || "survival";
-  }, [currentWorld?.gameMode]);
+    const mode = normalizeGameModeValue(currentWorld?.gameMode);
+    gameState.setModeAndRules(mode, currentWorld?.customModeRules || null, Boolean(currentWorld?.hardcoreDead));
+  }, [currentWorld?.gameMode, currentWorld?.customModeRules, currentWorld?.hardcoreDead]);
+
+  // Minigame timer loop when playing Minigames mode
+  useEffect(() => {
+    if (appState !== "playing" || normalizeGameModeValue(currentWorld?.gameMode) !== "minigames") {
+      return;
+    }
+    if (!minigameRuntime.active || minigameRuntime.completed) return;
+    const limitSec = currentWorld?.minigameConfig?.timeLimitSec || 120;
+    const id = setInterval(() => {
+      setMinigameRuntime((prev) => {
+        if (!prev.active || prev.completed) return prev;
+        const nextElapsed = prev.elapsedSec + 1;
+        if (nextElapsed >= limitSec) {
+          return { ...prev, elapsedSec: limitSec, active: false, completed: true };
+        }
+        return { ...prev, elapsedSec: nextElapsed };
+      });
+    }, 1000);
+    return () => clearInterval(id);
+  }, [appState, currentWorld?.gameMode, currentWorld?.minigameConfig?.timeLimitSec, minigameRuntime.active, minigameRuntime.completed]);
+
+  const handleHardcoreDeath = useCallback(() => {
+    const activeW = latestSaveDataRef.current.currentWorld;
+    if (!activeW || normalizeGameModeValue(activeW.gameMode) !== "hardcore" || activeW.hardcoreDead) return;
+    const deadWorld: World = {
+      ...activeW,
+      hardcoreDead: true,
+      playerPos: activePlayerPosRef.current,
+      updatedAt: Date.now(),
+      revision: (activeW.revision || 1) + 1,
+      dirtyLocal: true,
+    };
+    setHardcoreSpectating(false);
+    latestSaveDataRef.current = { ...latestSaveDataRef.current, currentWorld: deadWorld };
+    setCurrentWorld(deadWorld);
+    setWorlds((prev) => {
+      const next = prev.map((w) => (w.id === deadWorld.id ? deadWorld : w));
+      saveWorlds(next);
+      return next;
+    });
+    void createWorldBackup(deadWorld, "pre_sync");
+    if (googleUser && !isFirestoreWritePaused()) {
+      saveWorldToFirestore(deadWorld).catch(() => {});
+    }
+  }, [googleUser]);
+
+  // Addons Hub Handlers
+  const handleInstallOrBuyAddon = useCallback(
+    async (manifest: AddonManifest): Promise<{ ok: boolean; message: string }> => {
+      const isOwner = googleUser?.email?.toLowerCase() === "lionbastias18@gmail.com";
+      const existing = installedAddons[manifest.id];
+      if (existing) {
+        return { ok: true, message: lang === "es" ? "Ya está instalado." : "Already installed." };
+      }
+      const deps = resolveAddonDependencies(manifest.id, installedAddons, allAddonManifests);
+      if (!deps.ok && deps.missingDeps.length > 0) {
+        return {
+          ok: false,
+          message:
+            lang === "es"
+              ? `Instala primero las dependencias: ${deps.missingDeps.join(", ")}`
+              : `Install dependencies first: ${deps.missingDeps.join(", ")}`,
+        };
+      }
+      const price = isOwner || manifest.tier === "free" ? 0 : manifest.priceIndefs;
+      if (price > 0 && indefCoins < price) {
+        return {
+          ok: false,
+          message: lang === "es" ? `Necesitas ${price} Indefs.` : `Need ${price} Indefs.`,
+        };
+      }
+      const nextCoins = Math.max(0, indefCoins - price);
+      if (price > 0) {
+        setIndefCoins(nextCoins);
+        try {
+          localStorage.setItem("minecraft_indef_coins", String(nextCoins));
+        } catch {}
+      }
+      const nextState: Record<string, InstalledAddonState> = {
+        ...installedAddons,
+        [manifest.id]: {
+          id: manifest.id,
+          installedVersion: manifest.version,
+          latestVersion: manifest.version,
+          purchased: true,
+          enabledGlobal: true,
+          installedAt: Date.now(),
+        },
+      };
+      setInstalledAddons(nextState);
+      try {
+        localStorage.setItem("infdev_installed_addons_v1", JSON.stringify(nextState));
+      } catch {}
+      const emailKey = googleUser?.email?.toLowerCase();
+      if (emailKey && !isFirestoreWritePaused()) {
+        setDoc(
+          doc(db, "user_roles", emailKey),
+          { indefCoins: nextCoins, installedAddons: nextState },
+          { merge: true }
+        ).catch(() => {});
+      }
+      return {
+        ok: true,
+        message:
+          lang === "es"
+            ? `${manifest.nameEs} instalado y activado.`
+            : `${manifest.nameEn} installed & enabled.`,
+      };
+    },
+    [googleUser, installedAddons, allAddonManifests, indefCoins, lang]
+  );
+
+  const handleUninstallAddon = useCallback(
+    (addonId: string) => {
+      const next = { ...installedAddons };
+      delete next[addonId];
+      setInstalledAddons(next);
+      try {
+        localStorage.setItem("infdev_installed_addons_v1", JSON.stringify(next));
+      } catch {}
+      const emailKey = googleUser?.email?.toLowerCase();
+      if (emailKey && !isFirestoreWritePaused()) {
+        setDoc(doc(db, "user_roles", emailKey), { installedAddons: next }, { merge: true }).catch(() => {});
+      }
+    },
+    [installedAddons, googleUser]
+  );
+
+  const handleToggleGlobalAddon = useCallback(
+    (addonId: string) => {
+      const cur = installedAddons[addonId];
+      if (!cur) return;
+      const next = {
+        ...installedAddons,
+        [addonId]: { ...cur, enabledGlobal: !cur.enabledGlobal },
+      };
+      setInstalledAddons(next);
+      try {
+        localStorage.setItem("infdev_installed_addons_v1", JSON.stringify(next));
+      } catch {}
+      const emailKey = googleUser?.email?.toLowerCase();
+      if (emailKey && !isFirestoreWritePaused()) {
+        setDoc(doc(db, "user_roles", emailKey), { installedAddons: next }, { merge: true }).catch(() => {});
+      }
+    },
+    [installedAddons, googleUser]
+  );
+
+  const handleToggleWorldAddon = useCallback(
+    (addonId: string) => {
+      const activeW = latestSaveDataRef.current.currentWorld;
+      if (!activeW) return;
+      const prevList = Array.isArray(activeW.activeAddons) ? activeW.activeAddons : [];
+      const nextList = prevList.includes(addonId)
+        ? prevList.filter((id) => id !== addonId)
+        : [...prevList, addonId];
+      persistCurrentWorldState({ activeAddons: nextList });
+    },
+    [persistCurrentWorldState]
+  );
+
+  const handleImportCustomAddon = useCallback((manifest: AddonManifest) => {
+    setCustomAddons((prev) => {
+      const filtered = prev.filter((m) => m.id !== manifest.id);
+      const next = [manifest, ...filtered];
+      try {
+        localStorage.setItem("infdev_custom_addons_v1", JSON.stringify(next));
+      } catch {}
+      return next;
+    });
+    setInstalledAddons((prev) => {
+      const next: Record<string, InstalledAddonState> = {
+        ...prev,
+        [manifest.id]: {
+          id: manifest.id,
+          installedVersion: manifest.version,
+          latestVersion: manifest.version,
+          purchased: true,
+          enabledGlobal: true,
+          installedAt: Date.now(),
+        },
+      };
+      try {
+        localStorage.setItem("infdev_installed_addons_v1", JSON.stringify(next));
+      } catch {}
+      return next;
+    });
+  }, []);
 
   const awardXpAndNotify = useCallback(
     (
@@ -8070,7 +8502,7 @@ const App: React.FC = () => {
     }
   }, []);
 
-  // Quiet background auto-save every 45 seconds during active gameplay (dirty-checked to avoid redundant writes)
+  // Quiet background auto-save every 45 seconds during active gameplay (always saves locally + rolling backup + syncs full schema to cloud)
   useEffect(() => {
     if (appState !== "playing") return;
 
@@ -8099,61 +8531,40 @@ const App: React.FC = () => {
         toolEnchantments: activeEnchants,
         worldDrops: activeDrops,
         waypoints: activeWps,
+        updatedAt: Date.now(),
+        revision: (activeWorld.revision || 1) + 1,
       };
 
-      const sig = `${activeWorld.id}|${curPos.x.toFixed(1)},${curPos.y.toFixed(1)},${curPos.z.toFixed(1)}|${JSON.stringify(activeInv || {})}|${JSON.stringify(activeChests || {})}|${JSON.stringify(activeFurnaces || {})}|${JSON.stringify(activeArmor || {})}|${JSON.stringify(activeEnchants || {})}|${activeDrops.length}|${activeWps.length}`;
+      const sig = `${activeWorld.id}|${curPos.x.toFixed(1)},${curPos.y.toFixed(1)},${curPos.z.toFixed(1)}|${JSON.stringify(activeInv || {})}|${JSON.stringify(activeChests || {})}|${JSON.stringify(activeFurnaces || {})}|${JSON.stringify(activeArmor || {})}|${JSON.stringify(activeEnchants || {})}|${activeDrops.length}|${activeWps.length}|${Object.keys(activeWorld.edits || {}).length}`;
       const isDirty = sig !== lastAutoSaveSignatureRef.current;
+      if (!isDirty && blocksPlacedRef.current === 0 && blocksBrokenRef.current === 0) {
+        return;
+      }
+
+      // Always write local + IndexedDB + rolling backup
+      setWorlds((prev) => {
+        const next = prev.map((w) => (w.id === activeWorld.id ? updatedWorld : w));
+        saveWorlds(next);
+        return next;
+      });
+      void createWorldBackup(updatedWorld, "auto");
 
       if (activeUser && !isFirestoreWritePaused()) {
-        if (!isDirty && blocksPlacedRef.current === 0 && blocksBrokenRef.current === 0) {
-          return;
-        }
         try {
           if (isDirty) {
-            const worldDocRef = doc(db, "worlds", activeWorld.id);
-            await setDoc(worldDocRef, {
-              id: updatedWorld.id,
-              name: updatedWorld.name,
-              creator: updatedWorld.creator,
-              creatorName: updatedWorld.creatorName || updatedWorld.creator,
-              createdAt: updatedWorld.createdAt,
-              playerPos: curPos,
-              gameMode: updatedWorld.gameMode || "survival",
-              worldType: updatedWorld.worldType || "normal",
-              survivalInventory: activeInv,
-              chestInventories: activeChests,
-              furnaceStates: activeFurnaces,
-              equippedArmor: activeArmor,
-              toolEnchantments: activeEnchants,
-              worldDrops: activeDrops,
-              waypoints: activeWps,
-            }, { merge: true });
+            await saveWorldToFirestore({ ...updatedWorld, dirtyLocal: false });
             lastAutoSaveSignatureRef.current = sig;
           }
-          setWorlds((prev) =>
-            prev.map((w) => (w.id === activeWorld.id ? updatedWorld : w))
-          );
           await flushUserStats();
         } catch (e) {
-          if (isQuotaExceededError(e)) {
+          if (isQuotaExceededError(e) || (e as any)?.message === "FIRESTORE_QUOTA_EXCEEDED") {
             markFirestoreQuotaExceeded(e);
-            setWorlds((prev) => {
-              const next = prev.map((w) => (w.id === activeWorld.id ? updatedWorld : w));
-              saveWorlds(next);
-              return next;
-            });
           } else {
             console.warn("[Auto-Save] Error al guardar automáticamente en Firestore:", e);
           }
         }
       } else {
-        setWorlds((prev) => {
-          const next = prev.map((w) =>
-            w.id === activeWorld.id ? updatedWorld : w,
-          );
-          saveWorlds(next);
-          return next;
-        });
+        lastAutoSaveSignatureRef.current = sig;
       }
     }, 45000);
 
@@ -8206,11 +8617,12 @@ const App: React.FC = () => {
     return () => clearInterval(intervalId);
   }, [appState]);
 
-  // Autosave when page is unloaded or tab is closed
+  // Autosave when page is unloaded, hidden, or closed (desktop + mobile WebView/Android)
   useEffect(() => {
-    const handleBeforeUnload = () => {
+    const flushEmergencyLocalSave = () => {
       flushScheduledWorldSave();
       const {
+        worlds: allW,
         currentWorld: activeWorld,
         survivalInventory: activeInv,
         chestInventories: activeChests,
@@ -8231,19 +8643,28 @@ const App: React.FC = () => {
           toolEnchantments: activeEnchants,
           worldDrops: activeDrops,
           waypoints: activeWps,
+          updatedAt: Date.now(),
+          dirtyLocal: true,
         };
-        setWorlds((prev) => {
-          const next = prev.map((w) =>
-            w.id === activeWorld.id ? updatedWorld : w,
-          );
-          saveWorlds(next);
-          return next;
-        });
+        const next = allW.map((w) => (w.id === activeWorld.id ? updatedWorld : w));
+        saveWorlds(next);
       }
     };
 
-    window.addEventListener("beforeunload", handleBeforeUnload);
-    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
+    const handleVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        flushEmergencyLocalSave();
+      }
+    };
+
+    window.addEventListener("beforeunload", flushEmergencyLocalSave);
+    window.addEventListener("pagehide", flushEmergencyLocalSave);
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => {
+      window.removeEventListener("beforeunload", flushEmergencyLocalSave);
+      window.removeEventListener("pagehide", flushEmergencyLocalSave);
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
   }, [appState]);
 
   const handleGoogleLogin = async () => {
@@ -8349,8 +8770,16 @@ const App: React.FC = () => {
       setActiveWaypointId(resolvedWps[0]?.id || null);
       setPlayerPos(targetPos);
       activePlayerPosRef.current = targetPos;
-      gameState.gameMode = (world.gameMode as any) || "survival";
-      if (gameState.health <= 0) gameState.setHealth(20);
+      const normMode = normalizeGameModeValue(world.gameMode);
+      gameState.setModeAndRules(normMode, world.customModeRules || null, Boolean(world.hardcoreDead));
+      setHardcoreSpectating(Boolean(world.hardcoreDead));
+      setMinigameRuntime({
+        active: normMode === "minigames",
+        elapsedSec: 0,
+        score: 0,
+        completed: false,
+      });
+      if (gameState.health <= 0 && !world.hardcoreDead) gameState.setHealth(20);
       if (gameState.food <= 0) gameState.setFood(20);
       setCurrentWorld(world);
       setAppState("playing");
@@ -8554,57 +8983,97 @@ const App: React.FC = () => {
       initialInv[BlockType.TORCH] = (initialInv[BlockType.TORCH] || 0) + 12;
     }
 
-    const initialArmor: EquippedArmorState = { helmet: null, chestplate: null, leggings: null, boots: null };
-    const newWorld: World = {
-      id: `world_${Date.now()}_${Math.floor(Math.random() * 10000)}`,
-      name: name,
-      creator: creator,
+    const tpl = WORLD_TEMPLATES.find((t) => t.id === newWorldTemplateId);
+    const newWorld = buildConfiguredWorld({
+      name,
+      creator,
       creatorName: creatorName || "Jugador",
-      createdAt: Date.now(),
-      playerPos: { x: 0, y: newWorldType === "flat" ? 58 : 80, z: 0 },
       gameMode: newWorldGameMode,
       worldType: newWorldType,
-      seed: Math.floor(Math.random() * 9999999),
-      edits: {},
-      blockColors: {},
-      survivalInventory: initialInv,
-      equippedArmor: initialArmor,
-      toolEnchantments: {},
-      worldDrops: [],
-      waypoints: [],
-    };
+      seedInput: newWorldSeedInput,
+      templateId: newWorldTemplateId,
+      biomeProfile: tpl?.biomeProfile || "default",
+      difficulty: newWorldDifficulty,
+      dayNightCycle: newWorldDayNight,
+      weatherMode: newWorldWeather,
+      chunkPreset: newWorldChunkPreset,
+      activeAddons: newWorldActiveAddons,
+      boundaryRadius: newWorldBoundary,
+      customModeRules: newWorldGameMode === "custom" ? newWorldCustomRules : undefined,
+      minigameConfig: newWorldGameMode === "minigames" ? newWorldMinigameConfig : undefined,
+      initialInventory: initialInv,
+    });
 
-    // 1. Immediately update state and localStorage so world opens instantly
-    const nextWorlds = [...worlds, newWorld];
+    const nextWorlds = [newWorld, ...worlds];
     setWorlds(nextWorlds);
     saveWorlds(nextWorlds);
+    void createWorldBackup(newWorld, "manual");
 
     setWorldNameInput("");
+    setNewWorldSeedInput("");
     enterWorldSession(newWorld);
 
-    // 2. Sync to Firestore in background without blocking UI
-    if (googleUser) {
-      saveWorldToFirestore(newWorld).catch((err) => {
+    if (googleUser && !isFirestoreWritePaused()) {
+      saveWorldToFirestore({ ...newWorld, dirtyLocal: false }).catch((err) => {
         console.warn("Background firestore save new world:", err);
       });
     }
   };
 
-  const handleDeleteWorld = async (id: string, e: React.MouseEvent) => {
-    e.stopPropagation();
+  const handleDuplicateWorld = (world: World) => {
     resumeAudio();
-    if (googleUser) {
+    const copy = duplicateWorldRecord(world, lang === "es" ? "Copia" : "Copy");
+    const nextWorlds = [copy, ...worlds];
+    setWorlds(nextWorlds);
+    saveWorlds(nextWorlds);
+    void createWorldBackup(copy, "manual");
+    if (googleUser && !isFirestoreWritePaused()) {
+      saveWorldToFirestore({ ...copy, dirtyLocal: false }).catch(() => {});
+    }
+    setHudToast(lang === "es" ? `📋 Duplicado: ${copy.name}` : `📋 Duplicated: ${copy.name}`);
+    setTimeout(() => setHudToast(null), 2200);
+  };
+
+  const handleCommitRenameWorld = (worldId: string) => {
+    const clean = renameWorldInput.trim();
+    if (!clean) {
+      setRenamingWorldId(null);
+      return;
+    }
+    const target = worlds.find((w) => w.id === worldId);
+    if (!target) {
+      setRenamingWorldId(null);
+      return;
+    }
+    const updated = renameWorldRecord(target, clean);
+    const nextWorlds = worlds.map((w) => (w.id === worldId ? updated : w));
+    setWorlds(nextWorlds);
+    saveWorlds(nextWorlds);
+    if (currentWorld?.id === worldId) setCurrentWorld(updated);
+    if (googleUser && !isFirestoreWritePaused()) {
+      saveWorldToFirestore({ ...updated, dirtyLocal: false }).catch(() => {});
+    }
+    setRenamingWorldId(null);
+  };
+
+  const handleDeleteWorld = async (id: string, e?: React.MouseEvent) => {
+    if (e) e.stopPropagation();
+    resumeAudio();
+    const doomed = worlds.find((w) => w.id === id);
+    if (doomed) {
+      await createWorldBackup(doomed, "pre_delete");
+    }
+    const nextWorlds = worlds.filter((w) => w.id !== id);
+    setWorlds(nextWorlds);
+    saveWorlds(nextWorlds);
+    setConfirmDeleteWorldId(null);
+
+    if (googleUser && !isFirestoreWritePaused()) {
       try {
         await deleteWorldFromFirestore(id);
-        const dbWorlds = await loadWorldsFromFirestore(googleUser.uid);
-        setWorlds(dbWorlds);
-      } catch (e) {
-        console.error("Error deleting world from firestore:", e);
+      } catch (err) {
+        console.warn("Error deleting world from firestore:", err);
       }
-    } else {
-      const nextWorlds = worlds.filter((w) => w.id !== id);
-      setWorlds(nextWorlds);
-      saveWorlds(nextWorlds);
     }
     if (currentWorld?.id === id) {
       setCurrentWorld(null);
@@ -8624,7 +9093,16 @@ const App: React.FC = () => {
         return;
       }
 
-      if (googleUser) {
+      for (const w of toDelete) {
+        await createWorldBackup(w, "pre_delete");
+      }
+
+      const idsToDelete = new Set(toDelete.map((w) => w.id));
+      const nextWorlds = worlds.filter((w) => !idsToDelete.has(w.id));
+      setWorlds(nextWorlds);
+      saveWorlds(nextWorlds);
+
+      if (googleUser && !isFirestoreWritePaused()) {
         for (const w of toDelete) {
           try {
             await deleteWorldFromFirestore(w.id);
@@ -8632,23 +9110,15 @@ const App: React.FC = () => {
             console.error(`Error deleting world ${w.id} from firestore:`, err);
           }
         }
-        const dbWorlds = await loadWorldsFromFirestore(googleUser.uid);
-        setWorlds(dbWorlds);
-      } else {
-        const idsToDelete = new Set(toDelete.map((w) => w.id));
-        const nextWorlds = worlds.filter((w) => !idsToDelete.has(w.id));
-        setWorlds(nextWorlds);
-        saveWorlds(nextWorlds);
       }
 
-      const deletedIds = new Set(toDelete.map((w) => w.id));
-      if (currentWorld && deletedIds.has(currentWorld.id)) {
+      if (currentWorld && idsToDelete.has(currentWorld.id)) {
         setCurrentWorld(null);
       }
 
       setChatMessages((prev) => [
         ...prev,
-        `🧹 [Limpieza] Se han eliminado automáticamente los ${toDelete.length} mundos más antiguos para liberar espacio.`,
+        `🧹 [Limpieza] Se han respaldado y liberado los ${toDelete.length} mundos más antiguos.`,
       ]);
     } catch (err) {
       console.error("Error doing bulk delete:", err);
@@ -8905,10 +9375,8 @@ const App: React.FC = () => {
 
   const handleWorldDropsChange = useCallback((nextDrops: WorldDropData[]) => {
     setWorldDrops(nextDrops);
-    if (latestSaveDataRef.current.currentWorld) {
-      (latestSaveDataRef.current.currentWorld as any).worldDrops = nextDrops;
-    }
-  }, []);
+    persistCurrentWorldState({ worldDrops: nextDrops });
+  }, [persistCurrentWorldState]);
 
   const handleFindCandyCoins = useCallback(
     (amount: number, label: string) => {
@@ -8946,9 +9414,7 @@ const App: React.FC = () => {
       setSurvivalInventory((prev) => {
         const next = { ...prev, [itemType]: (prev[itemType] || 0) + qty };
         mcpInventoryContextRef.current.survivalInventory = next;
-        if (latestSaveDataRef.current.currentWorld) {
-          (latestSaveDataRef.current.currentWorld as any).survivalInventory = next;
-        }
+        persistCurrentWorldState({ survivalInventory: next });
         return next;
       });
       if (itemType === BlockType.XMAS_GIFT_BOX || itemType === BlockType.XMAS_GIFT_GOLD) {
@@ -8956,7 +9422,7 @@ const App: React.FC = () => {
         setTimeout(() => setHudToast(null), 2200);
       }
     },
-    [handleFindCandyCoins, lang]
+    [handleFindCandyCoins, persistCurrentWorldState, lang]
   );
 
   const handleFrozenZombieDefeated = useCallback(() => {
@@ -9299,14 +9765,12 @@ const App: React.FC = () => {
       setEquippedArmor((prev) => {
         const nextVal = prev[slot] === itemType ? null : itemType;
         const nextArmor: EquippedArmorState = { ...prev, [slot]: nextVal };
-        if (currentWorld) {
-          (currentWorld as any).equippedArmor = nextArmor;
-        }
+        persistCurrentWorldState({ equippedArmor: nextArmor });
         return nextArmor;
       });
       playPlaceSound(itemType);
     },
-    [currentWorld]
+    [persistCurrentWorldState]
   );
 
   const handleApplyEnchantment = useCallback(
@@ -9314,8 +9778,8 @@ const App: React.FC = () => {
       if (!isEnchantableTool(toolType)) return;
       const meta = ENCHANTMENTS_META[enchantId];
       const creativeNow =
-        (currentWorld?.gameMode as string) === "creative" ||
-        (currentWorld?.gameMode as string) === "creativo";
+        normalizeGameModeValue(currentWorld?.gameMode) === "creative" ||
+        (normalizeGameModeValue(currentWorld?.gameMode) === "custom" && Boolean(currentWorld?.customModeRules?.infiniteItems));
 
       const bookType = meta.bookBlockType;
       const hasBook = (survivalInventory[bookType] || 0) > 0;
@@ -9348,9 +9812,7 @@ const App: React.FC = () => {
 
       const nextToolEnchants = { ...toolEnchantments, [toolType]: res.enchantments };
       setToolEnchantments(nextToolEnchants);
-      if (currentWorld) {
-        (currentWorld as any).toolEnchantments = nextToolEnchants;
-      }
+      persistCurrentWorldState({ toolEnchantments: nextToolEnchants });
 
       if (!creativeNow) {
         if (hasBook) {
@@ -9359,7 +9821,7 @@ const App: React.FC = () => {
             const qty = next[bookType] || 0;
             if (qty <= 1) delete next[bookType];
             else next[bookType] = qty - 1;
-            if (currentWorld) (currentWorld as any).survivalInventory = next;
+            persistCurrentWorldState({ survivalInventory: next });
             return next;
           });
         } else {
@@ -9613,7 +10075,32 @@ const App: React.FC = () => {
           awardXpAndNotify(1, { blocksPlaced: 1 });
         }
 
-        const isSurvival = (currentWorld.gameMode as string) === "survival" || (currentWorld.gameMode as string) === "supervivencia";
+        if (normalizeGameModeValue(currentWorld.gameMode) === "minigames" && blockType === BlockType.AIR) {
+          const isScoringTarget =
+            oldBlockType === BlockType.GLOWSTONE ||
+            oldBlockType === BlockType.GOLD_ORE ||
+            oldBlockType === BlockType.SNOW;
+          if (isScoringTarget) {
+            setMinigameRuntime((prev) => {
+              const pts = oldBlockType === BlockType.GOLD_ORE ? 25 : oldBlockType === BlockType.GLOWSTONE ? 20 : 10;
+              const nextScore = prev.score + pts;
+              const target = currentWorld.minigameConfig?.targetScore || 100;
+              return {
+                ...prev,
+                score: nextScore,
+                completed: prev.completed || nextScore >= target,
+                active: prev.active && nextScore < target,
+              };
+            });
+          }
+        }
+
+        const effectiveRules = resolveEffectiveRules(
+          normalizeGameModeValue(currentWorld.gameMode),
+          currentWorld.customModeRules,
+          Boolean(currentWorld.hardcoreDead)
+        );
+        const isSurvival = !effectiveRules.infiniteItems;
         if (blockType === BlockType.AIR && oldBlockType === BlockType.CHEST) {
           const brokenChestKey = `${dimension}:${x},${y},${z}`;
           const stored = latestSaveDataRef.current.chestInventories[brokenChestKey];
@@ -9794,6 +10281,9 @@ const App: React.FC = () => {
         toolEnchantments: (baseWorld as any).toolEnchantments ?? toolEnchantments,
         worldDrops: (baseWorld as any).worldDrops ?? worldDrops,
         waypoints: (baseWorld as any).waypoints ?? waypoints,
+        updatedAt: Date.now(),
+        revision: (baseWorld.revision || 1) + 1,
+        dirtyLocal: true,
       };
 
       // Update synchronous ref immediately so rapid back-to-back edits accumulate cleanly
@@ -9803,6 +10293,15 @@ const App: React.FC = () => {
       };
 
       setCurrentWorld(updatedWorld);
+
+      // Always persist locally in IndexedDB + localStorage (even when logged in) so zero edits are ever lost
+      setWorlds((allWorlds) => {
+        const next = allWorlds.map((w) =>
+          w.id === updatedWorld.id ? updatedWorld : w,
+        );
+        scheduleSaveWorlds(next, 650);
+        return next;
+      });
 
       // Queue and coalesce rapid block edits (~450ms) so fast building/mining batches into minimal Firestore writes
       if (db && !isFirestoreWritePaused() && updatedWorld.worldType !== "debug" && Object.keys(patchFields).length > 0) {
@@ -9823,32 +10322,14 @@ const App: React.FC = () => {
             if (!pending || isFirestoreWritePaused()) return;
             const worldSnapshot = latestSaveDataRef.current.currentWorld;
             const worldDocRef = doc(db, "worlds", pending.worldId);
-            updateDoc(worldDocRef, pending.patchFields).catch((err) => {
+            updateDoc(worldDocRef, { ...pending.patchFields, updatedAt: Date.now() }).catch((err) => {
               if (isQuotaExceededError(err)) {
                 markFirestoreQuotaExceeded(err);
                 return;
               }
               if (worldSnapshot && worldSnapshot.id === pending.worldId && !isFirestoreWritePaused()) {
-                setDoc(worldDocRef, {
-                  id: worldSnapshot.id,
-                  name: worldSnapshot.name,
-                  creator: worldSnapshot.creator,
-                  creatorName: worldSnapshot.creatorName || worldSnapshot.creator,
-                  createdAt: worldSnapshot.createdAt,
-                  playerPos: worldSnapshot.playerPos || { x: 0, y: 80, z: 0 },
-                  gameMode: worldSnapshot.gameMode || "survival",
-                  worldType: worldSnapshot.worldType || "normal",
-                  edits: worldSnapshot.edits || {},
-                  blockColors: worldSnapshot.blockColors || {},
-                  survivalInventory: worldSnapshot.survivalInventory || {},
-                  chestInventories: worldSnapshot.chestInventories || {},
-                  furnaceStates: worldSnapshot.furnaceStates || {},
-                  equippedArmor: worldSnapshot.equippedArmor || { helmet: null, chestplate: null, leggings: null, boots: null },
-                  toolEnchantments: worldSnapshot.toolEnchantments || {},
-                  worldDrops: worldSnapshot.worldDrops || [],
-                  waypoints: worldSnapshot.waypoints || [],
-                }, { merge: true }).catch((innerErr) => {
-                  if (isQuotaExceededError(innerErr)) {
+                saveWorldToFirestore(worldSnapshot).catch((innerErr) => {
+                  if (isQuotaExceededError(innerErr) || (innerErr as any)?.message === "FIRESTORE_QUOTA_EXCEEDED") {
                     markFirestoreQuotaExceeded(innerErr);
                   } else {
                     console.warn("Error syncing block edits to Firestore:", innerErr);
@@ -9859,16 +10340,6 @@ const App: React.FC = () => {
           }, 450);
         }
       }
-
-      setWorlds((allWorlds) => {
-        const next = allWorlds.map((w) =>
-          w.id === updatedWorld.id ? updatedWorld : w,
-        );
-        if (!googleUser || isFirestoreWritePaused()) {
-          scheduleSaveWorlds(next, 650);
-        }
-        return next;
-      });
     },
     [currentWorld, googleUser, currentBlock, dimension, chestInventories, furnaceStates, equippedArmor, toolEnchantments, worldDrops, waypoints, incrementMissionStat, awardXpAndNotify],
   );
@@ -9966,7 +10437,9 @@ const App: React.FC = () => {
   );
 
   const handleManualSave = async () => {
-    if (!currentWorld) return;
+    const latestSnap = latestSaveDataRef.current;
+    const baseWorld = latestSnap.currentWorld || currentWorld;
+    if (!baseWorld) return;
     flushScheduledWorldSave();
     if (blockPatchTimerRef.current) {
       clearTimeout(blockPatchTimerRef.current);
@@ -9975,77 +10448,81 @@ const App: React.FC = () => {
     queuedBlockPatchRef.current = null;
 
     const updatedWorld: World = {
-      ...currentWorld,
+      ...baseWorld,
       playerPos: activePlayerPosRef.current,
-      survivalInventory: survivalInventory,
-      chestInventories: chestInventories,
-      furnaceStates: furnaceStates,
-      equippedArmor: equippedArmor,
-      toolEnchantments: toolEnchantments,
-      worldDrops: worldDrops,
-      waypoints: waypoints,
+      survivalInventory: latestSnap.survivalInventory,
+      chestInventories: latestSnap.chestInventories,
+      furnaceStates: latestSnap.furnaceStates,
+      equippedArmor: latestSnap.equippedArmor,
+      toolEnchantments: latestSnap.toolEnchantments,
+      worldDrops: latestSnap.worldDrops,
+      waypoints: latestSnap.waypoints,
+      updatedAt: Date.now(),
+      revision: (baseWorld.revision || 1) + 1,
+      dirtyLocal: false,
     };
 
-    if (googleUser && !isFirestoreWritePaused()) {
+    // Always persist locally + IndexedDB rolling backup first
+    const localUpdatedList = latestSnap.worlds.map((w) => (w.id === updatedWorld.id ? updatedWorld : w));
+    setWorlds(localUpdatedList);
+    saveWorlds(localUpdatedList);
+    await createWorldBackup(updatedWorld, "manual");
+
+    if (googleUser && !isFirestoreWritePaused() && updatedWorld.worldType !== "debug") {
       try {
         await saveWorldToFirestore(updatedWorld);
         const dbWorlds = await loadWorldsFromFirestore((googleUser as any).uid);
-        setWorlds(dbWorlds);
+        const merged = mergeWorldsSafe(localUpdatedList, dbWorlds);
+        setWorlds(merged);
+        saveWorlds(merged);
+        await flushUserStats();
       } catch (e: any) {
         if (isQuotaExceededError(e) || e?.message === "FIRESTORE_QUOTA_EXCEEDED") {
           markFirestoreQuotaExceeded(e);
-          setWorlds((prev) => {
-            const next = prev.map((w) => (w.id === currentWorld.id ? updatedWorld : w));
-            saveWorlds(next);
-            return next;
-          });
         } else {
           console.error("Error saving world to firestore manually:", e);
         }
       }
-    } else {
-      setWorlds((prev) => {
-        const next = prev.map((w) =>
-          w.id === currentWorld.id ? updatedWorld : w,
-        );
-        saveWorlds(next);
-        return next;
-      });
     }
 
+    latestSaveDataRef.current = { ...latestSaveDataRef.current, currentWorld: updatedWorld };
     setCurrentWorld(updatedWorld);
     setHudToast(
       isFirestoreWritePaused()
-        ? (lang === "es" ? "¡Guardado localmente (cuota en nube pausada)!" : "Saved locally (cloud quota paused)!")
-        : (lang === "es" ? "¡Mundo guardado con éxito!" : "World saved successfully!")
+        ? (lang === "es" ? "¡Guardado local + copia de seguridad listos!" : "Saved locally + backup created!")
+        : (lang === "es" ? "¡Mundo guardado y respaldado con éxito!" : "World saved and backed up!")
     );
     setTimeout(() => setHudToast(null), 2500);
   };
 
-  const handleExportWorld = () => {
-    if (!currentWorld) return;
-    
-    const updatedWorld: World = {
-      ...currentWorld,
-      playerPos: activePlayerPosRef.current,
-      survivalInventory: survivalInventory,
-      chestInventories: chestInventories,
-      furnaceStates: furnaceStates,
-      equippedArmor: equippedArmor,
-      toolEnchantments: toolEnchantments,
-      worldDrops: worldDrops,
-      waypoints: waypoints,
-    };
+  const handleExportWorld = (targetWorld?: World) => {
+    const base = targetWorld || latestSaveDataRef.current.currentWorld || currentWorld;
+    if (!base) return;
+    const isCurrent = currentWorld?.id === base.id;
+    const snapshotWorld: World = isCurrent
+      ? {
+          ...base,
+          playerPos: activePlayerPosRef.current,
+          survivalInventory,
+          chestInventories,
+          furnaceStates,
+          equippedArmor,
+          toolEnchantments,
+          worldDrops,
+          waypoints,
+        }
+      : base;
 
-    const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(updatedWorld, null, 2));
-    const downloadAnchor = document.createElement('a');
+    const jsonString = exportWorldAsJsonString(snapshotWorld);
+    const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(jsonString);
+    const downloadAnchor = document.createElement("a");
     downloadAnchor.setAttribute("href", dataStr);
-    downloadAnchor.setAttribute("download", `${currentWorld.name.replace(/\s+/g, "_")}_backup.json`);
+    downloadAnchor.setAttribute("download", `${snapshotWorld.name.replace(/\s+/g, "_")}_infdev_remake.json`);
     document.body.appendChild(downloadAnchor);
     downloadAnchor.click();
     downloadAnchor.remove();
 
-    setHudToast(lang === "es" ? "¡Mundo exportado como JSON!" : "World exported as JSON!");
+    setHudToast(lang === "es" ? "¡Mundo exportado como JSON verificado!" : "World exported as verified JSON!");
     setTimeout(() => setHudToast(null), 2500);
   };
 
@@ -10056,37 +10533,60 @@ const App: React.FC = () => {
     const reader = new FileReader();
     reader.onload = async (event) => {
       try {
-        const parsed = JSON.parse(event.target?.result as string);
-        if (!parsed.id || !parsed.name || typeof parsed.edits !== "object") {
-          throw new Error("Invalid world format");
+        const creator = googleUser ? googleUser.uid : (currentUser || "Invitado");
+        const creatorName = googleUser ? (googleUser.displayName || googleUser.email || "Jugador") : (currentUser || "Invitado");
+        const { world: importedWorld, repairedIssues } = await parseAndImportWorldJson(
+          String(event.target?.result || ""),
+          creator,
+          creatorName
+        );
+
+        const nextWorlds = [importedWorld, ...worlds];
+        setWorlds(nextWorlds);
+        saveWorlds(nextWorlds);
+
+        if (googleUser && !isFirestoreWritePaused()) {
+          saveWorldToFirestore({ ...importedWorld, dirtyLocal: false }).catch(() => {});
         }
 
-        const importedWorld: World = {
-          ...parsed,
-          id: `world_${Date.now()}_import`,
-          name: parsed.name.includes("(Importado)") ? parsed.name : `${parsed.name} (Importado)`,
-        };
-
-        if (googleUser) {
-          await saveWorldToFirestore(importedWorld);
-          const dbWorlds = await loadWorldsFromFirestore((googleUser as any).uid);
-          setWorlds(dbWorlds);
-        } else {
-          setWorlds((prev) => {
-            const next = [...prev, importedWorld];
-            saveWorlds(next);
-            return next;
-          });
-        }
-
-        setHudToast(lang === "es" ? "¡Mundo importado correctamente!" : "World imported successfully!");
+        setHudToast(
+          repairedIssues.length > 0
+            ? (lang === "es" ? `¡Mundo importado (${repairedIssues.length} reparaciones aplicadas)!` : "World imported & repaired!")
+            : (lang === "es" ? "¡Mundo importado correctamente!" : "World imported successfully!")
+        );
         setTimeout(() => setHudToast(null), 2500);
       } catch (err) {
-        setHudToast(lang === "es" ? "Error al importar el archivo" : "Error importing file");
+        setHudToast(lang === "es" ? "Error: archivo de mundo inválido" : "Error: invalid world JSON file");
         setTimeout(() => setHudToast(null), 2500);
       }
     };
     reader.readAsText(file);
+    e.target.value = "";
+  };
+
+  const handleExportFullRecoveryBundle = () => {
+    const bundle = {
+      format: "infdev_mobile_remake_full_bundle_v2",
+      exportedAt: Date.now(),
+      worlds,
+      economy: {
+        indefCoins,
+        candyCoins,
+        vipActive,
+        mvpActive,
+        ownedShopItems,
+        ownedHolidayItems,
+      },
+      installedAddons,
+      customAddons,
+    };
+    const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(bundle, null, 2));
+    const anchor = document.createElement("a");
+    anchor.setAttribute("href", dataStr);
+    anchor.setAttribute("download", `infdev_remake_full_backup_${Date.now()}.json`);
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
   };
 
   const handleMusicUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -10109,31 +10609,33 @@ const App: React.FC = () => {
     }
     queuedBlockPatchRef.current = null;
 
-    if (currentWorld && currentWorld.worldType !== "debug") {
+    const latestSnap = latestSaveDataRef.current;
+    const baseWorld = latestSnap.currentWorld || currentWorld;
+    if (baseWorld && baseWorld.worldType !== "debug") {
       const updatedWorld: World = {
-        ...currentWorld,
+        ...baseWorld,
         playerPos: activePlayerPosRef.current || playerPos,
-        survivalInventory: survivalInventory,
-        chestInventories: chestInventories,
-        furnaceStates: furnaceStates,
-        equippedArmor: equippedArmor,
-        toolEnchantments: toolEnchantments,
-        worldDrops: worldDrops,
-        waypoints: waypoints,
+        survivalInventory: latestSnap.survivalInventory,
+        chestInventories: latestSnap.chestInventories,
+        furnaceStates: latestSnap.furnaceStates,
+        equippedArmor: latestSnap.equippedArmor,
+        toolEnchantments: latestSnap.toolEnchantments,
+        worldDrops: latestSnap.worldDrops,
+        waypoints: latestSnap.waypoints,
+        updatedAt: Date.now(),
+        revision: (baseWorld.revision || 1) + 1,
+        dirtyLocal: true,
       };
 
-      // 1. Save locally immediately so no progress is ever lost and transitions are instant
-      setWorlds((prev) => {
-        const next = prev.map((w) =>
-          w.id === currentWorld.id ? updatedWorld : w,
-        );
-        saveWorlds(next);
-        return next;
-      });
+      // 1. Save locally + IndexedDB + backup immediately before leaving
+      const next = latestSnap.worlds.map((w) => (w.id === baseWorld.id ? updatedWorld : w));
+      setWorlds(next);
+      saveWorlds(next);
+      void createWorldBackup(updatedWorld, "auto");
 
       // 2. Perform cloud sync in the background if quota allows
       if (googleUser && !isFirestoreWritePaused()) {
-        saveWorldToFirestore(updatedWorld)
+        saveWorldToFirestore({ ...updatedWorld, dirtyLocal: false })
           .then(() => flushUserStats())
           .catch((e) => {
             if (isQuotaExceededError(e) || e?.message === "FIRESTORE_QUOTA_EXCEEDED") {
@@ -10154,8 +10656,16 @@ const App: React.FC = () => {
     null,
   );
 
-  const isCreativeMode = (currentWorld?.gameMode as string) === "creative" || (currentWorld?.gameMode as string) === "creativo";
-  const isSpectatorMode = (currentWorld?.gameMode as string) === "spectator" || (currentWorld?.gameMode as string) === "espectador";
+  const normalizedActiveMode = normalizeGameModeValue(currentWorld?.gameMode);
+  const effectiveActiveRules = resolveEffectiveRules(
+    normalizedActiveMode,
+    currentWorld?.customModeRules,
+    Boolean(currentWorld?.hardcoreDead)
+  );
+  const isCreativeMode = normalizedActiveMode === "creative" || Boolean(effectiveActiveRules.infiniteItems);
+  const isSpectatorMode =
+    normalizedActiveMode === "spectator" ||
+    (normalizedActiveMode === "hardcore" && Boolean(currentWorld?.hardcoreDead));
 
   const inventoryItems = isCreativeMode
     ? [
@@ -10750,7 +11260,18 @@ const App: React.FC = () => {
 
           // L1 (4) / R1 (5): Cycle tabs in Settings or Inventory
           if ((justPressed(4) || justPressed(5)) && s.appState === "settings") {
-            const tabs = ["game", "graphics", "audio", "world", "multiplayer", "diagnostics"] as const;
+            const tabs = [
+              "graphics",
+              "performance",
+              "textures",
+              "chunks",
+              "audio",
+              "controls",
+              "interface",
+              "language",
+              "account",
+              "security",
+            ] as const;
             const delta = justPressed(5) ? 1 : -1;
             setSettingsSection((prev) => {
               const i = tabs.indexOf(prev);
@@ -11625,7 +12146,7 @@ const App: React.FC = () => {
         onClick={(e) => e.stopPropagation()}
         className="fixed inset-0 bg-black/88 z-[100020] flex flex-col items-center justify-start safe-area-inset p-2 sm:p-4 overflow-y-auto overscroll-contain pointer-events-auto text-left animate-in fade-in duration-200"
       >
-        <div className="bg-zinc-900 border-2 border-indigo-500/50 p-4 sm:p-8 rounded-3xl w-full max-w-[min(42rem,calc(100vw-1rem))] flex flex-col gap-3 sm:gap-4 relative text-white font-sans shadow-2xl max-h-[calc(100dvh-1rem)] overflow-y-auto my-auto">
+        <div className="voxel-panel bg-zinc-950 border-2 border-indigo-500/50 p-4 sm:p-6 md:p-8 rounded-3xl w-full max-w-[min(44rem,calc(100vw-1rem))] flex flex-col gap-3 sm:gap-4 relative text-white font-sans shadow-2xl max-h-[calc(100dvh-1rem)] overflow-y-auto my-auto voxel-enter">
           
           {/* Header */}
           <div className="flex justify-between items-center border-b border-zinc-700 pb-3">
@@ -14261,6 +14782,16 @@ const App: React.FC = () => {
       shopCategory === "all"
         ? products
         : products.filter((p) => p.category === shopCategory);
+    const filteredProducts = visibleProducts.filter((p) => {
+      if (shopSearch) {
+        const q = shopSearch.toLowerCase();
+        if (!p.name.toLowerCase().includes(q) && !(p.desc || "").toLowerCase().includes(q)) return false;
+      }
+      if (shopOwnershipFilter === "available") return !p.owned;
+      if (shopOwnershipFilter === "owned") return p.owned;
+      if (shopOwnershipFilter === "free") return p.priceUsd === 0 || !p.priceUsd;
+      return true;
+    });
     const currentSelected = products.find((p) => p.id === selectedProduct);
 
     const cardDigits = cardForm.number.replace(/\s+/g, "");
@@ -14286,7 +14817,7 @@ const App: React.FC = () => {
         onClick={(e) => e.stopPropagation()}
         className="fixed inset-0 bg-black/90 z-[100010] flex flex-col items-center justify-start safe-area-inset p-2 sm:p-4 overflow-y-auto overscroll-contain pointer-events-auto text-left"
       >
-        <div className="bg-zinc-950 border-2 border-amber-500/50 p-3.5 sm:p-6 rounded-3xl w-full max-w-[min(64rem,calc(100vw-1rem))] flex flex-col gap-3 sm:gap-4 relative text-white font-sans shadow-2xl max-h-[calc(100dvh-1rem)] my-auto overflow-hidden">
+        <div className="voxel-panel bg-zinc-950 border-2 border-amber-500/50 p-3.5 sm:p-6 rounded-3xl w-full max-w-[min(64rem,calc(100vw-1rem))] flex flex-col gap-3 sm:gap-4 relative text-white font-sans shadow-2xl max-h-[calc(100dvh-1rem)] my-auto overflow-hidden voxel-enter">
           {/* Header */}
           <div className="flex flex-wrap justify-between items-center gap-3 border-b border-white/10 pb-3 shrink-0">
             <div className="flex items-center gap-3">
@@ -14415,34 +14946,84 @@ const App: React.FC = () => {
                 );
               })()}
 
-              {/* Category Tabs */}
-              <div className="flex items-center gap-1.5 overflow-x-auto pb-1 shrink-0">
-                {[
-                  { id: "all", label: lang === "es" ? "Todo el Catálogo" : "All Items", icon: "fa-border-all" },
-                  { id: "realms", label: "Realms", icon: "fa-chess-rook" },
-                  { id: "indefs", label: lang === "es" ? "Paquetes Indef" : "Indef Packs", icon: "fa-gem" },
-                  { id: "passes", label: lang === "es" ? "Rangos y Pases" : "Ranks & Passes", icon: "fa-crown" },
-                  { id: "skins", label: lang === "es" ? "Skins 3D" : "3D Skins", icon: "fa-user-astronaut" },
-                  { id: "cosmetics", label: lang === "es" ? "Kits y Capas" : "Kits & Capes", icon: "fa-hammer" },
-                  { id: "history", label: lang === "es" ? `Historial (${purchaseHistory.length})` : `Receipts (${purchaseHistory.length})`, icon: "fa-receipt" },
-                ].map((tab) => {
-                  const active = shopCategory === tab.id;
-                  return (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      onClick={() => setShopCategory(tab.id as any)}
-                      className={`px-3 py-2 rounded-xl text-xs font-bold whitespace-nowrap flex items-center gap-1.5 border transition cursor-pointer ${
-                        active
-                          ? "bg-amber-500 border-amber-300 text-zinc-950 font-black shadow-md"
-                          : "bg-zinc-900 border-white/10 text-zinc-300 hover:bg-zinc-800 hover:text-white"
-                      }`}
-                    >
-                      <i className={`fas ${tab.icon} text-xs`} />
-                      <span>{tab.label}</span>
-                    </button>
-                  );
-                })}
+              {/* Category Tabs & Search / Filter Controls */}
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2 shrink-0">
+                {/* Category Tabs */}
+                <div className="flex items-center gap-1.5 overflow-x-auto pb-1 min-w-0">
+                  {[
+                    { id: "all", label: lang === "es" ? "Todo" : "All", icon: "fa-border-all" },
+                    { id: "realms", label: "Realms", icon: "fa-chess-rook" },
+                    { id: "indefs", label: lang === "es" ? "Indefs" : "Indefs", icon: "fa-gem" },
+                    { id: "passes", label: lang === "es" ? "Rangos" : "Ranks", icon: "fa-crown" },
+                    { id: "skins", label: lang === "es" ? "Skins 3D" : "3D Skins", icon: "fa-user-astronaut" },
+                    { id: "cosmetics", label: lang === "es" ? "Kits y Capas" : "Kits & Capes", icon: "fa-hammer" },
+                    { id: "history", label: lang === "es" ? `Recibos (${purchaseHistory.length})` : `Receipts (${purchaseHistory.length})`, icon: "fa-receipt" },
+                  ].map((tab) => {
+                    const active = shopCategory === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => setShopCategory(tab.id as any)}
+                        className={`px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap flex items-center gap-1.5 border transition cursor-pointer min-h-[36px] ${
+                          active
+                            ? "bg-amber-500 border-amber-300 text-zinc-950 font-black shadow-md"
+                            : "bg-zinc-900 border-white/10 text-zinc-300 hover:bg-zinc-800 hover:text-white"
+                        }`}
+                      >
+                        <i className={`fas ${tab.icon} text-xs`} />
+                        <span>{tab.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Search & Ownership Filter Strip */}
+                {shopCategory !== "history" && (
+                  <div className="flex items-center gap-2 shrink-0">
+                    <div className="relative flex-1 sm:w-44">
+                      <i className="fas fa-search absolute left-2.5 top-2 text-zinc-500 text-xs" />
+                      <input
+                        type="text"
+                        placeholder={lang === "es" ? "Buscar..." : "Search..."}
+                        value={shopSearch}
+                        onChange={(e) => setShopSearch(e.target.value)}
+                        className="w-full bg-zinc-900 border border-zinc-700 rounded-xl py-1 px-2.5 pl-8 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-amber-400"
+                      />
+                      {shopSearch && (
+                        <button
+                          type="button"
+                          onClick={() => setShopSearch("")}
+                          className="absolute right-2 top-1.5 text-zinc-400 hover:text-white text-xs"
+                        >
+                          ✕
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-1 bg-zinc-900 p-0.5 rounded-xl border border-zinc-800">
+                      {([
+                        { id: "all", label: lang === "es" ? "Todos" : "All" },
+                        { id: "available", label: lang === "es" ? "Disponibles" : "Buy" },
+                        { id: "owned", label: lang === "es" ? "Míos" : "Owned" },
+                        { id: "free", label: lang === "es" ? "Gratis" : "Free" },
+                      ] as const).map((f) => (
+                        <button
+                          key={f.id}
+                          type="button"
+                          onClick={() => setShopOwnershipFilter(f.id)}
+                          className={`px-2 py-1 rounded-lg text-[10px] font-bold uppercase transition ${
+                            shopOwnershipFilter === f.id
+                              ? "bg-amber-500 text-zinc-950 font-black shadow"
+                              : "text-zinc-400 hover:text-white"
+                          }`}
+                        >
+                          {f.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Body Grid or Receipt History */}
@@ -14515,9 +15096,23 @@ const App: React.FC = () => {
                       })}
                     </div>
                   )
+                ) : filteredProducts.length === 0 ? (
+                  <div className="py-12 text-center text-zinc-400 flex flex-col items-center gap-2">
+                    <i className="fas fa-search text-3xl text-zinc-600" />
+                    <p className="text-sm font-bold text-zinc-300">
+                      {lang === "es" ? "No se encontraron artículos con estos filtros." : "No items match your filter."}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => { setShopSearch(""); setShopOwnershipFilter("all"); }}
+                      className="px-3 py-1.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-xs text-amber-300 font-bold mt-1 cursor-pointer"
+                    >
+                      {lang === "es" ? "Restablecer filtros" : "Reset filters"}
+                    </button>
+                  </div>
                 ) : (
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5 pb-2">
-                    {visibleProducts.map((p) => {
+                    {filteredProducts.map((p) => {
                       const effectiveIndefs = getEffectiveIndefPrice(p.priceIndefs);
                       const hasIndefDiscount = !!p.priceIndefs && !!effectiveIndefs && effectiveIndefs < p.priceIndefs;
                       const canAffordIndefs = !!effectiveIndefs && indefCoins >= effectiveIndefs;
@@ -14536,8 +15131,8 @@ const App: React.FC = () => {
                       return (
                         <div
                           key={p.id}
-                          className="bg-zinc-900/80 border border-white/10 hover:border-amber-400/50 rounded-2xl p-4 flex flex-col justify-between transition-all shadow-lg"
-                          style={{ borderTopColor: `${p.accentColor}88`, borderTopWidth: "3px" }}
+                          className="voxel-card bg-zinc-900/80 border-2 border-zinc-700/80 hover:border-amber-400/70 rounded-2xl p-4 flex flex-col justify-between transition-all shadow-lg min-h-[260px]"
+                          style={{ borderTopColor: `${p.accentColor}cc`, borderTopWidth: "4px" }}
                         >
                           <div className="flex flex-col gap-2.5">
                             <div className="flex items-start justify-between gap-2">
@@ -15433,7 +16028,7 @@ const App: React.FC = () => {
         onClick={(e) => e.stopPropagation()}
         className="fixed inset-0 bg-black/88 z-[100025] flex flex-col items-center justify-start safe-area-inset p-2 sm:p-4 overflow-y-auto overscroll-contain pointer-events-auto text-left"
       >
-        <div className="bg-zinc-950 border-4 border-cyan-500/70 p-3.5 sm:p-6 rounded-3xl w-full max-w-[min(56rem,calc(100vw-1rem))] flex flex-col gap-3 text-white font-sans shadow-2xl max-h-[calc(100dvh-1rem)] overflow-y-auto my-auto">
+        <div className="voxel-panel bg-zinc-950 border-2 border-cyan-500/70 p-3.5 sm:p-6 rounded-3xl w-full max-w-[min(58rem,calc(100vw-1rem))] flex flex-col gap-3 text-white font-sans shadow-2xl max-h-[calc(100dvh-1rem)] overflow-y-auto my-auto voxel-enter">
           {/* Header */}
           <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-white/10 pb-3 shrink-0">
             <div className="flex items-center gap-3">
@@ -16185,7 +16780,7 @@ const App: React.FC = () => {
         onClick={(e) => e.stopPropagation()}
         className="fixed inset-0 bg-black/88 z-[100010] flex flex-col items-center justify-start safe-area-inset p-2 sm:p-4 overflow-y-auto overscroll-contain pointer-events-auto text-left"
       >
-        <div className="bg-zinc-900 border-4 border-yellow-600 p-4 sm:p-8 rounded-3xl w-full max-w-[min(56rem,calc(100vw-1rem))] flex flex-col gap-3 sm:gap-4 relative shadow-2xl animate-in fade-in zoom-in-95 duration-200 text-white font-sans max-h-[calc(100dvh-1rem)] overflow-y-auto my-auto">
+        <div className="voxel-panel bg-zinc-950 border-2 border-yellow-600 p-4 sm:p-6 md:p-8 rounded-3xl w-full max-w-[min(56rem,calc(100vw-1rem))] flex flex-col gap-3 sm:gap-4 relative shadow-2xl text-white font-sans max-h-[calc(100dvh-1rem)] overflow-y-auto my-auto voxel-enter">
           
           {/* Header with Trophy */}
           <div className="flex justify-between items-center border-b border-zinc-700 pb-3">
@@ -16441,7 +17036,7 @@ const App: React.FC = () => {
         onTouchStart={(e) => e.stopPropagation()}
         className="fixed inset-0 bg-black/90 z-[100020] flex flex-col items-center justify-start sm:justify-center safe-area-inset p-2 sm:p-4 overflow-y-auto overscroll-contain pointer-events-auto"
       >
-        <div className="bg-zinc-950 border-2 border-emerald-500/40 p-4 sm:p-6 rounded-3xl w-full max-w-[min(46rem,calc(100vw-1rem))] max-h-[calc(100dvh-1rem)] overflow-y-auto my-auto text-white shadow-2xl flex flex-col gap-4">
+        <div className="voxel-panel bg-zinc-950 border-2 border-emerald-500/40 p-4 sm:p-6 rounded-3xl w-full max-w-[min(46rem,calc(100vw-1rem))] max-h-[calc(100dvh-1rem)] overflow-y-auto my-auto text-white shadow-2xl flex flex-col gap-4 voxel-enter">
           <div className="flex items-center justify-between border-b border-white/10 pb-3">
             <div className="flex items-center gap-3">
               <div
@@ -16570,7 +17165,7 @@ const App: React.FC = () => {
         onTouchStart={(e) => e.stopPropagation()}
         className="fixed inset-0 bg-black/88 z-[100020] flex flex-col items-center justify-start sm:justify-center safe-area-inset p-2 sm:p-4 overflow-y-auto overscroll-contain pointer-events-auto"
       >
-        <div className="bg-zinc-950 border-2 border-sky-500/40 p-4 sm:p-6 rounded-3xl w-full max-w-[min(36rem,calc(100vw-1rem))] max-h-[calc(100dvh-1rem)] overflow-y-auto my-auto text-white shadow-2xl flex flex-col gap-4">
+        <div className="voxel-panel bg-zinc-950 border-2 border-sky-500/40 p-4 sm:p-6 rounded-3xl w-full max-w-[min(36rem,calc(100vw-1rem))] max-h-[calc(100dvh-1rem)] overflow-y-auto my-auto text-white shadow-2xl flex flex-col gap-4 voxel-enter">
           <div className="flex items-center justify-between border-b border-white/10 pb-3">
             <div className="flex items-center gap-2.5">
               <i className="fas fa-compass text-sky-400 text-xl" />
@@ -16701,73 +17296,136 @@ const App: React.FC = () => {
     );
 
     return (
-      <div className="w-full h-full bg-slate-900 flex flex-col items-center justify-start sm:justify-center safe-area-inset p-2 sm:p-6 relative overflow-y-auto overscroll-contain select-none">
+      <div className="w-full h-full bg-slate-950 flex flex-col items-center justify-start sm:justify-center safe-area-inset p-2 sm:p-4 md:p-6 relative overflow-y-auto overscroll-contain select-none voxel-enter">
         {/* 3D Rotating Voxel Panorama */}
         <MenuPanorama3D showLogo={false} christmasActive={christmasActive} reduceVisualEffects={perfConfig.reduceVisualEffects} />
 
-        <div className="z-10 bg-zinc-950/94 p-4 sm:p-8 rounded-[24px] sm:rounded-[32px] border border-white/10 shadow-2xl flex flex-col w-full max-w-[min(56rem,calc(100vw-1rem))] max-h-[calc(100dvh-1rem)] overflow-y-auto my-auto">
-          {/* Header */}
-          <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 sm:gap-4 mb-5 border-b border-white/5 pb-4">
-            <div className="flex items-center gap-3">
-              <img
-                src="./assets/adventure-alpha-emblem.png"
-                alt="Adventure Alpha Mobile"
-                className="w-11 h-11 sm:w-14 sm:h-14 object-contain shrink-0 drop-shadow-md"
-                onError={(e) => { (e.currentTarget as HTMLImageElement).src = "./assets/aistudio/1796650386533_cb2a41c0.jpg"; }}
-              />
-              <div>
-                <h2 className="text-white text-xl sm:text-3xl font-extrabold minecraft-font tracking-tighter uppercase flex items-center gap-2">
-                  <span className="text-emerald-400">⚡ MUNDOS</span> DE EXPLORACIÓN
-                </h2>
-              <div className="text-zinc-400 text-xs mt-0.5 font-medium flex items-center gap-2 flex-wrap">
-                <span>Gestiona y crea tus tierras infinitas personalizadas</span>
-                <span className={`text-[9px] font-bold px-2 py-0.5 rounded-md font-mono uppercase ${
-                  isBypassingWorldLimit
-                    ? "bg-gradient-to-r from-yellow-500/20 to-amber-500/20 border border-yellow-500/30 text-yellow-300"
-                    : worlds.length >= 70 
-                      ? "bg-red-500/10 border border-red-500/20 text-red-400"
-                      : "bg-zinc-900 border border-white/5 text-zinc-400"
-                }`}>
-                  {worlds.length} / {isBypassingWorldLimit ? "ILIMITADOS" : "70"} MUNDOS
-                </span>
-              </div>
-              </div>
-            </div>
-            <div className="flex items-center gap-2 flex-wrap">
-              <button
-                type="button"
-                onClick={() => {
-                  resumeAudio();
-                  playUiClickSound("tap");
-                  setRealmStatusMsg(null);
-                  setIsRealmsOpen(true);
-                }}
-                className="min-h-[40px] bg-gradient-to-r from-cyan-600 to-emerald-600 hover:brightness-110 border border-cyan-300/40 text-white px-3.5 py-1.5 rounded-full text-xs font-black uppercase tracking-wider shadow-lg flex items-center gap-1.5 transition active:scale-95 cursor-pointer"
-              >
-                <i className="fas fa-chess-rook text-cyan-200" />
-                <span>Realms</span>
-                {effectiveRealmPlan === "none" ? (
-                  <span className="text-[9px] bg-black/40 text-emerald-300 px-1.5 py-0.5 rounded-full font-mono">GRATIS</span>
-                ) : (
-                  <span className="text-[9px] bg-black/40 text-cyan-200 px-1.5 py-0.5 rounded-full font-mono uppercase">
-                    {isRealmAdmin ? "ADMIN" : effectiveRealmPlan}
+        <div className="z-10 voxel-panel bg-zinc-950/95 p-3.5 sm:p-6 rounded-[24px] border-2 border-zinc-700 shadow-2xl flex flex-col w-full max-w-[min(64rem,calc(100vw-1rem))] max-h-[calc(100dvh-1rem)] overflow-y-auto my-auto">
+          {/* Submenu Header */}
+          <VoxelSubmenuHeader
+            title={lang === "es" ? "MUNDOS DE EXPLORACIÓN" : "EXPLORATION WORLDS"}
+            subtitle={lang === "es" ? "Gestiona, clona y crea tus tierras infinitas personalizadas" : "Manage, clone and create your custom infinite lands"}
+            icon="fa-cubes"
+            accentColor="#10b981"
+            onBack={() => {
+              resumeAudio();
+              playUiClickSound("back");
+              setAppState("menu");
+            }}
+            backLabel={lang === "es" ? "Menú" : "Menu"}
+            badges={[
+              {
+                label: `${worlds.length} / ${isBypassingWorldLimit ? (lang === "es" ? "ILIMITADO" : "UNLIMITED") : "70"} ${lang === "es" ? "MUNDOS" : "WORLDS"}`,
+                tone: isBypassingWorldLimit ? "gold" : worlds.length >= 70 ? "ruby" : "emerald",
+              },
+              {
+                label: currentUser || "Invitado",
+                tone: "cyan",
+              },
+            ]}
+            rightSlot={
+              <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => {
+                    resumeAudio();
+                    playUiClickSound("tap");
+                    setIsAddonsHubOpen(true);
+                  }}
+                  className="min-h-[38px] voxel-btn bg-violet-700 hover:bg-violet-600 text-white px-3 py-1.5 rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-1.5 transition active:scale-95 cursor-pointer"
+                >
+                  <i className="fas fa-puzzle-piece text-fuchsia-200" />
+                  <span>Addons</span>
+                  <span className="text-[9px] bg-black/40 text-fuchsia-200 px-1.5 py-0.5 rounded-md font-mono">
+                    {Object.keys(installedAddons).length}/40
                   </span>
-                )}
-              </button>
-              <div className="min-h-[40px] flex items-center gap-2 bg-zinc-900 border border-white/10 px-3 py-1.5 rounded-full shadow-inner">
-                <span className="w-2 h-2 rounded-full bg-emerald-400" />
-                <span className="text-xs uppercase font-mono font-bold text-emerald-300">
-                  {currentUser || "Invitado"}
-                </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    resumeAudio();
+                    playUiClickSound("tap");
+                    setIsRecoveryModalOpen(true);
+                  }}
+                  className="min-h-[38px] voxel-btn-secondary text-emerald-300 px-3 py-1.5 rounded-xl text-xs font-bold uppercase tracking-wider flex items-center gap-1.5 transition active:scale-95 cursor-pointer"
+                  title={lang === "es" ? "Recuperación y copias de seguridad" : "Backups & Data Recovery"}
+                >
+                  <i className="fas fa-shield-heart" />
+                  <span className="hidden sm:inline">{lang === "es" ? "Copias" : "Backups"}</span>
+                </button>
+                <label className="min-h-[38px] voxel-btn-secondary text-sky-300 px-3 py-1.5 rounded-xl text-xs font-bold uppercase tracking-wider flex items-center gap-1.5 transition active:scale-95 cursor-pointer">
+                  <i className="fas fa-file-import" />
+                  <span className="hidden sm:inline">{lang === "es" ? "Importar" : "Import"}</span>
+                  <input
+                    type="file"
+                    accept=".json"
+                    onChange={handleImportWorld}
+                    className="hidden"
+                  />
+                </label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    resumeAudio();
+                    playUiClickSound("tap");
+                    setRealmStatusMsg(null);
+                    setIsRealmsOpen(true);
+                  }}
+                  className="min-h-[38px] voxel-btn bg-cyan-700 hover:bg-cyan-600 text-white px-3 py-1.5 rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-1.5 transition active:scale-95 cursor-pointer"
+                >
+                  <i className="fas fa-chess-rook text-cyan-200" />
+                  <span>Realms</span>
+                  {effectiveRealmPlan === "none" ? (
+                    <span className="text-[9px] bg-black/40 text-emerald-300 px-1.5 py-0.5 rounded-md font-mono">GRATIS</span>
+                  ) : (
+                    <span className="text-[9px] bg-black/40 text-cyan-200 px-1.5 py-0.5 rounded-md font-mono uppercase">
+                      {isRealmAdmin ? "ADMIN" : effectiveRealmPlan}
+                    </span>
+                  )}
+                </button>
               </div>
-            </div>
+            }
+          />
+
+          {/* Mobile Tab Switcher (< lg) */}
+          <div className="flex lg:hidden items-center gap-1.5 p-1 bg-zinc-900/90 rounded-xl border border-white/10 mb-4 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                playUiClickSound("tap");
+                setWorldsMobileView("list");
+              }}
+              className={`flex-1 py-2 rounded-lg text-xs font-black uppercase tracking-wider flex items-center justify-center gap-2 transition ${
+                worldsMobileView === "list"
+                  ? "bg-emerald-600 text-white shadow"
+                  : "text-zinc-400 hover:text-white"
+              }`}
+            >
+              <i className="fas fa-globe" />
+              <span>{lang === "es" ? "Mis Mundos" : "My Worlds"} ({filteredWorlds.length})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                playUiClickSound("tap");
+                setWorldsMobileView("create");
+              }}
+              className={`flex-1 py-2 rounded-lg text-xs font-black uppercase tracking-wider flex items-center justify-center gap-2 transition ${
+                worldsMobileView === "create"
+                  ? "bg-emerald-600 text-white shadow"
+                  : "text-zinc-400 hover:text-white"
+              }`}
+            >
+              <i className="fas fa-plus" />
+              <span>{lang === "es" ? "Crear Nuevo Mundo" : "Create World"}</span>
+            </button>
           </div>
 
           {/* Dual Pane Layout */}
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
             
             {/* LEFT PANE: Debug World Card + Worlds Scroll List (7 columns) */}
-            <div className="lg:col-span-7 flex flex-col gap-3.5">
+            <div className={`lg:col-span-7 flex flex-col gap-3.5 ${worldsMobileView === "create" ? "hidden lg:flex" : "flex"}`}>
               {/* Isolated DEBUG WORLD Launcher Card */}
               <div className="rounded-2xl border border-amber-400/35 bg-gradient-to-r from-amber-950/50 via-zinc-900 to-sky-950/40 p-3.5 flex flex-wrap items-center justify-between gap-3 shadow-lg">
                 <div className="flex items-center gap-3 min-w-0 flex-1">
@@ -16843,70 +17501,206 @@ const App: React.FC = () => {
                       month: "short",
                       year: "numeric"
                     });
+                    const normMode = normalizeGameModeValue(world.gameMode);
+                    const modeMeta = OFFICIAL_GAME_MODES[normMode];
+                    const isRenaming = renamingWorldId === world.id;
+                    const isConfirmDelete = confirmDeleteWorldId === world.id;
+                    const worldAddonCount = (world.activeAddons || []).length;
 
                     return (
                       <div
                         key={world.id}
-                        className="bg-zinc-900/60 p-3.5 rounded-2xl border border-white/5 flex gap-3.5 items-center transition hover:bg-zinc-900/90 hover:border-white/10 hover:shadow-lg"
+                        className="bg-zinc-900/60 p-3.5 rounded-2xl border border-white/5 flex flex-col gap-2.5 transition hover:bg-zinc-900/90 hover:border-white/10 hover:shadow-lg"
                       >
-                        {/* CSS Isometric 3D Voxel Grass Icon placeholder */}
-                        <div className="relative w-11 h-11 shrink-0 flex items-center justify-center bg-zinc-800 rounded-lg overflow-hidden border border-white/10">
-                          {world.worldType === "flat" ? (
-                            <div className="w-full h-full bg-gradient-to-b from-lime-500 to-green-700 flex flex-col items-center justify-center">
-                              <i className="fas fa-layer-group text-white/50 text-xs" />
-                            </div>
-                          ) : world.worldType === "debug" ? (
-                            <div className="w-full h-full bg-gradient-to-b from-amber-500 to-orange-700 flex flex-col items-center justify-center">
-                              <i className="fas fa-flask text-white/80 text-xs" />
-                            </div>
-                          ) : (
-                            <div className="w-full h-full bg-gradient-to-b from-emerald-500 to-amber-950 flex flex-col items-center justify-center">
-                              <i className="fas fa-mountain text-white/60 text-xs" />
-                            </div>
-                          )}
-                        </div>
-
-                        {/* Text and stats */}
-                        <div className="flex-1 min-w-0">
-                          <p className="text-white text-[13px] font-bold truncate uppercase tracking-tight">
-                            {world.name}
-                          </p>
-                          <div className="flex gap-1 mt-1 flex-wrap items-center">
-                            <span className="text-[8px] font-bold uppercase tracking-wider bg-zinc-900 text-emerald-400 px-2 py-0.5 rounded-md border border-white/5">
-                              {world.gameMode === "creative" ? t.creative_mode : world.gameMode === "adventure" ? t.adventure_mode : world.gameMode === "spectator" ? t.spectator_mode : t.survival_mode}
-                            </span>
-                            <span className="text-[8px] font-bold uppercase tracking-wider bg-zinc-900 text-sky-400 px-2 py-0.5 rounded-md border border-white/5">
-                              {world.worldType === "flat" ? t.world_type_flat : world.worldType === "edge_farlands" ? t.world_type_edge_farlands : world.worldType === "infdev" ? "InfDev 2010" : world.worldType === "debug" ? "Debug" : t.world_type_normal}
-                            </span>
-                            <span className="text-[8px] font-bold uppercase tracking-wider text-zinc-500 ml-1">
-                              · {formattedDate}
-                            </span>
+                        <div className="flex gap-3 items-center">
+                          {/* CSS Isometric 3D Voxel Grass Icon */}
+                          <div className="relative w-11 h-11 shrink-0 flex items-center justify-center bg-zinc-800 rounded-lg overflow-hidden border border-white/10">
+                            {world.worldType === "flat" ? (
+                              <div className="w-full h-full bg-gradient-to-b from-lime-500 to-green-700 flex flex-col items-center justify-center">
+                                <i className="fas fa-layer-group text-white/70 text-xs" />
+                              </div>
+                            ) : world.worldType === "debug" ? (
+                              <div className="w-full h-full bg-gradient-to-b from-amber-500 to-orange-700 flex flex-col items-center justify-center">
+                                <i className="fas fa-flask text-white/85 text-xs" />
+                              </div>
+                            ) : world.worldType === "infdev" ? (
+                              <div className="w-full h-full bg-gradient-to-b from-amber-600 to-stone-800 flex flex-col items-center justify-center">
+                                <i className="fas fa-cubes text-amber-200 text-xs" />
+                              </div>
+                            ) : (
+                              <div className="w-full h-full bg-gradient-to-b from-emerald-500 to-amber-950 flex flex-col items-center justify-center">
+                                <i className={`fas ${modeMeta.icon} text-white/80 text-xs`} />
+                              </div>
+                            )}
                           </div>
-                        </div>
 
-                        {/* Action buttons */}
-                        <div className="flex gap-2">
+                          {/* Text and stats */}
+                          <div className="flex-1 min-w-0">
+                            {isRenaming ? (
+                              <div className="flex items-center gap-1.5">
+                                <input
+                                  type="text"
+                                  value={renameWorldInput}
+                                  onChange={(e) => setRenameWorldInput(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter") handleCommitRenameWorld(world.id);
+                                    if (e.key === "Escape") setRenamingWorldId(null);
+                                  }}
+                                  autoFocus
+                                  className="flex-1 min-w-0 bg-zinc-950 border border-emerald-400 rounded-lg px-2 py-1 text-xs text-white font-bold focus:outline-none"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => handleCommitRenameWorld(world.id)}
+                                  className="px-2 py-1 rounded-lg bg-emerald-600 text-white text-[10px] font-bold cursor-pointer"
+                                >
+                                  OK
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setRenamingWorldId(null)}
+                                  className="px-2 py-1 rounded-lg bg-zinc-800 text-zinc-300 text-[10px] font-bold cursor-pointer"
+                                >
+                                  ✕
+                                </button>
+                              </div>
+                            ) : (
+                              <p className="text-white text-[13px] font-bold truncate uppercase tracking-tight flex items-center gap-1.5">
+                                <span className="truncate">{world.name}</span>
+                                {world.hardcoreDead && (
+                                  <span className="text-[8px] px-1.5 py-0.5 rounded bg-red-600/30 text-red-300 border border-red-500/40 font-mono">
+                                    ☠️ CAÍDO
+                                  </span>
+                                )}
+                              </p>
+                            )}
+                            <div className="flex gap-1 mt-1 flex-wrap items-center">
+                              <span
+                                className="text-[8px] font-bold uppercase tracking-wider bg-zinc-950 px-2 py-0.5 rounded-md border border-white/10"
+                                style={{ color: modeMeta.accentHex }}
+                              >
+                                {lang === "es" ? modeMeta.nameEs : modeMeta.nameEn}
+                              </span>
+                              <span className="text-[8px] font-bold uppercase tracking-wider bg-zinc-900 text-sky-400 px-2 py-0.5 rounded-md border border-white/5">
+                                {world.worldType === "flat" ? t.world_type_flat : world.worldType === "edge_farlands" ? t.world_type_edge_farlands : world.worldType === "infdev" ? "InfDev 2010" : world.worldType === "debug" ? "Debug" : t.world_type_normal}
+                              </span>
+                              {world.difficulty && (
+                                <span className="text-[8px] font-mono uppercase bg-zinc-900 text-amber-300 px-1.5 py-0.5 rounded-md border border-white/5">
+                                  {world.difficulty}
+                                </span>
+                              )}
+                              {typeof world.seed === "number" && (
+                                <span className="text-[8px] font-mono bg-zinc-900 text-zinc-400 px-1.5 py-0.5 rounded-md border border-white/5">
+                                  #{world.seed}
+                                </span>
+                              )}
+                              {worldAddonCount > 0 && (
+                                <span className="text-[8px] font-mono bg-violet-950/60 text-violet-300 px-1.5 py-0.5 rounded-md border border-violet-500/30">
+                                  🧩 {worldAddonCount}
+                                </span>
+                              )}
+                              <span className="text-[8px] font-bold uppercase tracking-wider text-zinc-500 ml-1">
+                                · {formattedDate}
+                              </span>
+                            </div>
+                          </div>
+
+                          {/* Primary Play button */}
                           <button
                             onClick={() => {
                               resumeAudio();
                               playUiClickSound("confirm");
                               enterWorldSession(world);
                             }}
-                            className="bg-emerald-500 hover:bg-emerald-400 text-white font-bold min-h-[42px] px-4 rounded-xl text-[11px] uppercase tracking-wider shadow-md hover:shadow-emerald-500/20 transition-all active:scale-95 flex items-center justify-center gap-1.5 cursor-pointer"
+                            className="bg-emerald-500 hover:bg-emerald-400 text-white font-bold min-h-[42px] px-4 rounded-xl text-[11px] uppercase tracking-wider shadow-md hover:shadow-emerald-500/20 transition-all active:scale-95 flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
                           >
                             <i className="fas fa-play text-[10px]" /> JUGAR
                           </button>
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              playUiClickSound("tap");
-                              handleDeleteWorld(world.id, e);
-                            }}
-                            className="bg-zinc-800 hover:bg-red-950/40 hover:text-red-400 border border-white/5 hover:border-red-500/20 text-zinc-400 min-h-[42px] w-[42px] rounded-xl transition-all active:scale-95 flex items-center justify-center cursor-pointer"
-                            title="Borrar Mundo"
-                          >
-                            <i className="fas fa-trash-alt text-xs" />
-                          </button>
+                        </div>
+
+                        {/* Secondary Management Toolbar */}
+                        <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-white/5 flex-wrap">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                playUiClickSound("tap");
+                                setRenamingWorldId(world.id);
+                                setRenameWorldInput(world.name);
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-[10px] font-bold flex items-center gap-1 cursor-pointer"
+                            >
+                              <i className="fas fa-pen text-[9px]" /> {lang === "es" ? "Renombrar" : "Rename"}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                playUiClickSound("tap");
+                                handleDuplicateWorld(world);
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-sky-300 text-[10px] font-bold flex items-center gap-1 cursor-pointer"
+                            >
+                              <i className="fas fa-copy text-[9px]" /> {lang === "es" ? "Duplicar" : "Duplicate"}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                playUiClickSound("tap");
+                                const jsonStr = exportWorldAsJsonString(world);
+                                const blob = new Blob([jsonStr], { type: "application/json" });
+                                const url = URL.createObjectURL(blob);
+                                const a = document.createElement("a");
+                                a.href = url;
+                                a.download = `${world.name.replace(/[^a-z0-9]/gi, "_").toLowerCase() || "world"}_remake.json`;
+                                document.body.appendChild(a);
+                                a.click();
+                                a.remove();
+                                URL.revokeObjectURL(url);
+                                setHudToast(lang === "es" ? "💾 Mundo exportado a JSON" : "💾 World exported to JSON");
+                                setTimeout(() => setHudToast(null), 2200);
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-emerald-300 text-[10px] font-bold flex items-center gap-1 cursor-pointer"
+                            >
+                              <i className="fas fa-file-export text-[9px]" /> JSON
+                            </button>
+                          </div>
+
+                          {isConfirmDelete ? (
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-[9px] text-rose-300 font-bold uppercase">
+                                {lang === "es" ? "¿Borrar?" : "Delete?"}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  playUiClickSound("tap");
+                                  handleDeleteWorld(world.id, e);
+                                }}
+                                className="px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-500 text-white text-[10px] font-black cursor-pointer"
+                              >
+                                {lang === "es" ? "Confirmar" : "Confirm"}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteWorldId(null)}
+                                className="px-2 py-1 rounded-lg bg-zinc-800 text-zinc-300 text-[10px] font-bold cursor-pointer"
+                              >
+                                {lang === "es" ? "No" : "No"}
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                playUiClickSound("tap");
+                                setConfirmDeleteWorldId(world.id);
+                              }}
+                              className="bg-zinc-800 hover:bg-red-950/40 hover:text-red-400 border border-white/5 hover:border-red-500/20 text-zinc-400 px-2.5 py-1 rounded-lg transition-all flex items-center gap-1 text-[10px] font-bold cursor-pointer"
+                              title="Borrar Mundo"
+                            >
+                              <i className="fas fa-trash-alt text-[10px]" /> {lang === "es" ? "Borrar" : "Delete"}
+                            </button>
+                          )}
                         </div>
                       </div>
                     );
@@ -16916,7 +17710,7 @@ const App: React.FC = () => {
             </div>
 
             {/* RIGHT PANE: Create World Form (5 columns) */}
-            <div className="lg:col-span-5 bg-zinc-900/30 p-5 rounded-2xl border border-white/5 flex flex-col gap-4">
+            <div className={`lg:col-span-5 voxel-card bg-zinc-900/60 p-4 sm:p-5 rounded-2xl border-2 border-zinc-700/80 flex flex-col gap-4 ${worldsMobileView === "list" ? "hidden lg:flex" : "flex"}`}>
               <h3 className="text-white text-xs font-black uppercase tracking-wider border-b border-white/5 pb-2 flex items-center gap-1.5">
                 <i className="fas fa-hammer text-emerald-400" /> CREAR NUEVA TIERRA
               </h3>
@@ -16936,67 +17730,302 @@ const App: React.FC = () => {
                   />
                 </div>
 
+                {/* 7 Official Game Modes */}
                 <div className="flex flex-col gap-1.5">
-                  <label className="text-[10px] uppercase font-bold text-zinc-400 tracking-wider">
-                    {t.game_mode}
+                  <label className="text-[10px] uppercase font-bold text-zinc-400 tracking-wider flex justify-between">
+                    <span>{t.game_mode} (7 Oficiales)</span>
+                    <span className="text-[9px] font-mono text-emerald-400">
+                      {lang === "es" ? OFFICIAL_GAME_MODES[newWorldGameMode].nameEs : OFFICIAL_GAME_MODES[newWorldGameMode].nameEn}
+                    </span>
                   </label>
-                  <div className="grid grid-cols-4 gap-1 bg-zinc-950 p-1.5 rounded-xl border border-white/5">
-                    {(["survival", "creative", "adventure", "spectator"] as const).map((mode) => {
-                      const isActive = newWorldGameMode === mode;
-                      const modeText = mode === "survival" ? t.survival_mode : mode === "creative" ? t.creative_mode : mode === "adventure" ? t.adventure_mode : t.spectator_mode;
+                  <div className="grid grid-cols-4 sm:grid-cols-4 gap-1 bg-zinc-950 p-1.5 rounded-xl border border-white/5">
+                    {(Object.values(OFFICIAL_GAME_MODES)).map((modeDef) => {
+                      const isActive = newWorldGameMode === modeDef.id;
                       return (
                         <button
-                          key={mode}
+                          key={modeDef.id}
                           type="button"
                           onClick={() => {
                             resumeAudio();
-                            setNewWorldGameMode(mode);
+                            setNewWorldGameMode(modeDef.id);
                           }}
-                          className={`py-2 px-1 rounded-lg text-[9px] uppercase font-extrabold tracking-wider text-center transition-all ${
+                          className={`py-1.5 px-1 rounded-lg text-[8.5px] uppercase font-extrabold tracking-tight text-center transition-all flex flex-col items-center gap-0.5 cursor-pointer ${
                             isActive
                               ? "bg-emerald-500 text-white shadow-md font-black"
-                              : "text-zinc-500 hover:bg-white/5 hover:text-zinc-300"
+                              : "text-zinc-400 hover:bg-white/5 hover:text-zinc-200"
                           }`}
                         >
-                          {modeText}
+                          <i className={`fas ${modeDef.icon} text-[10px]`} />
+                          <span className="truncate w-full">{lang === "es" ? modeDef.shortEs : modeDef.shortEn}</span>
                         </button>
                       );
                     })}
+                  </div>
+                  <p className="text-[10px] text-zinc-400 leading-snug bg-zinc-950/60 px-2.5 py-1.5 rounded-lg border border-white/5">
+                    {lang === "es" ? OFFICIAL_GAME_MODES[newWorldGameMode].descEs : OFFICIAL_GAME_MODES[newWorldGameMode].descEn}
+                  </p>
+                </div>
+
+                {/* Templates */}
+                <div className="flex flex-col gap-1.5">
+                  <label className="text-[10px] uppercase font-bold text-zinc-400 tracking-wider">
+                    {lang === "es" ? "Plantilla del Mundo" : "World Template"}
+                  </label>
+                  <select
+                    value={newWorldTemplateId}
+                    onChange={(e) => {
+                      const id = e.target.value as WorldTemplateId;
+                      setNewWorldTemplateId(id);
+                      const tpl = WORLD_TEMPLATES.find((x) => x.id === id);
+                      if (tpl) {
+                        if (tpl.worldType === "flat" || tpl.worldType === "normal" || tpl.worldType === "edge_farlands" || tpl.worldType === "infdev") {
+                          setNewWorldType(tpl.worldType);
+                        }
+                      }
+                    }}
+                    className="w-full bg-zinc-950 border border-white/10 focus:border-emerald-400 rounded-xl py-2 px-3 text-white text-xs font-semibold focus:outline-none"
+                  >
+                    {WORLD_TEMPLATES.map((tpl) => (
+                      <option key={tpl.id} value={tpl.id}>
+                        {lang === "es" ? `${tpl.nameEs} — ${tpl.descEs}` : `${tpl.nameEn} — ${tpl.descEn}`}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {/* Terrain Type + Seed */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <div className="flex flex-col gap-1">
+                    <label className="text-[10px] uppercase font-bold text-zinc-400 tracking-wider">
+                      {t.world_type}
+                    </label>
+                    <select
+                      value={newWorldType}
+                      onChange={(e) => setNewWorldType(e.target.value as any)}
+                      className="w-full bg-zinc-950 border border-white/10 rounded-xl py-2 px-2.5 text-white text-xs font-semibold"
+                    >
+                      <option value="normal">{t.world_type_normal}</option>
+                      <option value="flat">{t.world_type_flat}</option>
+                      <option value="edge_farlands">{t.world_type_edge_farlands}</option>
+                      <option value="infdev">InfDev 2010 Classic</option>
+                    </select>
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    <label className="text-[10px] uppercase font-bold text-zinc-400 tracking-wider">
+                      {lang === "es" ? "Semilla (Opcional)" : "Seed (Optional)"}
+                    </label>
+                    <input
+                      type="text"
+                      placeholder={lang === "es" ? "Aleatoria o número/texto" : "Random or text/number"}
+                      value={newWorldSeedInput}
+                      onChange={(e) => setNewWorldSeedInput(e.target.value)}
+                      className="w-full bg-zinc-950 border border-white/10 focus:border-emerald-400 rounded-xl py-2 px-2.5 text-white text-xs font-mono placeholder-zinc-600 focus:outline-none"
+                    />
                   </div>
                 </div>
 
-                <div className="flex flex-col gap-1.5">
-                  <label className="text-[10px] uppercase font-bold text-zinc-400 tracking-wider">
-                    {t.world_type}
-                  </label>
-                  <div className="grid grid-cols-3 gap-1 bg-zinc-950 p-1.2 rounded-xl border border-white/5">
-                    {(["normal", "flat", "edge_farlands"] as const).map((type) => {
-                      const isActive = newWorldType === type;
-                      const typeText = type === "normal" 
-                        ? t.world_type_normal 
-                        : type === "flat" 
-                          ? t.world_type_flat 
-                          : t.world_type_edge_farlands;
-                      return (
-                        <button
-                          key={type}
-                          type="button"
-                          onClick={() => {
-                            resumeAudio();
-                            setNewWorldType(type);
-                          }}
-                          className={`py-2 px-0.5 rounded-lg text-[8px] uppercase font-extrabold tracking-wider text-center h-full flex items-center justify-center transition-all ${
-                            isActive
-                              ? "bg-emerald-500 text-white shadow-md font-black"
-                              : "text-zinc-500 hover:bg-white/5 hover:text-zinc-300"
-                          }`}
-                        >
-                          <span className="truncate px-1" title={typeText}>{typeText}</span>
-                        </button>
-                      );
-                    })}
+                {/* Difficulty, Weather, Boundary, Day/Night */}
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="flex flex-col gap-1">
+                    <label className="text-[9.5px] uppercase font-bold text-zinc-400">
+                      {lang === "es" ? "Dificultad" : "Difficulty"}
+                    </label>
+                    <select
+                      value={newWorldDifficulty}
+                      onChange={(e) => setNewWorldDifficulty(e.target.value as WorldDifficulty)}
+                      className="w-full bg-zinc-950 border border-white/10 rounded-xl py-1.5 px-2 text-white text-xs font-semibold"
+                    >
+                      <option value="peaceful">{lang === "es" ? "Pacífico" : "Peaceful"}</option>
+                      <option value="easy">{lang === "es" ? "Fácil" : "Easy"}</option>
+                      <option value="normal">{lang === "es" ? "Normal" : "Normal"}</option>
+                      <option value="hard">{lang === "es" ? "Difícil" : "Hard"}</option>
+                    </select>
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    <label className="text-[9.5px] uppercase font-bold text-zinc-400">
+                      {lang === "es" ? "Clima" : "Weather"}
+                    </label>
+                    <select
+                      value={newWorldWeather}
+                      onChange={(e) => setNewWorldWeather(e.target.value as any)}
+                      className="w-full bg-zinc-950 border border-white/10 rounded-xl py-1.5 px-2 text-white text-xs font-semibold"
+                    >
+                      <option value="dynamic">{lang === "es" ? "Dinámico" : "Dynamic"}</option>
+                      <option value="clear">{lang === "es" ? "Despejado" : "Clear"}</option>
+                      <option value="rain">{lang === "es" ? "Lluvia" : "Rain"}</option>
+                      <option value="snow">{lang === "es" ? "Nieve" : "Snow"}</option>
+                      <option value="thunderstorm">{lang === "es" ? "Tormenta" : "Storm"}</option>
+                    </select>
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    <label className="text-[9.5px] uppercase font-bold text-zinc-400">
+                      {lang === "es" ? "Límite Mundo" : "World Border"}
+                    </label>
+                    <select
+                      value={newWorldBoundary}
+                      onChange={(e) => setNewWorldBoundary(Number(e.target.value))}
+                      className="w-full bg-zinc-950 border border-white/10 rounded-xl py-1.5 px-2 text-white text-xs font-semibold"
+                    >
+                      <option value={400}>400 bloques</option>
+                      <option value={1200}>1200 bloques</option>
+                      <option value={2500}>2500 bloques</option>
+                      <option value={5000}>5000 bloques</option>
+                    </select>
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    <label className="text-[9.5px] uppercase font-bold text-zinc-400">
+                      {lang === "es" ? "Preset Chunks" : "Chunk Preset"}
+                    </label>
+                    <select
+                      value={newWorldChunkPreset}
+                      onChange={(e) => setNewWorldChunkPreset(e.target.value as ChunkPresetId)}
+                      className="w-full bg-zinc-950 border border-white/10 rounded-xl py-1.5 px-2 text-white text-xs font-semibold"
+                    >
+                      {Object.values(CHUNK_PRESETS).map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {lang === "es" ? p.nameEs : p.nameEn}
+                        </option>
+                      ))}
+                    </select>
                   </div>
                 </div>
+
+                <label className="flex items-center justify-between bg-zinc-950/70 px-3 py-2 rounded-xl border border-white/5 cursor-pointer">
+                  <span className="text-xs font-bold text-zinc-200">
+                    {lang === "es" ? "Ciclo Día / Noche Automático" : "Day / Night Cycle"}
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={newWorldDayNight}
+                    onChange={(e) => setNewWorldDayNight(e.target.checked)}
+                    className="accent-emerald-500 w-4 h-4"
+                  />
+                </label>
+
+                {/* Custom Rules Editor when mode === "custom" */}
+                {newWorldGameMode === "custom" && (
+                  <div className="bg-zinc-950/80 border border-emerald-500/30 rounded-xl p-2.5 flex flex-col gap-1.5">
+                    <span className="text-[10px] font-black uppercase text-emerald-300">
+                      {lang === "es" ? "Reglas Personalizadas" : "Custom Mode Rules"}
+                    </span>
+                    <div className="grid grid-cols-2 gap-1.5 text-[10px]">
+                      {([
+                        ["allowFly", lang === "es" ? "Volar" : "Flight"],
+                        ["allowBreak", lang === "es" ? "Romper" : "Break"],
+                        ["allowPlace", lang === "es" ? "Colocar" : "Place"],
+                        ["invulnerable", lang === "es" ? "Invulnerable" : "Invulnerable"],
+                        ["keepInventory", lang === "es" ? "Guardar Inv." : "Keep Inv."],
+                        ["infiniteItems", lang === "es" ? "Ítems Inf." : "Infinite Items"],
+                        ["hungerEnabled", lang === "es" ? "Hambre" : "Hunger"],
+                        ["mobSpawning", lang === "es" ? "Mobs Activos" : "Spawn Mobs"],
+                      ] as const).map(([key, label]) => (
+                        <label key={key} className="flex items-center justify-between bg-zinc-900 px-2 py-1 rounded-lg cursor-pointer">
+                          <span className="text-zinc-300 font-semibold">{label}</span>
+                          <input
+                            type="checkbox"
+                            checked={Boolean(newWorldCustomRules[key])}
+                            onChange={(e) =>
+                              setNewWorldCustomRules((prev) => ({ ...prev, [key]: e.target.checked }))
+                            }
+                            className="accent-emerald-400"
+                          />
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* Minigame Config when mode === "minigames" */}
+                {newWorldGameMode === "minigames" && (
+                  <div className="bg-zinc-950/80 border border-amber-500/30 rounded-xl p-2.5 flex flex-col gap-2">
+                    <span className="text-[10px] font-black uppercase text-amber-300">
+                      {lang === "es" ? "Configuración de Minijuego" : "Minigame Setup"}
+                    </span>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      <select
+                        value={newWorldMinigameConfig.type}
+                        onChange={(e) =>
+                          setNewWorldMinigameConfig((p) => ({ ...p, type: e.target.value as MinigameConfig["type"] }))
+                        }
+                        className="col-span-3 bg-zinc-900 border border-white/10 rounded-lg px-2 py-1.5 text-xs text-white font-bold"
+                      >
+                        <option value="parkour">Parkour Skycourse</option>
+                        <option value="spleef">Spleef Arena</option>
+                        <option value="target_arena">Tiro al Blanco</option>
+                        <option value="treasure_rush">Fiebre de Oro</option>
+                      </select>
+                      <label className="text-[10px] text-zinc-400 col-span-1">
+                        Segundos:
+                        <input
+                          type="number"
+                          min={30}
+                          max={600}
+                          value={newWorldMinigameConfig.timeLimitSec}
+                          onChange={(e) =>
+                            setNewWorldMinigameConfig((p) => ({ ...p, timeLimitSec: Number(e.target.value) || 120 }))
+                          }
+                          className="w-full mt-0.5 bg-zinc-900 border border-white/10 rounded-lg px-2 py-1 text-xs text-white"
+                        />
+                      </label>
+                      <label className="text-[10px] text-zinc-400 col-span-2">
+                        Meta Puntos:
+                        <input
+                          type="number"
+                          min={10}
+                          max={1000}
+                          value={newWorldMinigameConfig.targetScore}
+                          onChange={(e) =>
+                            setNewWorldMinigameConfig((p) => ({ ...p, targetScore: Number(e.target.value) || 100 }))
+                          }
+                          className="w-full mt-0.5 bg-zinc-900 border border-white/10 rounded-lg px-2 py-1 text-xs text-white"
+                        />
+                      </label>
+                    </div>
+                  </div>
+                )}
+
+                {/* Per-world Installed Addons Quick Toggle */}
+                {Object.keys(installedAddons).length > 0 && (
+                  <div className="bg-zinc-950/75 border border-violet-500/25 rounded-xl p-2.5 flex flex-col gap-1.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] font-black uppercase text-violet-300">
+                        🧩 Addons del Mundo ({newWorldActiveAddons.length})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setIsAddonsHubOpen(true)}
+                        className="text-[9px] text-fuchsia-300 underline font-bold cursor-pointer"
+                      >
+                        Abrir Hub
+                      </button>
+                    </div>
+                    <div className="flex flex-wrap gap-1 max-h-20 overflow-y-auto">
+                      {Object.keys(installedAddons).map((id) => {
+                        const man = allAddonManifests.find((m) => m.id === id);
+                        if (!man) return null;
+                        const active = newWorldActiveAddons.includes(id);
+                        return (
+                          <button
+                            key={id}
+                            type="button"
+                            onClick={() =>
+                              setNewWorldActiveAddons((prev) =>
+                                prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+                              )
+                            }
+                            className={`px-2 py-0.5 rounded-md text-[9px] font-bold border cursor-pointer ${
+                              active
+                                ? "bg-violet-600/40 border-violet-400 text-white"
+                                : "bg-zinc-900 border-white/10 text-zinc-400"
+                            }`}
+                          >
+                            {lang === "es" ? man.nameEs : man.nameEn}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
 
                 {userWorlds.length >= 70 && !isBypassingWorldLimit && (
                   <div className="bg-red-500/10 border border-red-500/30 rounded-xl p-3 flex flex-col gap-2.5 text-red-400 font-semibold text-[9px] leading-relaxed uppercase tracking-wider">
@@ -17079,18 +18108,18 @@ const App: React.FC = () => {
           </div>
 
           {/* Footer Back Button */}
-          <div className="mt-8 border-t border-white/5 pt-4 flex justify-between items-center">
+          <div className="mt-6 border-t border-zinc-800 pt-3.5 flex justify-between items-center">
             <button
               onClick={() => {
                 resumeAudio();
                 playUiClickSound("back");
                 setAppState("menu");
               }}
-              className="min-h-[44px] bg-zinc-900 hover:bg-zinc-800 border border-white/10 text-white/85 font-bold py-2.5 px-6 rounded-xl text-center text-xs uppercase tracking-wider transition-all active:scale-95 flex items-center gap-1.5 cursor-pointer"
+              className="min-h-[44px] voxel-btn-secondary text-zinc-200 font-bold py-2.5 px-5 rounded-xl text-center text-xs uppercase tracking-wider transition-all active:scale-95 flex items-center gap-2 cursor-pointer"
             >
-              <i className="fas fa-arrow-left" /> VOLVER AL MENÚ
+              <i className="fas fa-arrow-left" /> {lang === "es" ? "VOLVER AL MENÚ" : "BACK TO MENU"}
             </button>
-            <p className="text-[10px] text-zinc-600 font-mono tracking-wider uppercase font-bold">Infinite World v2.1</p>
+            <p className="text-[10px] text-zinc-500 font-mono tracking-wider uppercase font-bold">INFDEV REMAKE · v2.5</p>
           </div>
           
         </div>
@@ -17112,8 +18141,9 @@ const App: React.FC = () => {
     if (vipActive || mvpActive || ownedShopItems.includes("skin_poseidon")) unlockedSkinsList.push("poseidon");
     if (mvpActive || ownedShopItems.includes("skin_obsidian")) unlockedSkinsList.push("obsidian");
 
-    const useCompactMenuLayout = isPortrait || screenSize.height < 600 || screenSize.width < 880;
-    const menuButtonsCompact = useCompactMenuLayout && (!isPortrait || screenSize.height < 680);
+    const latestWorld = userWorlds[0] || null;
+    const rankInfo = getExplorerRankInfo(playerProgression.level);
+    const activeAddonsCount = Object.values(installedAddons).filter((a) => a.enabledGlobal).length;
 
     const renderEmblemBlock = (sizeClass: string, splashPosClass: string) => (
       <div className="relative inline-flex items-center justify-center shrink-0">
@@ -17137,252 +18167,13 @@ const App: React.FC = () => {
             e.stopPropagation();
             handleSplashEasterEggTap();
           }}
-          className={`splash-bounce-tilt absolute -bottom-1 sm:bottom-0 ${splashPosClass} z-20 text-[#ffff55] font-extrabold text-[9px] sm:text-xs tracking-wide font-mono px-1.5 py-0.5 select-none cursor-pointer bg-transparent border-0 max-w-[135px] sm:max-w-[205px] leading-tight text-center`}
+          className={`splash-bounce-tilt absolute -bottom-1 sm:bottom-0 ${splashPosClass} z-20 text-[#ffff55] font-extrabold text-[9px] sm:text-xs tracking-wide font-mono px-1.5 py-0.5 select-none cursor-pointer bg-transparent border-0 max-w-[140px] sm:max-w-[205px] leading-tight text-center`}
           style={{
             textShadow: "2px 2px 0px #3f3f00, 3px 3px 0px #000",
           }}
         >
           ★ {MENU_SPLASHES[splashIndex]} ★
         </button>
-      </div>
-    );
-
-    const renderMenuButtonsBlock = (compact: boolean) => (
-      <div className={`w-full flex flex-col ${compact ? "gap-1.5" : "gap-2"}`}>
-        {/* 1. PLAY & REALMS ROW */}
-        <div className="grid grid-cols-12 gap-1.5 sm:gap-2 w-full">
-          <button
-            onClick={() => {
-              resumeAudio();
-              playUiClickSound("tap");
-              setAppState("worlds-list");
-            }}
-            className={`col-span-7 relative group min-h-[44px] ${compact ? "py-2" : "py-2.5 sm:py-3.5"} px-3 rounded-xl text-white font-black text-xs sm:text-base uppercase tracking-widest minecraft-font transition-all flex items-center justify-center gap-2 border-t-2 border-emerald-300/70 border-b-4 border-emerald-950 bg-gradient-to-b from-emerald-500 via-emerald-600 to-emerald-800 hover:brightness-110 shadow-[0_6px_18px_rgba(16,185,129,0.35)] active:translate-y-0.5 active:border-b-2 select-none cursor-pointer`}
-          >
-            <i className="fas fa-play text-xs sm:text-sm group-hover:scale-110 transition-transform" />
-            <span>{t.play}</span>
-          </button>
-
-          <button
-            onClick={() => {
-              resumeAudio();
-              playUiClickSound("tap");
-              setRealmStatusMsg(null);
-              setIsRealmsOpen(true);
-            }}
-            className={`col-span-5 relative group min-h-[44px] ${compact ? "py-2" : "py-2.5 sm:py-3.5"} px-2.5 rounded-xl text-white font-black text-xs sm:text-sm uppercase tracking-wider minecraft-font transition-all flex items-center justify-center gap-1.5 border-t-2 border-cyan-300/70 border-b-4 border-cyan-950 bg-gradient-to-b from-cyan-500 via-teal-600 to-cyan-900 hover:brightness-110 shadow-[0_6px_18px_rgba(6,182,212,0.3)] active:translate-y-0.5 active:border-b-2 select-none cursor-pointer`}
-          >
-            <i className="fas fa-chess-rook text-xs group-hover:scale-110 transition-transform" />
-            <span>Realms</span>
-            {effectiveRealmPlan === "none" && (
-              <span className="bg-emerald-300 text-zinc-950 text-[7px] px-1 py-0.5 rounded font-mono font-black leading-none">
-                GRATIS
-              </span>
-            )}
-          </button>
-        </div>
-
-        {/* 1.5. INFDEV MOBILE CLASSIC EDITION BUTTON */}
-        <button
-          type="button"
-          onClick={() => {
-            playUiClickSound("tap");
-            handleOpenInfDevMenu();
-          }}
-          className={`w-full relative group min-h-[40px] ${compact ? "py-1.5" : "py-2 sm:py-2.5"} px-3 rounded-xl text-amber-100 font-black text-[10px] sm:text-xs uppercase tracking-widest minecraft-font transition-all flex items-center justify-center gap-2 border-t-2 border-amber-300/60 border-b-4 border-amber-950 bg-gradient-to-b from-amber-600 via-amber-700 to-amber-900 hover:brightness-110 shadow-[0_5px_15px_rgba(217,119,6,0.3)] active:translate-y-0.5 active:border-b-2 select-none cursor-pointer`}
-        >
-          <i className="fas fa-cubes text-xs text-amber-200 group-hover:scale-110 transition-transform" />
-          <span>InfDev Mobile</span>
-          <span className="bg-black/45 border border-amber-300/40 text-amber-200 text-[7.5px] px-1.5 py-0.5 rounded font-mono font-bold leading-none">
-            2010
-          </span>
-        </button>
-
-        {/* 2. PRIMARY HUB ROW: CHAT, CONFIGURACIÓN & CUENTA */}
-        <div className="grid grid-cols-3 gap-1.5 sm:gap-2 w-full">
-          <button
-            type="button"
-            onClick={() => {
-              resumeAudio();
-              playUiClickSound("tap");
-              openChatTab("global");
-            }}
-            className={`relative group min-h-[42px] ${compact ? "py-1.5 sm:py-2" : "py-2 sm:py-2.5"} px-2 rounded-xl text-white font-bold text-[9px] sm:text-[11px] uppercase tracking-wider minecraft-font transition-all flex items-center justify-center gap-1.5 border-t-2 border-sky-300/60 border-b-4 border-blue-950 bg-gradient-to-b from-sky-500 via-sky-600 to-blue-800 hover:brightness-110 shadow-lg active:translate-y-0.5 active:border-b-2 select-none cursor-pointer`}
-          >
-            <i className="fas fa-comments text-yellow-200 text-xs group-hover:scale-110 transition-transform" />
-            <span className="truncate">Chat</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              resumeAudio();
-              playUiClickSound("tap");
-              setAppState("settings");
-            }}
-            className={`relative group min-h-[42px] ${compact ? "py-1.5 sm:py-2" : "py-2 sm:py-2.5"} px-2 rounded-xl text-white font-bold text-[9px] sm:text-[11px] uppercase tracking-wider minecraft-font transition-all flex items-center justify-center gap-1.5 border-t-2 border-zinc-400/50 border-b-4 border-zinc-950 bg-gradient-to-b from-zinc-600 via-zinc-700 to-zinc-800 hover:brightness-110 shadow-lg active:translate-y-0.5 active:border-b-2 select-none cursor-pointer`}
-          >
-            <i className="fas fa-cog text-emerald-400 text-xs group-hover:rotate-90 transition-transform duration-300" />
-            <span className="truncate">{lang === "es" ? "Configuración" : "Settings"}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              resumeAudio();
-              playUiClickSound("tap");
-              setIsAccountModalOpen(true);
-            }}
-            className={`relative group min-h-[42px] ${compact ? "py-1.5 sm:py-2" : "py-2 sm:py-2.5"} px-2 rounded-xl text-white font-bold text-[9px] sm:text-[11px] uppercase tracking-wider minecraft-font transition-all flex items-center justify-center gap-1.5 border-t-2 border-indigo-300/60 border-b-4 border-indigo-950 bg-gradient-to-b from-indigo-500 via-indigo-600 to-indigo-800 hover:brightness-110 shadow-lg active:translate-y-0.5 active:border-b-2 select-none cursor-pointer`}
-          >
-            <i className={`${googleUser ? "fab fa-google text-emerald-300" : "fas fa-user-shield text-indigo-200"} text-xs`} />
-            <span className="truncate">{lang === "es" ? "Cuenta" : "Account"}</span>
-          </button>
-        </div>
-
-        {/* 3. DUAL ROW: LEADERBOARD & FRIENDS */}
-        <div className="grid grid-cols-2 gap-1.5 sm:gap-2 w-full">
-          <button
-            onClick={() => {
-              resumeAudio();
-              playUiClickSound("tap");
-              setIsLeaderboardOpen(true);
-            }}
-            className={`relative group min-h-[42px] ${compact ? "py-1.5 sm:py-2" : "py-2 sm:py-2.5"} px-2.5 rounded-xl text-white font-bold text-[9px] sm:text-[11px] uppercase tracking-wider minecraft-font transition-all flex items-center justify-center gap-1.5 border-t-2 border-amber-300/60 border-b-4 border-amber-950 bg-gradient-to-b from-amber-500 via-amber-600 to-yellow-700 hover:brightness-110 shadow-lg active:translate-y-0.5 active:border-b-2 select-none cursor-pointer`}
-          >
-            <i className="fas fa-trophy text-yellow-200 text-xs group-hover:rotate-12 transition-transform" />
-            <span className="truncate">{lang === "es" ? "Clasificación" : "Leaderboard"}</span>
-          </button>
-
-          <button
-            onClick={() => {
-              resumeAudio();
-              playUiClickSound("tap");
-              setIsFriendsOpen(true);
-            }}
-            className={`relative group min-h-[42px] ${compact ? "py-1.5 sm:py-2" : "py-2 sm:py-2.5"} px-2.5 rounded-xl text-white font-bold text-[9px] sm:text-[11px] uppercase tracking-wider minecraft-font transition-all flex items-center justify-center gap-1.5 border-t-2 border-indigo-300/60 border-b-4 border-slate-950 bg-gradient-to-b from-indigo-500 via-indigo-700 to-slate-800 hover:brightness-110 shadow-lg active:translate-y-0.5 active:border-b-2 select-none cursor-pointer`}
-          >
-            <i className="fas fa-users text-indigo-200 text-xs group-hover:scale-110 transition-transform" />
-            <span className="truncate">{lang === "es" ? "Amigos" : "Friends"}</span>
-          </button>
-        </div>
-
-        {/* 4. VIP SHOP & GEMINI AI ROW (Gemini button keeps Exclusive Purple Neon + Transparent Black) */}
-        <div className="grid grid-cols-12 gap-1.5 sm:gap-2 w-full">
-          <button
-            onClick={() => {
-              resumeAudio();
-              playUiClickSound("tap");
-              setShopCategory("all");
-              setIsShopOpen(true);
-            }}
-            className={`col-span-7 relative group min-h-[42px] ${compact ? "py-1.5" : "py-2"} px-2.5 rounded-xl text-zinc-950 font-black text-[9.5px] sm:text-[11px] uppercase tracking-wider minecraft-font transition-all flex items-center justify-center gap-1.5 border-t-2 border-yellow-200/80 border-b-4 border-amber-900 bg-gradient-to-b from-amber-400 via-amber-500 to-amber-700 hover:brightness-110 shadow-lg active:translate-y-0.5 active:border-b-2 select-none cursor-pointer`}
-          >
-            <i className="fas fa-shopping-cart text-zinc-950 text-xs" />
-            <span className="truncate">{lang === "es" ? "Tienda VIP" : "VIP Shop"}</span>
-            {mvpActive ? (
-              <span className="bg-zinc-950/90 text-purple-300 text-[7.5px] px-1.5 py-0.5 rounded-full border border-purple-400/50 font-extrabold font-mono">
-                MVP+
-              </span>
-            ) : vipActive ? (
-              <span className="bg-zinc-950/90 text-amber-300 text-[7.5px] px-1.5 py-0.5 rounded-full border border-amber-400/50 font-extrabold font-mono">
-                VIP
-              </span>
-            ) : null}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              resumeAudio();
-              playUiClickSound("tap");
-              openChatTab("gemini");
-            }}
-            className={`neon-btn col-span-5 relative group min-h-[42px] ${compact ? "py-1.5" : "py-2"} px-2 rounded-xl text-purple-200 font-black text-[9.5px] sm:text-[11px] uppercase tracking-wider minecraft-font flex items-center justify-center gap-1.5 active:scale-95 select-none cursor-pointer`}
-          >
-            <span className="text-xs leading-none">✨</span>
-            <span className="truncate">Gemini IA</span>
-          </button>
-        </div>
-
-        {/* 4.5. CHRISTMAS 2026 EVENT / PERMANENT HOLIDAY ARCHIVE */}
-        {christmasActive ? (
-          <div className="grid grid-cols-12 gap-1.5 sm:gap-2 w-full">
-            <button
-              type="button"
-              onClick={() => {
-                resumeAudio();
-                playUiClickSound("tap");
-                setIsChristmasHubOpen(true);
-              }}
-              className={`col-span-7 relative group min-h-[42px] ${compact ? "py-1.5" : "py-2"} px-2.5 rounded-xl text-white font-black text-[9.5px] sm:text-[11px] uppercase tracking-wider minecraft-font transition-all flex items-center justify-center gap-1.5 border-t-2 border-emerald-200/70 border-b-4 border-emerald-950 bg-gradient-to-b from-emerald-500 via-red-600 to-rose-800 hover:brightness-110 shadow-lg active:translate-y-0.5 active:border-b-2 select-none cursor-pointer`}
-            >
-              <span>🎄</span>
-              <span className="truncate">{lang === "es" ? "Navidad 2026" : "Christmas 2026"}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                resumeAudio();
-                playUiClickSound("tap");
-                setIsCandyShopOpen(true);
-              }}
-              className={`col-span-5 relative group min-h-[42px] ${compact ? "py-1.5" : "py-2"} px-2 rounded-xl text-white font-black text-[9.5px] sm:text-[11px] uppercase tracking-wider minecraft-font transition-all flex items-center justify-center gap-1 border-t-2 border-rose-200/70 border-b-4 border-rose-950 bg-gradient-to-b from-rose-500 via-rose-600 to-amber-700 hover:brightness-110 shadow-lg active:translate-y-0.5 active:border-b-2 select-none cursor-pointer`}
-            >
-              <span>🍬</span>
-              <span className="truncate">{lang === "es" ? "Tienda" : "Candy Shop"}</span>
-            </button>
-          </div>
-        ) : (ownedHolidayItems.length > 0 || candyCoins > 0) ? (
-          <button
-            type="button"
-            onClick={() => {
-              resumeAudio();
-              playUiClickSound("tap");
-              setIsChristmasHubOpen(true);
-            }}
-            className={`w-full relative group min-h-[42px] ${compact ? "py-1.5" : "py-2"} px-3 rounded-xl text-sky-100 font-bold text-[9.5px] sm:text-[11px] uppercase tracking-wider minecraft-font transition-all flex items-center justify-center gap-2 border-t border-sky-300/40 border-b-4 border-slate-950 bg-gradient-to-b from-sky-700 via-slate-800 to-slate-900 hover:brightness-110 shadow active:translate-y-0.5 select-none cursor-pointer`}
-          >
-            <span>❄️</span>
-            <span className="truncate">{lang === "es" ? `Colección Invierno 2026 (${ownedHolidayItems.length}/${CHRISTMAS_ITEMS_CATALOG.length})` : `Winter 2026 Collection (${ownedHolidayItems.length}/${CHRISTMAS_ITEMS_CATALOG.length})`}</span>
-          </button>
-        ) : null}
-
-        {/* 5. MEMORIAL TRIBUTE: COPITO (JUEGAGERMAN) */}
-        <button
-          type="button"
-          onClick={() => {
-            resumeAudio();
-            setIsCopitoModalOpen(true);
-          }}
-          className={`w-full relative group ${compact ? "py-1.5" : "py-2"} px-3 rounded-xl text-amber-100 font-bold text-[9.5px] sm:text-[11px] uppercase tracking-wider minecraft-font transition-all flex items-center justify-center gap-2 border-t border-amber-200/45 border-b-4 border-black bg-gradient-to-b from-zinc-800 via-zinc-900 to-zinc-950 hover:from-zinc-700 hover:via-zinc-800 hover:to-zinc-900 shadow-[0_4px_16px_rgba(0,0,0,0.65)] active:translate-y-0.5 active:border-b-2 select-none cursor-pointer`}
-        >
-          <img
-            src="./assets/aistudio/1795556568280_ae4232ab.png"
-            alt="Copito"
-            className="w-5 h-5 rounded-full object-contain bg-amber-100/15 border border-amber-200/50 shrink-0 group-hover:scale-110 transition-transform"
-          />
-          <span className="text-xs sm:text-sm leading-none">🕯️</span>
-          <span className="truncate">
-            {lang === "es" ? "En Memoria de Copito • JuegaGerman" : "In Memory of Copito • JuegaGerman"}
-          </span>
-          <span className="bg-amber-400/20 border border-amber-300/40 text-amber-200 text-[7.5px] px-1.5 py-0.5 rounded font-mono font-black leading-none shrink-0">
-            Q.E.P.D.
-          </span>
-        </button>
-
-        <div className="w-full flex items-center justify-between px-1 pt-0.5 select-none text-white/50 font-mono text-[8px] uppercase tracking-widest font-bold">
-          <span>⚡ ALPHA MOBILE 1.0.2</span>
-          <button
-            type="button"
-            onClick={handleLogout}
-            className="text-rose-400 hover:text-rose-300 pointer-events-auto uppercase tracking-wider cursor-pointer bg-transparent border-0 p-0 font-bold"
-          >
-            <i className="fas fa-door-open mr-1" />
-            {t.logout}
-          </button>
-        </div>
       </div>
     );
 
@@ -17444,20 +18235,62 @@ const App: React.FC = () => {
       />
     );
 
+    const submenuTabs = [
+      { id: "multiplayer" as const, icon: "fa-globe", label: lang === "es" ? "Multijugador" : "Multiplayer" },
+      { id: "customization" as const, icon: "fa-user-astronaut", label: lang === "es" ? "Personalización" : "Customize" },
+      { id: "events" as const, icon: "fa-sparkles", label: lang === "es" ? "Eventos" : "Events" },
+      { id: "profile" as const, icon: "fa-id-card", label: lang === "es" ? "Perfil" : "Profile" },
+    ];
+
+    const renderSubmenuNavStrip = () => (
+      <div className="w-full flex items-center gap-2 overflow-x-auto scrollbar-none pb-1 shrink-0">
+        {submenuTabs.map((tab) => {
+          const active = menuSection === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => {
+                resumeAudio();
+                playUiClickSound("tap");
+                setMenuSection(tab.id);
+              }}
+              className={`px-3.5 py-2 rounded-xl text-xs font-black uppercase tracking-wider whitespace-nowrap flex items-center gap-2 shrink-0 ${
+                active ? "voxel-tab-active" : "voxel-tab"
+              }`}
+            >
+              <i className={`fas ${tab.icon} text-xs ${active ? "text-emerald-300" : ""}`} />
+              <span>{tab.label}</span>
+            </button>
+          );
+        })}
+      </div>
+    );
+
+    const handleQuickPlayAction = () => {
+      resumeAudio();
+      playUiClickSound("confirm");
+      if (latestWorld) {
+        enterWorldSession(latestWorld);
+      } else {
+        setAppState("worlds-list");
+      }
+    };
+
     return (
       <div className="w-full h-full bg-slate-900 relative overflow-hidden select-none safe-area-inset">
         {/* 3D Rotating Voxel Panorama Background */}
-        <MenuPanorama3D 
-          showLogo={false} 
-          onEnterCinemaMode={() => setIsCinemaMode(!isCinemaMode)} 
+        <MenuPanorama3D
+          showLogo={false}
+          onEnterCinemaMode={() => setIsCinemaMode(!isCinemaMode)}
           isCinemaMode={isCinemaMode}
           christmasActive={christmasActive}
           reduceVisualEffects={perfConfig.reduceVisualEffects}
         />
 
-        {/* Responsive Non-Overlapping Menu Layer (Empty background drags 3D panorama) */}
+        {/* Spacious Non-Overlapping Voxel Menu Layer */}
         <div
-          className={`relative z-20 w-full h-full flex flex-col justify-between p-2.5 sm:p-4 overflow-y-auto overflow-x-hidden overscroll-contain pointer-events-none transition-all duration-700 ease-in transform ${
+          className={`relative z-20 w-full h-full flex flex-col justify-between p-3 sm:p-5 overflow-y-auto overflow-x-hidden overscroll-contain pointer-events-none transition-all duration-500 ease-out transform ${
             infDevMenuState !== "hidden"
               ? "translate-y-[120vh] rotate-6 opacity-0 pointer-events-none"
               : isCinemaMode
@@ -17465,265 +18298,833 @@ const App: React.FC = () => {
               : "translate-y-0 opacity-100 scale-100"
           }`}
         >
-          {/* Top Bar: Profile + Cuenta + Chat + Configuración + Indefs */}
-          <div className={`w-full pr-36 sm:pr-44 flex flex-wrap items-center gap-1.5 sm:gap-2 shrink-0 ${isCinemaMode ? "pointer-events-none" : "pointer-events-auto"}`}>
-            <button
-              type="button"
-              onClick={() => {
-                resumeAudio();
-                setIsAccountModalOpen(true);
-              }}
-              className="flex items-center gap-2 bg-black/75 hover:bg-black/90 backdrop-blur-md py-1 px-3 rounded-full border border-white/20 hover:border-emerald-400/60 shadow-lg max-w-full cursor-pointer transition"
-              title={lang === "es" ? "Cuenta, Google y API de Gemini" : "Account, Google & Gemini API"}
-            >
-              <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0" />
-              <div className="flex items-center gap-1 min-w-0">
-                <span className="text-white/75 font-mono text-[9px] uppercase tracking-wider font-bold hidden sm:inline">
-                  {t.profile_welcome}:
-                </span>
-                <span className="text-emerald-400 font-mono text-[11px] sm:text-xs uppercase tracking-wider font-black drop-shadow truncate max-w-[110px] sm:max-w-[160px]">
+          {/* Clean Top Bar (Leaves right padding clear for Panorama Cinema Toggle) */}
+          <div className={`w-full pr-40 sm:pr-44 flex flex-wrap items-center justify-between gap-2.5 shrink-0 ${isCinemaMode ? "pointer-events-none" : "pointer-events-auto"}`}>
+            <div className="flex items-center gap-2.5 min-w-0">
+              <button
+                type="button"
+                onClick={() => {
+                  resumeAudio();
+                  playUiClickSound("tap");
+                  setMenuSection("profile");
+                }}
+                className="voxel-btn min-h-[44px] px-3 py-1.5 flex items-center gap-2.5 max-w-full"
+                title={lang === "es" ? "Abrir Perfil" : "Open Profile"}
+              >
+                <span className="w-2.5 h-2.5 rounded-sm bg-emerald-400 shrink-0" />
+                <span className="text-emerald-300 font-mono text-xs uppercase font-black truncate max-w-[130px] sm:max-w-[190px]">
                   {currentUser || "Invitado"}
                 </span>
-              </div>
-              {googleUser && (
-                <div className="flex items-center ml-0.5 shrink-0">
-                  {(() => {
-                    let badgeStyle = "bg-zinc-800 text-zinc-300 border border-zinc-700";
-                    let label = "GOOGLE";
-
-                    if (userRole === "owner") {
-                      badgeStyle = "bg-gradient-to-r from-yellow-500 to-amber-500 text-white border border-yellow-300 shadow-[0_0_10px_rgba(234,179,8,0.5)]";
-                      label = lang === "es" ? "DUEÑO" : "OWNER";
-                    } else if (userRole === "staff") {
-                      badgeStyle = "bg-red-600 text-white border border-red-400 shadow-[0_0_10px_rgba(239,68,68,0.5)]";
-                      label = "STAFF";
-                    } else if (userRole === "mod") {
-                      badgeStyle = "bg-indigo-600 text-white border border-indigo-400 shadow-[0_0_10px_rgba(99,102,241,0.5)]";
-                      label = "MOD";
-                    }
-
-                    return (
-                      <span className={`text-[8px] px-1.5 py-0.5 rounded-full font-mono font-black uppercase tracking-widest ${badgeStyle}`}>
-                        {label}
-                      </span>
-                    );
-                  })()}
-                </div>
-              )}
-            </button>
-
-            {/* Quick Top Bar Buttons: Chat, Configuración, Cuenta */}
-            <button
-              type="button"
-              onClick={() => {
-                resumeAudio();
-                openChatTab("global");
-              }}
-              className="flex items-center gap-1.5 bg-sky-600/85 hover:bg-sky-500 backdrop-blur-md py-1 px-2.5 rounded-full border border-sky-300/40 shadow-lg text-[10px] font-black uppercase tracking-wider text-white cursor-pointer shrink-0 transition active:scale-95"
-              title={lang === "es" ? "Chat Conectado (Global, Amigos, Gemini)" : "Connected Chat"}
-            >
-              <i className="fas fa-comments text-yellow-200 text-[10px]" />
-              <span>Chat</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                resumeAudio();
-                setAppState("settings");
-              }}
-              className="flex items-center gap-1.5 bg-zinc-800/90 hover:bg-zinc-700 backdrop-blur-md py-1 px-2.5 rounded-full border border-white/20 shadow-lg text-[10px] font-black uppercase tracking-wider text-white cursor-pointer shrink-0 transition active:scale-95"
-              title={t.settings}
-            >
-              <i className="fas fa-cog text-emerald-400 text-[10px]" />
-              <span className="hidden sm:inline">{lang === "es" ? "Configuración" : "Settings"}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                resumeAudio();
-                setIsAccountModalOpen(true);
-              }}
-              className="flex items-center gap-1.5 bg-indigo-600/85 hover:bg-indigo-500 backdrop-blur-md py-1 px-2.5 rounded-full border border-indigo-300/40 shadow-lg text-[10px] font-black uppercase tracking-wider text-white cursor-pointer shrink-0 transition active:scale-95"
-              title={lang === "es" ? "Cuenta, Google y API de Gemini" : "Account, Google & Gemini"}
-            >
-              <i className={googleUser ? "fab fa-google text-emerald-300 text-[10px]" : "fas fa-user-circle text-indigo-200 text-[10px]"} />
-              <span>{lang === "es" ? "Cuenta" : "Account"}</span>
-            </button>
-
-            {/* Indef (Minecoins) Quick Pill */}
-            <button
-              type="button"
-              onClick={() => {
-                resumeAudio();
-                setShopCategory("indefs");
-                setIsShopOpen(true);
-              }}
-              className="flex items-center gap-1.5 bg-zinc-950/90 hover:bg-zinc-900 backdrop-blur-md py-1 px-2.5 rounded-full border border-emerald-400/40 shadow-lg cursor-pointer transition active:scale-95 shrink-0"
-              title={lang === "es" ? "Comprar o gestionar Indefs" : "Buy or manage Indefs"}
-            >
-              <span className="w-3.5 h-3.5 rounded bg-gradient-to-br from-emerald-400 to-amber-400 text-zinc-950 font-black text-[9px] flex items-center justify-center">
-                ◈
-              </span>
-              <span className="text-[11px] font-mono font-black text-emerald-300 tabular-nums">
-                {indefCoins.toLocaleString()}
-              </span>
-              <span className="text-[8.5px] font-mono uppercase font-bold text-zinc-400">Indefs</span>
-            </button>
-
-            {/* Candy Coins Quick Pill (Christmas Event / Persistent Currency) */}
-            {(christmasActive || candyCoins > 0 || ownedHolidayItems.length > 0) && (
-              <button
-                type="button"
-                onClick={() => {
-                  resumeAudio();
-                  setIsCandyShopOpen(true);
-                }}
-                className="flex items-center gap-1.5 bg-rose-950/85 hover:bg-rose-900/90 backdrop-blur-md py-1 px-2.5 rounded-full border border-rose-400/45 shadow-lg cursor-pointer transition active:scale-95 shrink-0"
-                title={lang === "es" ? "Tienda Navideña (Monedas de Caramelo)" : "Holiday Candy Shop"}
-              >
-                <span className="text-[11px] leading-none">🍬</span>
-                <span className="text-[11px] font-mono font-black text-rose-200 tabular-nums">
-                  {candyCoins.toLocaleString()}
+                <span className="text-[10px] font-mono font-bold text-zinc-400 hidden sm:inline tabular-nums">
+                  Nv.{playerProgression.level}
                 </span>
               </button>
-            )}
 
-            <button
-              type="button"
-              onClick={() => {
-                resumeAudio();
-                setIsProgressionModalOpen(true);
-              }}
-              className="flex items-center gap-1.5 bg-zinc-950/90 hover:bg-zinc-900 backdrop-blur-md py-1 px-2.5 rounded-full border border-sky-400/40 shadow-lg cursor-pointer transition active:scale-95 shrink-0"
-              title={lang === "es" ? "Progreso de Explorador y Recompensas" : "Explorer Progression & Rewards"}
-            >
-              <i className="fas fa-award text-sky-400 text-[10px]" />
-              <span className="text-[10px] font-mono font-black text-sky-200 tabular-nums">
-                Nv. {playerProgression.level}
-              </span>
-            </button>
-
-            {christmasActive && (
-              <button
-                type="button"
-                onClick={() => {
-                  resumeAudio();
-                  setIsChristmasHubOpen(true);
-                }}
-                className="hidden sm:flex items-center gap-1.5 bg-emerald-950/85 hover:bg-emerald-900/90 backdrop-blur-md py-1 px-2.5 rounded-full border border-sky-300/40 shadow-lg cursor-pointer transition active:scale-95 shrink-0"
-                title={lang === "es" ? "Abrir Evento Navidad 2026" : "Open Christmas Event 2026"}
-              >
-                <span className="text-[11px] leading-none">🎄</span>
-                <ChristmasCountdownBadge mode="compact" lang={lang} />
-              </button>
-            )}
-
-            {/* Mobile Quick Rotate Button (in top bar, never overlapping Panorama toggle) */}
-            {(isTouchDevice || isSmallScreen) && (
-              <button
-                type="button"
-                onClick={() => {
-                  resumeAudio();
-                  toggleManualScreenRotation();
-                }}
-                className="flex items-center gap-1 bg-black/80 hover:bg-black/95 backdrop-blur-md text-emerald-300 px-2.5 py-1 rounded-full border border-emerald-400/40 shadow-lg text-[9.5px] font-mono font-bold transition active:scale-95 shrink-0"
-                title={lang === "es" ? "Girar Pantalla (Vertical / Horizontal)" : "Rotate Screen"}
-              >
-                <i className="fas fa-rotate text-[10px]" />
-                <span>{isPortrait ? (lang === "es" ? "Horizontal" : "Landscape") : (lang === "es" ? "Vertical" : "Portrait")}</span>
-              </button>
-            )}
-
-            {/* Music Track Mini Badge (desktop) */}
-            <div className="hidden lg:flex items-center gap-2 bg-black/75 hover:bg-black/90 backdrop-blur-md px-3 py-1 rounded-full border border-white/15 shadow-lg transition-all">
-              <span className="flex items-center gap-0.5 h-3 text-emerald-400">
-                <span className="w-0.5 h-2.5 bg-emerald-400 animate-pulse rounded-full" />
-                <span className="w-0.5 h-3.5 bg-emerald-300 animate-pulse rounded-full delay-75" />
-                <span className="w-0.5 h-1.5 bg-emerald-400 animate-pulse rounded-full delay-150" />
-              </span>
-              <span className="text-white/80 font-mono text-[9px] font-bold max-w-[190px] truncate" title={currentTrackTitle}>
-                {currentTrackTitle}
-              </span>
-              {(musicMode === "c418" || (musicMode === "soundtrack" && currentWorld !== null)) && (
+              {(isTouchDevice || isSmallScreen) && (
                 <button
+                  type="button"
                   onClick={() => {
                     resumeAudio();
-                    skipToNextTrack();
-                    setTimeout(() => setCurrentTrackTitle(getMusicTrackTitle()), 150);
+                    toggleManualScreenRotation();
                   }}
-                  className="text-white/60 hover:text-white text-[10px] ml-1 transition"
-                  title={lang === "es" ? "Siguiente pista" : "Next track"}
+                  className="voxel-btn min-h-[44px] px-3 py-1.5 flex items-center gap-1.5 text-emerald-300 text-xs"
+                  title={lang === "es" ? "Girar Pantalla" : "Rotate Screen"}
                 >
-                  <i className="fas fa-forward-step" />
+                  <i className="fas fa-rotate text-xs" />
+                  <span className="hidden sm:inline font-mono text-[11px] uppercase">
+                    {isPortrait ? (lang === "es" ? "Horizontal" : "Landscape") : (lang === "es" ? "Vertical" : "Portrait")}
+                  </span>
                 </button>
               )}
             </div>
-          </div>
 
-          {/* Center & Bottom Content Adapted to Viewport Orientation & Size */}
-          {useCompactMenuLayout ? (
-            isPortrait ? (
-              <>
-                <div className={`w-full flex flex-wrap items-center justify-center gap-3 sm:gap-5 my-auto py-1 ${isCinemaMode ? "pointer-events-none" : "pointer-events-auto"}`}>
-                  {renderEmblemBlock(
-                    screenSize.height < 640 ? "w-28 h-28 sm:w-36 sm:h-36" : "w-32 h-32 sm:w-44 sm:h-44",
-                    "-right-1 sm:-right-4"
-                  )}
-                  {renderCharacterPreview(
-                    "inline",
-                    "w-[144px] sm:w-[190px]",
-                    screenSize.height < 640 ? "h-[104px] sm:h-[138px]" : "h-[118px] sm:h-[152px]"
-                  )}
-                </div>
+            <div className="flex items-center gap-2 flex-wrap">
+              <button
+                type="button"
+                onClick={() => {
+                  resumeAudio();
+                  playUiClickSound("tap");
+                  setShopCategory("indefs");
+                  setIsShopOpen(true);
+                }}
+                className="voxel-btn min-h-[44px] px-3 py-1.5 flex items-center gap-2"
+                title={lang === "es" ? "Cartera Indefs" : "Indef Wallet"}
+              >
+                <span className="w-4 h-4 rounded bg-gradient-to-br from-emerald-400 to-amber-400 text-zinc-950 font-black text-[10px] flex items-center justify-center shrink-0">
+                  ◈
+                </span>
+                <span className="text-xs font-mono font-black text-emerald-300 tabular-nums">
+                  {indefCoins.toLocaleString()}
+                </span>
+              </button>
 
-                <div className={`w-full max-w-[min(340px,100%)] mx-auto shrink-0 pt-1 ${isCinemaMode ? "pointer-events-none" : "pointer-events-auto"}`}>
-                  {renderMenuButtonsBlock(menuButtonsCompact)}
-                </div>
-              </>
-            ) : (
-              /* Compact Landscape: Left/Center = Emblem + Menu Buttons, Right = Character Preview Card */
-              <div className={`w-full flex-1 min-h-0 flex items-center justify-center gap-3 sm:gap-6 my-auto py-1 ${isCinemaMode ? "pointer-events-none" : "pointer-events-auto"}`}>
-                <div className="flex flex-col items-center gap-1.5 sm:gap-2.5 flex-1 max-w-[min(340px,calc(100vw-180px))] min-w-0">
-                  {renderEmblemBlock(
-                    isVeryCompactHeight ? "w-20 h-20" : "w-24 h-24 sm:w-32 sm:h-32",
-                    "-right-2 sm:-right-5"
-                  )}
-                  {renderMenuButtonsBlock(true)}
-                </div>
-                {renderCharacterPreview(
-                  "inline",
-                  "w-[144px] sm:w-[186px] max-h-[calc(100dvh-56px)]",
-                  isVeryCompactHeight ? "h-[90px]" : "h-[122px] sm:h-[146px]"
+              {(christmasActive || candyCoins > 0 || ownedHolidayItems.length > 0) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    resumeAudio();
+                    playUiClickSound("tap");
+                    setIsCandyShopOpen(true);
+                  }}
+                  className="voxel-btn min-h-[44px] px-3 py-1.5 flex items-center gap-1.5"
+                  title={lang === "es" ? "Monedas de Caramelo" : "Candy Coins"}
+                >
+                  <span className="text-sm leading-none">🍬</span>
+                  <span className="text-xs font-mono font-black text-rose-200 tabular-nums">
+                    {candyCoins.toLocaleString()}
+                  </span>
+                </button>
+              )}
+
+              <div className="hidden lg:flex items-center gap-2 voxel-inset rounded-xl px-3 h-11">
+                <span className="text-emerald-400 text-xs">
+                  <i className="fas fa-music" />
+                </span>
+                <span className="text-zinc-200 font-mono text-[11px] font-bold max-w-[175px] truncate" title={currentTrackTitle}>
+                  {currentTrackTitle}
+                </span>
+                {(musicMode === "c418" || (musicMode === "soundtrack" && currentWorld !== null)) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      resumeAudio();
+                      skipToNextTrack();
+                      setTimeout(() => setCurrentTrackTitle(getMusicTrackTitle()), 150);
+                    }}
+                    className="text-zinc-400 hover:text-white text-xs cursor-pointer"
+                    title={lang === "es" ? "Siguiente pista" : "Next track"}
+                  >
+                    <i className="fas fa-forward-step" />
+                  </button>
                 )}
               </div>
-            )
-          ) : (
-            /* Spacious Desktop / Large Tablet */
-            <>
-              <div className={`flex flex-col items-center justify-center my-auto pt-2 ${isCinemaMode ? "pointer-events-none" : "pointer-events-auto"}`}>
-                {renderEmblemBlock("w-40 h-40 sm:w-48 sm:h-48", "-right-4 sm:-right-10")}
-              </div>
-              <div className={`w-full max-w-sm mx-auto shrink-0 pb-1 ${isCinemaMode ? "pointer-events-none" : "pointer-events-auto"}`}>
-                {renderMenuButtonsBlock(false)}
-              </div>
-            </>
-          )}
-        </div>
-
-        {/* Desktop Floating Character Card (Rendered outside scroll flex only on large screens) */}
-        {!useCompactMenuLayout && (
-          <div
-            className={`transition-all duration-700 ease-in transform ${
-              infDevMenuState !== "hidden"
-                ? "translate-y-[120vh] -rotate-6 opacity-0 pointer-events-none"
-                : "translate-y-0 opacity-100"
-            }`}
-          >
-            {renderCharacterPreview("floating")}
+            </div>
           </div>
-        )}
+
+          {/* MAIN HUB vs SUBMENU VIEW */}
+          <div className={`w-full max-w-[min(70rem,100%)] mx-auto my-auto py-3 ${isCinemaMode ? "pointer-events-none" : "pointer-events-auto"}`}>
+            {menuSection === "home" ? (
+              <div className="voxel-enter grid grid-cols-1 lg:grid-cols-12 gap-4 sm:gap-5 items-stretch">
+                {/* LEFT HERO PANEL: Emblem + Primary Play + Quick Skin Status */}
+                <div className="lg:col-span-4 voxel-panel rounded-2xl p-4 sm:p-5 flex flex-col items-center justify-between gap-4 text-center">
+                  <div className="flex flex-col items-center gap-2 pt-1">
+                    {renderEmblemBlock(
+                      isVeryCompactHeight ? "w-24 h-24" : "w-32 h-32 sm:w-40 sm:h-40",
+                      "-right-2 sm:-right-5"
+                    )}
+                    <div className="mt-1">
+                      <p className="text-[10px] font-mono font-bold uppercase tracking-widest text-emerald-300">
+                        INFDEV MOBILE · REMAKE
+                      </p>
+                      <p className="text-xs text-zinc-400 mt-0.5">
+                        {lang === "es" ? rankInfo.titleEs : rankInfo.titleEn} · {userWorlds.length}{" "}
+                        {lang === "es" ? "mundos" : "worlds"}
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Quick Player & Skin Preview Strip (clicks through to Personalización) */}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      resumeAudio();
+                      playUiClickSound("tap");
+                      setMenuSection("customization");
+                    }}
+                    className="w-full voxel-card rounded-xl p-2.5 flex items-center justify-between gap-3 text-left hover:border-emerald-400/70 transition cursor-pointer"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div
+                        className="w-9 h-9 rounded-lg border-2 border-white/25 shrink-0 flex items-center justify-center font-black text-xs"
+                        style={{
+                          backgroundColor:
+                            characterSkin === "custom"
+                              ? customSkin.shirt
+                              : CHARACTER_SKINS[characterSkin]?.shirt || "#10b981",
+                        }}
+                      >
+                        <i className="fas fa-user-astronaut text-white drop-shadow" />
+                      </div>
+                      <div className="min-w-0">
+                        <p className="text-xs font-black text-white uppercase truncate">
+                          {lang === "es"
+                            ? CHARACTER_SKINS[characterSkin]?.nameEs
+                            : CHARACTER_SKINS[characterSkin]?.nameEn}
+                        </p>
+                        <p className="text-[10px] font-mono text-zinc-400 truncate">
+                          {lang === "es" ? "Tocar para personalizar 3D" : "Tap to customize 3D"}
+                        </p>
+                      </div>
+                    </div>
+                    <i className="fas fa-sliders text-emerald-300 text-xs shrink-0" />
+                  </button>
+
+                  {/* Primary Hero CTA + Footer Logout */}
+                  <div className="w-full flex flex-col gap-2.5">
+                    <button
+                      type="button"
+                      onClick={handleQuickPlayAction}
+                      className="voxel-btn-primary w-full py-3.5 px-4 text-sm sm:text-base uppercase tracking-widest minecraft-font flex items-center justify-center gap-2.5"
+                    >
+                      <i className="fas fa-play text-sm" />
+                      <span className="truncate">
+                        {latestWorld
+                          ? (lang === "es" ? "Jugar Ahora" : "Play Now")
+                          : (lang === "es" ? "Crear y Jugar" : "Create & Play")}
+                      </span>
+                    </button>
+                    {latestWorld && (
+                      <p className="text-[10px] font-mono text-zinc-400 truncate px-1">
+                        {lang === "es" ? "Último mundo:" : "Latest world:"} {latestWorld.name}
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                {/* RIGHT GRID: 10 INDEPENDENT SECTIONS WITH GENEROUS SPACING */}
+                <div className="lg:col-span-8 voxel-panel rounded-2xl p-4 sm:p-5 flex flex-col justify-between gap-4">
+                  <div className="flex items-center justify-between gap-2 border-b border-white/10 pb-2.5">
+                    <div>
+                      <h1 className="text-white text-sm sm:text-base font-black minecraft-font uppercase tracking-wider">
+                        {lang === "es" ? "Centro de Navegación" : "Navigation Hub"}
+                      </h1>
+                      <p className="text-[11px] text-zinc-400">
+                        {lang === "es"
+                          ? "Selecciona una sección independiente para explorar sin desorden"
+                          : "Choose a dedicated section to navigate cleanly"}
+                      </p>
+                    </div>
+                    <span className="text-[10px] font-mono font-bold text-zinc-400 hidden sm:inline">
+                      10 {lang === "es" ? "SECCIONES" : "SECTIONS"}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {/* 1. Jugar */}
+                    <VoxelMenuTile
+                      title={t.play}
+                      subtitle={
+                        latestWorld
+                          ? latestWorld.name
+                          : lang === "es"
+                            ? "Entrar a explorar al instante"
+                            : "Jump straight into a world"
+                      }
+                      icon="fa-play"
+                      tone="emerald"
+                      badgeText={latestWorld ? (lang === "es" ? "LISTO" : "READY") : undefined}
+                      onClick={handleQuickPlayAction}
+                    />
+
+                    {/* 2. Mundos */}
+                    <VoxelMenuTile
+                      title={lang === "es" ? "Mundos" : "Worlds"}
+                      subtitle={lang === "es" ? "Lista, crear, semillas y Debug" : "Manage, create & import"}
+                      icon="fa-earth-americas"
+                      tone="sky"
+                      badgeText={`${userWorlds.length}`}
+                      onClick={() => {
+                        resumeAudio();
+                        playUiClickSound("tap");
+                        setAppState("worlds-list");
+                      }}
+                    />
+
+                    {/* 3. Multijugador */}
+                    <VoxelMenuTile
+                      title={lang === "es" ? "Multijugador" : "Multiplayer"}
+                      subtitle={lang === "es" ? "Realms, códigos, Chat y Ranking" : "Realms, codes, Chat & Ranks"}
+                      icon="fa-globe"
+                      tone="cyan"
+                      badgeText={onlinePlayersCount > 0 ? `${onlinePlayersCount} ON` : "REALMS"}
+                      onClick={() => {
+                        resumeAudio();
+                        playUiClickSound("tap");
+                        setMenuSection("multiplayer");
+                      }}
+                    />
+
+                    {/* 4. Amigos */}
+                    <VoxelMenuTile
+                      title={lang === "es" ? "Amigos" : "Friends"}
+                      subtitle={lang === "es" ? "Invitaciones y jugadores conectados" : "Invites & online friends"}
+                      icon="fa-users"
+                      tone="indigo"
+                      badgeText={friendships.length > 0 ? `${friendships.length}` : undefined}
+                      onClick={() => {
+                        resumeAudio();
+                        playUiClickSound("tap");
+                        setIsFriendsOpen(true);
+                      }}
+                    />
+
+                    {/* 5. Tienda */}
+                    <VoxelMenuTile
+                      title={lang === "es" ? "Tienda" : "Shop"}
+                      subtitle={lang === "es" ? "Indefs, rangos VIP y skins 3D" : "Indefs, VIP ranks & 3D skins"}
+                      icon="fa-shopping-cart"
+                      tone="amber"
+                      badgeText={mvpActive ? "MVP+" : vipActive ? "VIP" : undefined}
+                      onClick={() => {
+                        resumeAudio();
+                        playUiClickSound("tap");
+                        setShopCategory("all");
+                        setIsShopOpen(true);
+                      }}
+                    />
+
+                    {/* 6. Addons */}
+                    <VoxelMenuTile
+                      title="Addons"
+                      subtitle={lang === "es" ? "40 packs oficiales y manifiestos" : "40 official packs & custom"}
+                      icon="fa-puzzle-piece"
+                      tone="purple"
+                      badgeText={`${activeAddonsCount} / 40`}
+                      onClick={() => {
+                        resumeAudio();
+                        playUiClickSound("tap");
+                        setIsAddonsHubOpen(true);
+                      }}
+                    />
+
+                    {/* 7. Personalización */}
+                    <VoxelMenuTile
+                      title={lang === "es" ? "Personalización" : "Customization"}
+                      subtitle={lang === "es" ? "Vista 3D, skins, trajes y accesorios" : "3D studio, skins & outfits"}
+                      icon="fa-user-astronaut"
+                      tone="emerald"
+                      onClick={() => {
+                        resumeAudio();
+                        playUiClickSound("tap");
+                        setMenuSection("customization");
+                      }}
+                    />
+
+                    {/* 8. Eventos */}
+                    <VoxelMenuTile
+                      title={lang === "es" ? "Eventos" : "Events"}
+                      subtitle={lang === "es" ? "Navidad, Caramelo, InfDev 2010 y Copito" : "Holiday, InfDev 2010 & Memorial"}
+                      emoji={christmasActive ? "🎄" : "✨"}
+                      tone="rose"
+                      badgeText={christmasActive ? (lang === "es" ? "ACTIVO" : "LIVE") : undefined}
+                      onClick={() => {
+                        resumeAudio();
+                        playUiClickSound("tap");
+                        setMenuSection("events");
+                      }}
+                    />
+
+                    {/* 9. Perfil */}
+                    <VoxelMenuTile
+                      title={lang === "es" ? "Perfil" : "Profile"}
+                      subtitle={lang === "es" ? "Cuenta Google, nivel, cartera y copias" : "Account, level, wallet & backups"}
+                      icon={googleUser ? "fa-shield-check" : "fa-id-card"}
+                      tone="sky"
+                      badgeText={`Nv.${playerProgression.level}`}
+                      onClick={() => {
+                        resumeAudio();
+                        playUiClickSound("tap");
+                        setMenuSection("profile");
+                      }}
+                    />
+
+                    {/* 10. Configuración */}
+                    <VoxelMenuTile
+                      title={lang === "es" ? "Configuración" : "Settings"}
+                      subtitle={lang === "es" ? "Gráficos, chunks, texturas, audio y red" : "Graphics, chunks, audio & controls"}
+                      icon="fa-cog"
+                      tone="zinc"
+                      onClick={() => {
+                        resumeAudio();
+                        playUiClickSound("tap");
+                        setAppState("settings");
+                      }}
+                    />
+                  </div>
+                </div>
+              </div>
+            ) : menuSection === "multiplayer" ? (
+              /* SUBMENU: MULTIJUGADOR */
+              <div className="voxel-enter voxel-panel rounded-2xl p-4 sm:p-6 flex flex-col gap-5">
+                <VoxelSubmenuHeader
+                  breadcrumb={lang === "es" ? "MENÚ PRINCIPAL / MULTIJUGADOR" : "MAIN MENU / MULTIPLAYER"}
+                  title={lang === "es" ? "Multijugador y Comunidad" : "Multiplayer & Community"}
+                  subtitle={lang === "es" ? "Conéctate por código, Realms en la nube o chatea en tiempo real" : "Join via code, cloud Realms, or live chat"}
+                  icon="fa-globe"
+                  onBack={() => {
+                    playUiClickSound("back");
+                    setMenuSection("home");
+                  }}
+                  backLabel={lang === "es" ? "Menú" : "Menu"}
+                  rightActions={
+                    <span className="voxel-inset px-3 py-1.5 rounded-xl text-xs font-mono font-bold text-cyan-300 tabular-nums">
+                      {onlinePlayersCount} {lang === "es" ? "en línea" : "online"}
+                    </span>
+                  }
+                />
+
+                {renderSubmenuNavStrip()}
+
+                {/* Join by World Code Card */}
+                <form
+                  onSubmit={handleJoinByWorldCode}
+                  className="voxel-card rounded-xl p-4 flex flex-col sm:flex-row items-stretch sm:items-center gap-3"
+                >
+                  <div className="flex-1 min-w-0">
+                    <label className="text-[11px] font-bold uppercase tracking-wider text-cyan-300 block mb-1">
+                      {lang === "es" ? "Unirse por Código de Mundo" : "Join via World Code"}
+                    </label>
+                    <input
+                      type="text"
+                      value={joinWorldCodeInput}
+                      onChange={(e) => setJoinWorldCodeInput(e.target.value)}
+                      placeholder={lang === "es" ? "Pega el ID o código del mundo compartido..." : "Paste shared world ID or code..."}
+                      className="w-full voxel-inset rounded-xl px-3.5 py-2.5 text-xs text-white font-mono placeholder-zinc-500 focus:outline-none focus:border-cyan-400"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    className="voxel-btn-cyan px-5 py-2.5 text-xs uppercase tracking-wider shrink-0 flex items-center justify-center gap-2 sm:self-end"
+                  >
+                    <i className="fas fa-right-to-bracket" />
+                    <span>{lang === "es" ? "Entrar al Mundo" : "Join World"}</span>
+                  </button>
+                </form>
+
+                {/* Multiplayer Sub-actions Grid */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                  <VoxelMenuTile
+                    title="Realms"
+                    subtitle={lang === "es" ? "Servidores permanentes en la nube y editor" : "Persistent cloud Realms & builder tools"}
+                    icon="fa-chess-rook"
+                    tone="cyan"
+                    badgeText={effectiveRealmPlan === "none" ? "GRATIS" : effectiveRealmPlan.toUpperCase()}
+                    onClick={() => {
+                      resumeAudio();
+                      playUiClickSound("tap");
+                      setRealmStatusMsg(null);
+                      setIsRealmsOpen(true);
+                    }}
+                  />
+                  <VoxelMenuTile
+                    title={lang === "es" ? "Amigos e Invitaciones" : "Friends & Invites"}
+                    subtitle={lang === "es" ? "Añadir amigos y teletransportarse a sus mundos" : "Add friends & join their active worlds"}
+                    icon="fa-users"
+                    tone="indigo"
+                    badgeText={`${friendships.length}`}
+                    onClick={() => {
+                      resumeAudio();
+                      playUiClickSound("tap");
+                      setIsFriendsOpen(true);
+                    }}
+                  />
+                  <VoxelMenuTile
+                    title={lang === "es" ? "Chat Global Conectado" : "Connected Global Chat"}
+                    subtitle={lang === "es" ? "Canal global, mensajes directos y comandos" : "Global chat, DMs & commands"}
+                    icon="fa-comments"
+                    tone="sky"
+                    badgeText={`${globalChatMessages.length}`}
+                    onClick={() => {
+                      resumeAudio();
+                      playUiClickSound("tap");
+                      openChatTab("global");
+                    }}
+                  />
+                  <VoxelMenuTile
+                    title={lang === "es" ? "Clasificación Global" : "Global Leaderboard"}
+                    subtitle={lang === "es" ? "Ranking por bloques, mundos y progreso" : "Player rankings & scores"}
+                    icon="fa-trophy"
+                    tone="amber"
+                    onClick={() => {
+                      resumeAudio();
+                      playUiClickSound("tap");
+                      setIsLeaderboardOpen(true);
+                    }}
+                  />
+                </div>
+
+                {/* Gemini IA Dedicated Entry (retains exclusive neon signature) */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    resumeAudio();
+                    playUiClickSound("tap");
+                    openChatTab("gemini");
+                  }}
+                  className="neon-btn w-full min-h-[52px] rounded-xl px-4 py-3 flex items-center justify-between gap-3 text-purple-200 font-black text-xs sm:text-sm uppercase tracking-wider cursor-pointer"
+                >
+                  <span className="flex items-center gap-2.5">
+                    <span className="text-base">✨</span>
+                    <span>{lang === "es" ? "Abrir Asistente y Compañero Gemini IA" : "Open Gemini AI Companion Hub"}</span>
+                  </span>
+                  <i className="fas fa-arrow-right text-purple-300" />
+                </button>
+              </div>
+            ) : menuSection === "customization" ? (
+              /* SUBMENU: PERSONALIZACIÓN */
+              <div className="voxel-enter voxel-panel rounded-2xl p-4 sm:p-6 flex flex-col gap-5">
+                <VoxelSubmenuHeader
+                  breadcrumb={lang === "es" ? "MENÚ PRINCIPAL / PERSONALIZACIÓN" : "MAIN MENU / CUSTOMIZATION"}
+                  title={lang === "es" ? "Estudio de Personalización 3D" : "3D Character Studio"}
+                  subtitle={lang === "es" ? "Skins 3D, colores personalizados, accesorios y trajes guardados" : "3D skins, custom colors, accessories & saved outfits"}
+                  icon="fa-user-astronaut"
+                  onBack={() => {
+                    playUiClickSound("back");
+                    setMenuSection("home");
+                  }}
+                  backLabel={lang === "es" ? "Menú" : "Menu"}
+                  rightActions={
+                    <button
+                      type="button"
+                      onClick={() => {
+                        resumeAudio();
+                        handleToggleMonkeyMode();
+                      }}
+                      className={`${customSkin.monkeyMode ? "voxel-btn-amber" : "voxel-btn"} px-3.5 py-2 text-xs uppercase flex items-center gap-2`}
+                    >
+                      <span>🐒</span>
+                      <span>{customSkin.monkeyMode ? (lang === "es" ? "Modo Mono: ON" : "Monkey: ON") : (lang === "es" ? "Modo Mono: OFF" : "Monkey: OFF")}</span>
+                    </button>
+                  }
+                />
+
+                {renderSubmenuNavStrip()}
+
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+                  <div className="lg:col-span-5 flex justify-center">
+                    {renderCharacterPreview(
+                      "inline",
+                      "w-full max-w-[340px]",
+                      "h-[200px] sm:h-[240px]"
+                    )}
+                  </div>
+
+                  <div className="lg:col-span-7 flex flex-col gap-4">
+                    <div className="voxel-card rounded-xl p-4 flex flex-col gap-3">
+                      <div className="flex items-center justify-between gap-2 border-b border-white/10 pb-2">
+                        <span className="text-xs font-black uppercase tracking-wider text-emerald-300">
+                          {lang === "es" ? "Colección Oficial de Skins 3D" : "Official 3D Skins"}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShopCategory("skins");
+                            setIsShopOpen(true);
+                          }}
+                          className="text-[11px] font-bold text-amber-300 hover:underline cursor-pointer"
+                        >
+                          {lang === "es" ? "Ver en Tienda →" : "Shop Skins →"}
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        {Object.values(CHARACTER_SKINS).map((skin) => {
+                          const isSkinOwned =
+                            skin.id === "dragon" ? (vipActive || mvpActive || ownedShopItems.includes("skin_dragon")) :
+                            skin.id === "angel" ? (vipActive || mvpActive || ownedShopItems.includes("skin_angel")) :
+                            skin.id === "titan" ? (vipActive || mvpActive || ownedShopItems.includes("skin_titan")) :
+                            skin.id === "poseidon" ? (vipActive || mvpActive || ownedShopItems.includes("skin_poseidon")) :
+                            skin.id === "obsidian" ? (mvpActive || ownedShopItems.includes("skin_obsidian")) :
+                            true;
+                          const isSelected = characterSkin === skin.id;
+                          return (
+                            <button
+                              key={skin.id}
+                              type="button"
+                              onClick={() => {
+                                resumeAudio();
+                                playUiClickSound("tap");
+                                if (isSkinOwned) {
+                                  handleSelectSkin(skin.id);
+                                } else {
+                                  setShopCategory("skins");
+                                  setSelectedProduct(`skin_${skin.id}` as any);
+                                  setPaymentMethod("indefs");
+                                  setPaymentStep("form");
+                                  setIsShopOpen(true);
+                                }
+                              }}
+                              className={`min-h-[58px] p-3 rounded-xl border-2 text-left flex items-center gap-3 transition cursor-pointer ${
+                                isSelected
+                                  ? "voxel-card-selected"
+                                  : isSkinOwned
+                                    ? "voxel-card hover:border-white/30"
+                                    : "voxel-inset opacity-85 hover:border-amber-400/50"
+                              }`}
+                            >
+                              <div
+                                className="w-9 h-9 rounded-lg border border-white/25 shrink-0 flex flex-col overflow-hidden"
+                                style={{ backgroundColor: skin.id === "custom" ? customSkin.shirt : skin.shirt }}
+                              >
+                                <div className="h-4 w-full flex items-center justify-center" style={{ backgroundColor: skin.id === "custom" ? customSkin.skin : skin.skin }}>
+                                  <div className="w-4 h-1 rounded-full" style={{ backgroundColor: skin.id === "custom" ? customSkin.eyes : skin.eyes }} />
+                                </div>
+                              </div>
+                              <div className="min-w-0 flex-1">
+                                <p className="text-xs font-black text-white truncate">
+                                  {lang === "es" ? skin.nameEs : skin.nameEn}
+                                </p>
+                                <p className="text-[10px] font-mono text-zinc-400 uppercase truncate">
+                                  {isSelected
+                                    ? (lang === "es" ? "Equipado" : "Equipped")
+                                    : isSkinOwned
+                                      ? (lang === "es" ? "Disponible" : "Owned")
+                                      : (lang === "es" ? "Desbloquear en Tienda" : "Shop Unlock")}
+                                </p>
+                              </div>
+                              {isSelected ? (
+                                <i className="fas fa-check-circle text-emerald-400 text-sm shrink-0" />
+                              ) : !isSkinOwned ? (
+                                <i className="fas fa-lock text-amber-400 text-xs shrink-0" />
+                              ) : null}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            ) : menuSection === "events" ? (
+              /* SUBMENU: EVENTOS Y EDICIONES */
+              <div className="voxel-enter voxel-panel rounded-2xl p-4 sm:p-6 flex flex-col gap-5">
+                <VoxelSubmenuHeader
+                  breadcrumb={lang === "es" ? "MENÚ PRINCIPAL / EVENTOS" : "MAIN MENU / EVENTS"}
+                  title={lang === "es" ? "Eventos y Ediciones Especiales" : "Events & Special Modes"}
+                  subtitle={lang === "es" ? "Temporadas activas, modos retro clásicos y tributos especiales" : "Seasonal events, classic retro mode & tributes"}
+                  emoji="🎄"
+                  onBack={() => {
+                    playUiClickSound("back");
+                    setMenuSection("home");
+                  }}
+                  backLabel={lang === "es" ? "Menú" : "Menu"}
+                  rightActions={
+                    christmasActive ? <ChristmasCountdownBadge mode="compact" lang={lang} /> : undefined
+                  }
+                />
+
+                {renderSubmenuNavStrip()}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                  <VoxelMenuTile
+                    title={christmasActive ? (lang === "es" ? "Navidad 2026" : "Christmas 2026") : (lang === "es" ? "Colección Invierno 2026" : "Winter 2026 Archive")}
+                    subtitle={
+                      christmasActive
+                        ? (lang === "es" ? "Misiones diarias, regalos y eventos nevados" : "Daily missions, gifts & winter quests")
+                        : `${ownedHolidayItems.length}/${CHRISTMAS_ITEMS_CATALOG.length} ${lang === "es" ? "objetos coleccionados" : "items collected"}`
+                    }
+                    emoji="🎄"
+                    tone="rose"
+                    badgeText={christmasActive ? (lang === "es" ? "EN VIVO" : "LIVE") : `${ownedHolidayItems.length}`}
+                    onClick={() => {
+                      resumeAudio();
+                      playUiClickSound("tap");
+                      setIsChristmasHubOpen(true);
+                    }}
+                  />
+
+                  <VoxelMenuTile
+                    title={lang === "es" ? "Tienda de Caramelo" : "Holiday Candy Shop"}
+                    subtitle={lang === "es" ? "Canjea Monedas de Caramelo por objetos exclusivos" : "Spend Candy Coins on exclusive items"}
+                    emoji="🍬"
+                    tone="amber"
+                    badgeText={`${candyCoins.toLocaleString()}`}
+                    onClick={() => {
+                      resumeAudio();
+                      playUiClickSound("tap");
+                      setIsCandyShopOpen(true);
+                    }}
+                  />
+
+                  <VoxelMenuTile
+                    title="InfDev Mobile 2010"
+                    subtitle={lang === "es" ? "Edición clásica nostálgica con generación retro" : "Nostalgic 2010 classic voxel experience"}
+                    icon="fa-cubes"
+                    tone="amber"
+                    badgeText="2010"
+                    onClick={() => {
+                      playUiClickSound("tap");
+                      handleOpenInfDevMenu();
+                    }}
+                  />
+
+                  <VoxelMenuTile
+                    title={lang === "es" ? "Debug World · Galería" : "Debug World Gallery"}
+                    subtitle={lang === "es" ? `${getDebugWorldLayout().totalBlocks} bloques en entorno aislado de pruebas` : `${getDebugWorldLayout().totalBlocks} blocks showcase world`}
+                    icon="fa-flask"
+                    tone="cyan"
+                    onClick={() => {
+                      resumeAudio();
+                      playUiClickSound("tap");
+                      handleLaunchDebugWorld();
+                    }}
+                  />
+                </div>
+
+                {/* Copito Memorial Tribute Banner */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    resumeAudio();
+                    setIsCopitoModalOpen(true);
+                  }}
+                  className="voxel-card w-full p-3.5 rounded-xl flex items-center justify-between gap-3 hover:border-amber-300/60 transition cursor-pointer"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <img
+                      src="./assets/aistudio/1795556568280_ae4232ab.png"
+                      alt="Copito"
+                      className="w-10 h-10 rounded-full object-contain bg-amber-100/15 border border-amber-200/50 shrink-0"
+                    />
+                    <div className="text-left min-w-0">
+                      <p className="text-xs sm:text-sm font-black text-amber-100 uppercase truncate">
+                        🕯️ {lang === "es" ? "En Memoria de Copito • JuegaGerman" : "In Memory of Copito • JuegaGerman"}
+                      </p>
+                      <p className="text-[11px] text-zinc-400 truncate">
+                        {lang === "es" ? "Homenaje especial interactivo dentro del juego" : "Special interactive in-game memorial"}
+                      </p>
+                    </div>
+                  </div>
+                  <span className="bg-amber-400/20 border border-amber-300/40 text-amber-200 text-[10px] px-2 py-1 rounded font-mono font-black shrink-0">
+                    Q.E.P.D.
+                  </span>
+                </button>
+              </div>
+            ) : (
+              /* SUBMENU: PERFIL Y SEGURIDAD */
+              <div className="voxel-enter voxel-panel rounded-2xl p-4 sm:p-6 flex flex-col gap-5">
+                <VoxelSubmenuHeader
+                  breadcrumb={lang === "es" ? "MENÚ PRINCIPAL / PERFIL" : "MAIN MENU / PROFILE"}
+                  title={lang === "es" ? "Perfil, Cuenta y Cartera" : "Profile, Account & Wallet"}
+                  subtitle={lang === "es" ? "Sesión activa, nivel de explorador, monedas y copias de seguridad" : "Active session, explorer level, currencies & backups"}
+                  icon="fa-id-card"
+                  onBack={() => {
+                    playUiClickSound("back");
+                    setMenuSection("home");
+                  }}
+                  backLabel={lang === "es" ? "Menú" : "Menu"}
+                  rightActions={
+                    <button
+                      type="button"
+                      onClick={handleLogout}
+                      className="voxel-btn-danger px-3.5 py-2 text-xs uppercase tracking-wider flex items-center gap-2"
+                    >
+                      <i className="fas fa-door-open" />
+                      <span>{t.logout}</span>
+                    </button>
+                  }
+                />
+
+                {renderSubmenuNavStrip()}
+
+                {/* Summary Stat Cards */}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="voxel-card rounded-xl p-3.5 flex flex-col gap-1">
+                    <span className="text-[10px] font-mono font-bold uppercase text-zinc-400">
+                      {lang === "es" ? "Jugador Activo" : "Active Player"}
+                    </span>
+                    <span className="text-sm font-black text-emerald-300 truncate">
+                      {currentUser || "Invitado"}
+                    </span>
+                    <span className="text-[11px] font-mono text-zinc-400 uppercase">
+                      {googleUser ? `Google · ${userRole}` : lang === "es" ? "Modo Local / Invitado" : "Local Session"}
+                    </span>
+                  </div>
+
+                  <div className="voxel-card rounded-xl p-3.5 flex flex-col gap-1">
+                    <span className="text-[10px] font-mono font-bold uppercase text-zinc-400">
+                      {lang === "es" ? "Progreso Explorador" : "Explorer Level"}
+                    </span>
+                    <span className="text-sm font-black text-sky-300 tabular-nums">
+                      Nv. {playerProgression.level} · {lang === "es" ? rankInfo.titleEs : rankInfo.titleEn}
+                    </span>
+                    <span className="text-[11px] font-mono text-zinc-400 tabular-nums">
+                      {playerProgression.xp.toLocaleString()} XP
+                    </span>
+                  </div>
+
+                  <div className="voxel-card rounded-xl p-3.5 flex flex-col gap-1">
+                    <span className="text-[10px] font-mono font-bold uppercase text-zinc-400">
+                      {lang === "es" ? "Cartera" : "Wallet"}
+                    </span>
+                    <span className="text-sm font-black text-emerald-300 tabular-nums">
+                      ◈ {indefCoins.toLocaleString()} Indefs
+                    </span>
+                    <span className="text-[11px] font-mono text-rose-300 tabular-nums">
+                      🍬 {candyCoins.toLocaleString()} Coins
+                    </span>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                  <VoxelMenuTile
+                    title={lang === "es" ? "Cuenta Google y Nube" : "Google Account & Cloud"}
+                    subtitle={googleUser ? googleUser.email || "Conectada" : lang === "es" ? "Vincular cuenta para sincronización" : "Sign in to sync across devices"}
+                    icon={googleUser ? "fa-check-circle" : "fa-user-shield"}
+                    tone="indigo"
+                    badgeText={googleUser ? "LINKED" : "LOCAL"}
+                    onClick={() => {
+                      resumeAudio();
+                      playUiClickSound("tap");
+                      setIsAccountModalOpen(true);
+                    }}
+                  />
+
+                  <VoxelMenuTile
+                    title={lang === "es" ? "Progreso y Recompensas" : "Explorer Progression"}
+                    subtitle={lang === "es" ? "Misiones, recompensas por nivel y medallas" : "Level milestones & rewards"}
+                    icon="fa-award"
+                    tone="sky"
+                    badgeText={`Nv.${playerProgression.level}`}
+                    onClick={() => {
+                      resumeAudio();
+                      playUiClickSound("tap");
+                      setIsProgressionModalOpen(true);
+                    }}
+                  />
+
+                  <VoxelMenuTile
+                    title={lang === "es" ? "Copias de Seguridad" : "Backups & Recovery"}
+                    subtitle={lang === "es" ? "IndexedDB, restaurar mundos y exportar todo" : "IndexedDB snapshots & recovery"}
+                    icon="fa-shield-heart"
+                    tone="emerald"
+                    onClick={() => {
+                      resumeAudio();
+                      playUiClickSound("tap");
+                      setIsRecoveryModalOpen(true);
+                    }}
+                  />
+
+                  <VoxelMenuTile
+                    title={lang === "es" ? "Configuración de Seguridad" : "Security & Data Settings"}
+                    subtitle={lang === "es" ? "Ir directo a ajustes de cuenta y respaldos" : "Jump directly to security settings"}
+                    icon="fa-lock"
+                    tone="zinc"
+                    onClick={() => {
+                      resumeAudio();
+                      playUiClickSound("tap");
+                      setSettingsSection("security");
+                      setAppState("settings");
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Subtle Bottom Engine Strip */}
+          <div className={`w-full max-w-[min(70rem,100%)] mx-auto flex items-center justify-between px-1 pt-1 text-white/55 font-mono text-[10px] uppercase tracking-widest shrink-0 ${isCinemaMode ? "pointer-events-none" : "pointer-events-auto"}`}>
+            <span>⚡ INFDEV MOBILE REMAKE · 1.0.2</span>
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="text-rose-400 hover:text-rose-300 uppercase font-bold cursor-pointer bg-transparent border-0 p-1"
+            >
+              <i className="fas fa-door-open mr-1.5" />
+              {t.logout}
+            </button>
+          </div>
+        </div>
 
         {renderLeaderboardModal()}
         {renderFriendsModal()}
@@ -17740,6 +19141,28 @@ const App: React.FC = () => {
 
   const renderSettingsModal = (asOverlay: boolean) => {
     const currentUniqueId = googleUser ? googleUser.uid : (activeSession ? `${activeSession}_guest` : "invitado_local");
+
+    const settingsCategories: Array<{
+      id: typeof settingsSection;
+      icon: string;
+      labelEs: string;
+      labelEn: string;
+      descEs: string;
+      descEn: string;
+    }> = [
+      { id: "graphics", icon: "fa-desktop", labelEs: "Gráficos", labelEn: "Graphics", descEs: "Iluminación, sombras, partículas, cámara y FOV", descEn: "Lighting, shadows, particles, camera & FOV" },
+      { id: "performance", icon: "fa-gauge-high", labelEs: "Rendimiento", labelEn: "Performance", descEs: "60 FPS, auto-calidad, RAM y diagnóstico en vivo", descEn: "FPS, auto-quality, RAM & live diagnostics" },
+      { id: "textures", icon: "fa-palette", labelEs: "Texturas", labelEn: "Textures", descEs: "Perfiles Simplificado, Normal y Vibrant Visual", descEn: "Simplified, Normal & Vibrant Visual profiles" },
+      { id: "chunks", icon: "fa-cubes-stacked", labelEs: "Chunks", labelEn: "Chunks", descEs: "Presets, distancia de visión, simulación y mobs", descEn: "Presets, view distance, simulation & entities" },
+      { id: "audio", icon: "fa-music", labelEs: "Audio", labelEn: "Audio", descEs: "Banda sonora, MP3 y mezclador de 6 canales", descEn: "Soundtrack, custom MP3 & 6-channel mixer" },
+      { id: "controls", icon: "fa-gamepad", labelEs: "Controles", labelEn: "Controls", descEs: "Táctil, escala HUD, giroscopio y mando PS4", descEn: "Touch controls, HUD scale, rotation & gamepad" },
+      { id: "interface", icon: "fa-tv", labelEs: "Interfaz", labelEn: "Interface", descEs: "Modo TV, overscan, escala UI y vista rápida", descEn: "TV mode, overscan, UI scale & quick look" },
+      { id: "language", icon: "fa-globe", labelEs: "Idioma", labelEn: "Language", descEs: "Selecciona el idioma oficial del juego", descEn: "Select the official game language" },
+      { id: "account", icon: "fa-user-shield", labelEs: "Cuenta", labelEn: "Account", descEs: "Sesión Google, códigos de red y jugadores", descEn: "Google session, network codes & active players" },
+      { id: "security", icon: "fa-shield-halved", labelEs: "Seguridad", labelEn: "Security", descEs: "Copias de seguridad, exportación y ruido del mundo", descEn: "Backups, recovery bundle & world noise guards" },
+    ];
+
+    const activeCatMeta = settingsCategories.find((c) => c.id === settingsSection) || settingsCategories[0];
 
     return (
       <div
@@ -17759,1668 +19182,1847 @@ const App: React.FC = () => {
         {/* 3D Rotating Voxel Panorama only in menu mode */}
         {!asOverlay && <MenuPanorama3D showLogo={false} christmasActive={christmasActive} reduceVisualEffects={perfConfig.reduceVisualEffects} />}
 
-        <div className="z-10 bg-zinc-950/96 p-3 sm:p-6 rounded-3xl border border-white/15 shadow-2xl flex flex-col items-center max-w-[min(42rem,calc(100vw-1rem))] w-full max-h-[calc(100dvh-1rem)] my-auto transition-all overflow-hidden">
-          {/* Header */}
-          <div className="flex flex-col items-center justify-center w-full mb-2.5 sm:mb-4 shrink-0">
-            <div className="w-full flex items-center justify-between gap-2">
-              <div className="w-20 hidden sm:block" />
-              <h1 className="text-white text-xl sm:text-3xl font-black minecraft-font uppercase tracking-tight text-center drop-shadow-lg flex items-center gap-2.5">
-                <i className="fas fa-sliders text-emerald-400" />
-                <span>{t.settings}</span>
-              </h1>
+        <div className="z-10 voxel-panel voxel-enter p-3.5 sm:p-6 flex flex-col max-w-[min(68rem,calc(100vw-1rem))] w-full max-h-[calc(100dvh-1rem)] my-auto overflow-hidden">
+          <VoxelSubmenuHeader
+            onBack={() => {
+              resumeAudio();
+              playUiClickSound("back");
+              setAppState(currentWorld ? "playing" : "menu");
+            }}
+            backLabel={currentWorld ? (lang === "es" ? "Volver al Juego" : "Back to Game") : (lang === "es" ? "Volver al Menú" : "Back to Menu")}
+            breadcrumb={`${t.settings} / ${lang === "es" ? activeCatMeta.labelEs : activeCatMeta.labelEn}`}
+            title={t.settings}
+            subtitle={lang === "es" ? activeCatMeta.descEs : activeCatMeta.descEn}
+            icon="fa-sliders"
+            accentTone="emerald"
+            rightActions={
               <button
                 type="button"
                 onClick={() => {
                   resumeAudio();
+                  playUiClickSound("tap");
                   setIsAccountModalOpen(true);
                 }}
-                className="px-2.5 py-1 rounded-full bg-zinc-900 hover:bg-zinc-800 border border-white/15 text-[10px] font-black uppercase tracking-wider text-zinc-100 flex items-center gap-1.5 cursor-pointer transition"
+                className="voxel-btn voxel-btn-sky px-3.5 text-[11px]"
               >
-                <i className="fab fa-google text-emerald-400 text-[10px]" />
+                <i className={`${googleUser ? "fab fa-google" : "fas fa-user-shield"}`} />
                 <span>{lang === "es" ? "Cuenta" : "Account"}</span>
               </button>
-            </div>
-            <span className="text-[10px] text-zinc-400 font-mono mt-0.5 text-center">
-              {lang === "es" ? "Ajusta controles, gráficos, audio, mundo y multijugador" : "Configure controls, graphics, audio, world and multiplayer"}
-            </span>
-          </div>
+            }
+          />
 
-          {/* Section Category Tabs */}
-          <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5 w-full mb-2.5 sm:mb-4 bg-zinc-900/80 p-1 sm:p-1.5 rounded-2xl border border-white/10 shrink-0">
-            {[
-              { id: "game", icon: "fa-gamepad", label: lang === "es" ? "Juego" : "Game" },
-              { id: "graphics", icon: "fa-desktop", label: lang === "es" ? "Gráficos" : "Graphics" },
-              { id: "audio", icon: "fa-music", label: lang === "es" ? "Audio" : "Audio" },
-              { id: "world", icon: "fa-earth-americas", label: lang === "es" ? "Mundo" : "World" },
-              { id: "multiplayer", icon: "fa-users", label: lang === "es" ? "Red" : "Multi" },
-              { id: "diagnostics", icon: "fa-stethoscope", label: lang === "es" ? "Sistema" : "System" },
-            ].map((tab) => {
+          {/* Mobile / Tablet Horizontal Category Selector */}
+          <div className="flex lg:hidden items-center gap-1.5 overflow-x-auto pb-2 mb-3 border-b border-white/10 shrink-0">
+            {settingsCategories.map((tab) => {
               const isActive = settingsSection === tab.id;
               return (
                 <button
                   key={tab.id}
+                  type="button"
                   onClick={() => {
                     resumeAudio();
                     playUiClickSound("tap");
-                    setSettingsSection(tab.id as any);
+                    setSettingsSection(tab.id);
                   }}
-                  className={`min-h-[42px] py-2 px-1 rounded-xl font-bold text-[10px] sm:text-xs transition-all flex flex-col sm:flex-row items-center justify-center gap-1 border cursor-pointer ${
-                    isActive
-                      ? "bg-emerald-600 border-emerald-400 text-white shadow-lg shadow-emerald-500/20 font-black scale-[1.02]"
-                      : "bg-transparent border-transparent text-zinc-400 hover:text-white hover:bg-white/5"
-                  }`}
+                  className={`voxel-tab shrink-0 px-3 text-[11px] ${isActive ? "voxel-tab-active" : ""}`}
                 >
                   <i className={`fas ${tab.icon} text-xs`} />
-                  <span className="truncate">{tab.label}</span>
+                  <span className="whitespace-nowrap">{lang === "es" ? tab.labelEs : tab.labelEn}</span>
                 </button>
               );
             })}
           </div>
 
-          {/* Tab 1: 🎮 JUEGO & CONTROLES */}
-          {settingsSection === "game" && (
-            <div className="flex flex-col w-full gap-4 flex-1 min-h-0 overflow-y-auto pr-1">
-              {/* Apariencia del Personaje (6 Skins 3D) */}
-              <div className="bg-zinc-900/60 p-3.5 rounded-2xl border border-white/5 flex flex-col gap-2">
-                <div className="flex items-center justify-between">
-                  <label className="text-emerald-400 text-[10px] font-bold uppercase tracking-wider flex items-center gap-1.5">
-                    <i className="fas fa-user-astronaut text-xs" />
-                    <span>{lang === "es" ? "Apariencia del Personaje (Skin 3D)" : "Character Skin (3D)"}</span>
-                  </label>
-                  <span className="text-[9px] font-mono text-zinc-400">
-                    {lang === "es" ? "Visible en 3ª/2ª persona y Multijugador" : "Visible in 3rd/2nd view & Multiplayer"}
-                  </span>
-                </div>
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                  {(Object.values(CHARACTER_SKINS)).map((skin) => {
-                    const isSkinOwned =
-                      skin.id === "dragon" ? (vipActive || mvpActive || ownedShopItems.includes("skin_dragon")) :
-                      skin.id === "angel" ? (vipActive || mvpActive || ownedShopItems.includes("skin_angel")) :
-                      skin.id === "titan" ? (vipActive || mvpActive || ownedShopItems.includes("skin_titan")) :
-                      skin.id === "poseidon" ? (vipActive || mvpActive || ownedShopItems.includes("skin_poseidon")) :
-                      skin.id === "obsidian" ? (mvpActive || ownedShopItems.includes("skin_obsidian")) :
-                      true;
-                    const isSelected = characterSkin === skin.id;
-                    return (
+          {/* Main 2-Column Body: Left Sidebar (Desktop) + Active Category Viewport */}
+          <div className="flex flex-1 min-h-0 gap-4 overflow-hidden">
+            <aside className="hidden lg:flex lg:flex-col w-56 shrink-0 gap-1.5 overflow-y-auto pr-1 voxel-inset p-2">
+              {settingsCategories.map((tab) => {
+                const isActive = settingsSection === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => {
+                      resumeAudio();
+                      playUiClickSound("tap");
+                      setSettingsSection(tab.id);
+                    }}
+                    className={`voxel-tab w-full justify-start px-3.5 text-xs ${isActive ? "voxel-tab-active" : ""}`}
+                  >
+                    <i className={`fas ${tab.icon} w-4 text-center text-sm`} />
+                    <span className="truncate">{lang === "es" ? tab.labelEs : tab.labelEn}</span>
+                  </button>
+                );
+              })}
+            </aside>
+
+            <div className="flex-1 min-w-0 min-h-0 overflow-y-auto pr-1 flex flex-col gap-4">
+              {/* 1. GRÁFICOS */}
+              {settingsSection === "graphics" && (
+                <>
+                  <div className="voxel-card p-4 flex flex-col gap-3">
+                    <div className="flex items-center justify-between flex-wrap gap-2">
+                      <span className="text-emerald-300 text-xs font-black uppercase tracking-wider flex items-center gap-2">
+                        <i className="fas fa-sun" />
+                        <span>{lang === "es" ? "Calidad Visual, Sombras y Efectos" : "Visual Quality, Shadows & VFX"}</span>
+                      </span>
+                      <span className="text-[10px] font-mono text-zinc-400">
+                        {lang === "es" ? "Renderizado 3D en tiempo real" : "Real-time 3D rendering"}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
                       <button
-                        key={skin.id}
                         type="button"
                         onClick={() => {
                           resumeAudio();
-                          if (isSkinOwned) {
-                            handleSelectSkin(skin.id);
-                          } else {
-                            setShopCategory("skins");
-                            setSelectedProduct((`skin_${skin.id}`) as any);
-                            setPaymentMethod("indefs");
-                            setPaymentStep("form");
-                            setIsShopOpen(true);
-                          }
+                          playUiClickSound("tap");
+                          const updated = { ...perfConfig, lightingQuality: perfConfig.lightingQuality === "high" ? "low" : ("high" as any) };
+                          setPerfConfig(updated);
+                          localStorage.setItem("minecraft_performance_config", JSON.stringify(updated));
                         }}
-                        className={`p-2 rounded-xl border text-left transition-all flex items-center gap-2.5 active:scale-95 cursor-pointer ${
-                          isSelected
-                            ? "bg-emerald-600/25 border-emerald-400 shadow-md shadow-emerald-500/15"
-                            : isSkinOwned
-                              ? "bg-zinc-950/60 border-white/5 hover:border-white/20"
-                              : "bg-zinc-950/40 border-amber-500/20 hover:border-amber-400/50 opacity-85"
+                        className={`voxel-btn px-3 py-2.5 flex-col gap-0.5 text-center ${
+                          perfConfig.lightingQuality === "high" ? "voxel-btn-amber" : ""
                         }`}
                       >
-                        <div
-                          className="w-8 h-8 rounded-lg shrink-0 border border-white/20 flex flex-col overflow-hidden shadow-inner"
-                          style={{ backgroundColor: skin.id === "custom" ? customSkin.shirt : skin.shirt }}
+                        <span className="text-[11px]">{lang === "es" ? "Iluminación" : "Lighting"}</span>
+                        <span className="text-[10px] font-mono opacity-90">{perfConfig.lightingQuality === "high" ? "ALTA" : "BAJA"}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          resumeAudio();
+                          playUiClickSound("tap");
+                          const updated = { ...perfConfig, effectsQuality: perfConfig.effectsQuality === "high" ? "low" : ("high" as any) };
+                          setPerfConfig(updated);
+                          localStorage.setItem("minecraft_performance_config", JSON.stringify(updated));
+                        }}
+                        className={`voxel-btn px-3 py-2.5 flex-col gap-0.5 text-center ${
+                          perfConfig.effectsQuality === "high" ? "voxel-btn-sky" : ""
+                        }`}
+                      >
+                        <span className="text-[11px]">{lang === "es" ? "Efectos" : "Effects"}</span>
+                        <span className="text-[10px] font-mono opacity-90">{perfConfig.effectsQuality === "high" ? "ALTO" : "BAJO"}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          resumeAudio();
+                          playUiClickSound("tap");
+                          const updated = { ...perfConfig, particlesEnabled: !perfConfig.particlesEnabled };
+                          setPerfConfig(updated);
+                          localStorage.setItem("minecraft_performance_config", JSON.stringify(updated));
+                        }}
+                        className={`voxel-btn px-3 py-2.5 flex-col gap-0.5 text-center ${
+                          perfConfig.particlesEnabled ? "voxel-btn-primary" : ""
+                        }`}
+                      >
+                        <span className="text-[11px]">{lang === "es" ? "Partículas" : "Particles"}</span>
+                        <span className="text-[10px] font-mono opacity-90">{perfConfig.particlesEnabled ? "ON" : "OFF"}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          resumeAudio();
+                          playUiClickSound("tap");
+                          const updated = { ...perfConfig, ambientEffects: !(perfConfig.ambientEffects ?? true) };
+                          setPerfConfig(updated);
+                          localStorage.setItem("minecraft_performance_config", JSON.stringify(updated));
+                        }}
+                        className={`voxel-btn px-3 py-2.5 flex-col gap-0.5 text-center ${
+                          (perfConfig.ambientEffects ?? true) ? "voxel-btn-cyan" : ""
+                        }`}
+                      >
+                        <span className="text-[11px]">{lang === "es" ? "Ambiente 3D" : "Ambient VFX"}</span>
+                        <span className="text-[10px] font-mono opacity-90">{(perfConfig.ambientEffects ?? true) ? "ON" : "OFF"}</span>
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                      <div className="voxel-inset p-3 flex flex-col gap-1.5">
+                        <div className="flex justify-between items-center">
+                          <span className="text-zinc-200 font-bold text-xs">{lang === "es" ? "Sombras 3D" : "3D Shadows"}</span>
+                          <span className="text-amber-300 font-mono font-black text-[10px] uppercase">
+                            {perfConfig.shadowQuality || "low"}
+                          </span>
+                        </div>
+                        <select
+                          value={perfConfig.shadowQuality || "low"}
+                          onChange={(e) => {
+                            const updated: PerformanceConfig = { ...perfConfig, chunkPreset: "custom", shadowQuality: e.target.value as any };
+                            setPerfConfig(updated);
+                            localStorage.setItem("minecraft_performance_config", JSON.stringify(updated));
+                          }}
+                          className="w-full min-h-[42px] bg-zinc-950 border-2 border-white/10 px-3 py-1.5 text-xs text-white font-bold focus:outline-none focus:border-emerald-400"
                         >
-                          <div className="h-3.5 w-full flex items-center justify-center" style={{ backgroundColor: skin.id === "custom" ? customSkin.skin : skin.skin }}>
-                            <div className="w-4 h-1 rounded-full" style={{ backgroundColor: skin.id === "custom" ? customSkin.eyes : skin.eyes }} />
-                          </div>
-                          <div className="flex-1 w-full flex items-center justify-center">
-                            <span className="w-2 h-2 rounded-full" style={{ backgroundColor: skin.id === "custom" ? customSkin.accent : skin.badgeColor }} />
-                          </div>
-                        </div>
-                        <div className="flex flex-col min-w-0 flex-1">
-                          <span className={`text-[10px] font-bold truncate ${isSelected ? "text-white" : "text-zinc-300"}`}>
-                            {lang === "es" ? skin.nameEs : skin.nameEn}
-                          </span>
-                          <span className="text-[8px] font-mono uppercase text-zinc-400 truncate">
-                            {!isSkinOwned
-                              ? (lang === "es" ? "Disponible (Tienda)" : "Available (Shop)")
-                              : isSelected
-                                ? (lang === "es" ? "Equipado" : "Equipped")
-                                : (lang === "es" ? "Comprado" : "Owned")}
-                          </span>
-                        </div>
-                        {isSelected ? (
-                          <i className="fas fa-check-circle text-emerald-400 text-xs shrink-0" />
-                        ) : !isSkinOwned ? (
-                          <i className="fas fa-lock text-amber-400 text-xs shrink-0" />
-                        ) : null}
-                      </button>
-                    );
-                  })}
-                </div>
+                          <option value="off">{lang === "es" ? "Desactivadas" : "Off"}</option>
+                          <option value="low">{lang === "es" ? "Bajas" : "Low"}</option>
+                          <option value="medium">{lang === "es" ? "Medias" : "Medium"}</option>
+                          <option value="high">{lang === "es" ? "Altas" : "High"}</option>
+                        </select>
+                      </div>
 
-                {/* Modo Mono (Animación Especial) */}
-                <div className="mt-2 pt-2.5 border-t border-white/10 flex items-center justify-between gap-2">
-                  <div className="flex flex-col">
-                    <span className="text-xs font-bold text-amber-300 flex items-center gap-1.5">
-                      <span>🐒</span>
-                      <span>{lang === "es" ? "Modo Mono (Animación Especial)" : "Monkey Mode (Special Animation)"}</span>
-                    </span>
-                    <span className="text-[9.5px] text-zinc-400">
-                      {lang === "es"
-                        ? "Caminata agachada con nudillos, saltos ágiles e idle rascándose (Tecla M)"
-                        : "Knuckle-walk stance, agile hops & head-scratch idle (Key M)"}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      resumeAudio();
-                      handleToggleMonkeyMode();
-                    }}
-                    className={`min-h-[38px] px-3.5 py-1.5 rounded-xl font-mono font-black text-[10px] border transition shrink-0 cursor-pointer ${
-                      customSkin.monkeyMode
-                        ? "bg-amber-500 border-amber-300 text-zinc-950 shadow-md"
-                        : "bg-zinc-950/70 border-white/10 text-zinc-300 hover:text-white"
-                    }`}
-                  >
-                    {customSkin.monkeyMode ? "ACTIVADO" : "OFF"}
-                  </button>
-                </div>
-              </div>
-
-              {/* Idioma */}
-              <div className="bg-zinc-900/60 p-3.5 rounded-2xl border border-white/5 flex flex-col gap-2">
-                <label className="text-emerald-400 text-[10px] font-bold uppercase tracking-wider flex items-center gap-1.5">
-                  <i className="fas fa-globe text-xs" />
-                  <span>{t.language}</span>
-                </label>
-                <div className="grid grid-cols-5 gap-1.5">
-                  {(["es", "en", "fr", "pt", "de"] as Language[]).map((lcode) => {
-                    const labelMap: Record<Language, string> = {
-                      es: "Español",
-                      en: "English",
-                      fr: "Français",
-                      pt: "Português",
-                      de: "Deutsch",
-                    };
-                    return (
-                      <button
-                        key={lcode}
-                        onClick={() => {
-                          resumeAudio();
-                          setLang(lcode);
-                        }}
-                        className={`text-[9px] sm:text-[10px] py-2 rounded-xl font-bold border transition-all uppercase truncate px-1 ${
-                          lang === lcode
-                            ? "bg-emerald-500 border-transparent text-white shadow-md font-extrabold"
-                            : "bg-zinc-850 border-white/5 text-zinc-400 hover:text-white"
-                        }`}
-                      >
-                        {labelMap[lcode]}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Perspectiva de Cámara */}
-              <div className="bg-zinc-900/60 p-3.5 rounded-2xl border border-white/5 flex flex-col gap-2">
-                <label className="text-emerald-400 text-[10px] font-bold uppercase tracking-wider flex items-center gap-1.5">
-                  <i className="fas fa-video text-xs" />
-                  <span>{t.camera_view}</span>
-                </label>
-                <div className="grid grid-cols-3 gap-2">
-                  <button
-                    onClick={() => setPerspective("first")}
-                    className={`text-[10px] sm:text-xs py-2.5 rounded-xl font-bold border transition-all uppercase ${
-                      perspective === "first"
-                        ? "bg-emerald-500 border-transparent text-white shadow-md"
-                        : "bg-zinc-850 border-white/5 text-zinc-400 hover:text-white"
-                    }`}
-                  >
-                    {t.first_person}
-                  </button>
-                  <button
-                    onClick={() => setPerspective("second")}
-                    className={`text-[10px] sm:text-xs py-2.5 rounded-xl font-bold border transition-all uppercase ${
-                      perspective === "second"
-                        ? "bg-emerald-500 border-transparent text-white shadow-md"
-                        : "bg-zinc-850 border-white/5 text-zinc-400 hover:text-white"
-                    }`}
-                  >
-                    {t.second_person}
-                  </button>
-                  <button
-                    onClick={() => setPerspective("third")}
-                    className={`text-[10px] sm:text-xs py-2.5 rounded-xl font-bold border transition-all uppercase ${
-                      perspective === "third"
-                        ? "bg-emerald-500 border-transparent text-white shadow-md"
-                        : "bg-zinc-850 border-white/5 text-zinc-400 hover:text-white"
-                    }`}
-                  >
-                    {t.third_person}
-                  </button>
-                </div>
-              </div>
-
-              {/* FOV (Campo de Visión) */}
-              <div className="bg-zinc-900/60 p-3.5 rounded-2xl border border-white/5 flex flex-col gap-2">
-                <div className="flex justify-between items-center">
-                  <label className="text-emerald-400 text-[10px] font-bold uppercase tracking-wider flex items-center gap-1.5">
-                    <i className="fas fa-eye text-xs" />
-                    <span>{t.fov} (Campo de Visión)</span>
-                  </label>
-                  <span className="text-white font-mono font-black text-xs bg-zinc-800 px-2 py-0.5 rounded-lg border border-white/10">
-                    {fov}° {fov >= 110 ? "🔥" : ""}
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min="50"
-                  max="120"
-                  value={fov}
-                  onChange={(e) => setFov(parseInt(e.target.value))}
-                  className="w-full accent-emerald-400 h-2 bg-zinc-800 rounded-lg appearance-none cursor-pointer mt-1"
-                />
-              </div>
-
-              {/* Controles en Pantalla */}
-              <div className="bg-zinc-900/60 p-3.5 rounded-2xl border border-white/5 flex flex-col gap-2">
-                <label className="text-emerald-400 text-[10px] font-bold uppercase tracking-wider flex items-center gap-1.5">
-                  <i className="fas fa-hand-pointer text-xs" />
-                  <span>{lang === "es" ? "Controles Táctiles en Pantalla" : "Touchscreen Controls"}</span>
-                </label>
-                <div className="grid grid-cols-3 gap-2">
-                  {(["auto", "yes", "no"] as const).map((mode) => {
-                    const isActive = touchControlsMode === mode;
-                    const modeText = 
-                      mode === "auto" 
-                        ? (lang === "es" ? "Automático" : "Auto")
-                        : mode === "yes" 
-                          ? (lang === "es" ? "Siempre Activo" : "Always On")
-                          : (lang === "es" ? "Oculto" : "Hidden");
-
-                    return (
-                      <button
-                        key={mode}
-                        onClick={() => {
-                          resumeAudio();
-                          setTouchControlsMode(mode);
-                        }}
-                        className={`text-[10px] sm:text-xs py-2 rounded-xl font-bold border transition-all ${
-                          isActive
-                            ? "bg-emerald-500 border-transparent text-white shadow-md font-extrabold"
-                            : "bg-zinc-850 border-white/5 text-zinc-400 hover:text-white"
-                        }`}
-                      >
-                        {modeText}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Rotación Automática en Teléfonos (Web) */}
-              <div className="bg-zinc-900/60 p-3.5 rounded-2xl border border-white/5 flex flex-col gap-2">
-                <div className="flex items-center justify-between">
-                  <label className="text-emerald-400 text-[10px] font-bold uppercase tracking-wider flex items-center gap-1.5">
-                    <i className="fas fa-rotate text-xs" />
-                    <span>{lang === "es" ? "Rotación en Teléfonos (Web)" : "Mobile Web Auto-Rotation"}</span>
-                  </label>
-                  <span className="text-[10px] font-mono text-zinc-400">
-                    {isPortrait ? (lang === "es" ? "Vertical" : "Portrait") : (lang === "es" ? "Horizontal" : "Landscape")}
-                  </span>
-                </div>
-                <div className="grid grid-cols-3 gap-2">
-                  {([
-                    { mode: "auto", labelEs: "Automática", labelEn: "Auto" },
-                    { mode: "landscape", labelEs: "Horizontal", labelEn: "Landscape" },
-                    { mode: "portrait", labelEs: "Vertical", labelEn: "Portrait" },
-                  ] as const).map((item) => {
-                    const isActive = webAutoRotateMode === item.mode;
-                    return (
-                      <button
-                        key={item.mode}
-                        onClick={() => {
-                          resumeAudio();
-                          applyMobileRotationSelection(item.mode, item.mode !== "auto");
-                        }}
-                        className={`text-[10px] sm:text-xs py-2 rounded-xl font-bold border transition-all ${
-                          isActive
-                            ? "bg-emerald-500 border-transparent text-white shadow-md font-extrabold"
-                            : "bg-zinc-850 border-white/5 text-zinc-400 hover:text-white"
-                        }`}
-                      >
-                        {lang === "es" ? item.labelEs : item.labelEn}
-                      </button>
-                    );
-                  })}
-                </div>
-                {sensorStatus === "needs_permission" && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      resumeAudio();
-                      applyMobileRotationSelection("auto", false);
-                    }}
-                    className="w-full py-1.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-[10px] font-bold uppercase tracking-wider transition"
-                  >
-                    {lang === "es" ? "Activar Sensor de Giro en iPhone/Web" : "Enable Gyroscope Sensor"}
-                  </button>
-                )}
-              </div>
-
-              {/* Soporte para PS4 (DualShock 4) */}
-              <div className="bg-zinc-900/60 p-3.5 rounded-2xl border border-indigo-500/25 flex flex-col gap-3">
-                <div className="flex items-center justify-between gap-2">
-                  <label className="text-indigo-300 text-[10px] font-bold uppercase tracking-wider flex items-center gap-1.5">
-                    <i className="fab fa-playstation text-sm text-sky-400" />
-                    <span>{lang === "es" ? "Soporte PS4 / DualShock 4" : "PS4 / DualShock 4 Support"}</span>
-                  </label>
-                  <span
-                    className={`text-[9px] font-mono font-black px-2 py-0.5 rounded-full border ${
-                      gamepadInfo.connected
-                        ? "bg-emerald-500/20 border-emerald-400/50 text-emerald-300"
-                        : "bg-zinc-800 border-white/10 text-zinc-400"
-                    }`}
-                  >
-                    {gamepadInfo.connected
-                      ? (gamepadInfo.isPlayStation ? "DualShock PS4 ✓" : "Gamepad ✓")
-                      : (lang === "es" ? "Esperando mando..." : "Waiting...")}
-                  </span>
-                </div>
-
-                {/* Sensibilidad Stick Derecho PS4 */}
-                <div className="flex flex-col gap-1">
-                  <div className="flex justify-between items-center text-[10px]">
-                    <span className="text-zinc-300 font-bold">
-                      {lang === "es" ? "Sensibilidad Cámara (Stick R3)" : "Right Stick Sensitivity"}
-                    </span>
-                    <span className="text-white font-mono font-black bg-zinc-800 px-2 py-0.5 rounded-lg border border-white/10">
-                      {gamepadSensitivity.toFixed(1)}x
-                    </span>
-                  </div>
-                  <input
-                    type="range"
-                    min="0.4"
-                    max="2.4"
-                    step="0.1"
-                    value={gamepadSensitivity}
-                    onChange={(e) => {
-                      const val = parseFloat(e.target.value);
-                      setGamepadSensitivity(val);
-                      try {
-                        localStorage.setItem("minecraft_gamepad_sens", String(val));
-                      } catch {}
-                    }}
-                    className="w-full accent-sky-400 h-2 bg-zinc-800 rounded-lg appearance-none cursor-pointer"
-                  />
-                </div>
-
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      resumeAudio();
-                      const next = !gamepadInvertY;
-                      setGamepadInvertY(next);
-                      try {
-                        localStorage.setItem("minecraft_gamepad_invert_y", String(next));
-                      } catch {}
-                    }}
-                    className={`py-2 px-2.5 rounded-xl text-[10px] font-bold border transition flex items-center justify-center gap-1.5 ${
-                      gamepadInvertY
-                        ? "bg-sky-600/35 border-sky-400 text-sky-200"
-                        : "bg-zinc-950/60 border-white/10 text-zinc-300 hover:text-white"
-                    }`}
-                  >
-                    <i className="fas fa-arrows-up-down" />
-                    <span>{lang === "es" ? `Invertir Eje Y: ${gamepadInvertY ? "SÍ" : "NO"}` : `Invert Y: ${gamepadInvertY ? "ON" : "OFF"}`}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      resumeAudio();
-                      setSettingsSection("graphics");
-                    }}
-                    className="py-2 px-2.5 rounded-xl text-[10px] font-bold border border-emerald-500/40 bg-emerald-600/20 hover:bg-emerald-600/35 text-emerald-200 transition flex items-center justify-center gap-1.5"
-                  >
-                    <i className="fas fa-tv" />
-                    <span>{lang === "es" ? "Ajustar Tamaño TV →" : "Adjust TV Size →"}</span>
-                  </button>
-                </div>
-
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 text-[9px] font-mono text-zinc-300 bg-zinc-950/70 p-2.5 rounded-xl border border-white/5">
-                  <div><span className="text-sky-300 font-black">L3 Stick</span> {lang === "es" ? "Mover" : "Move"}</div>
-                  <div><span className="text-sky-300 font-black">R3 Stick</span> {lang === "es" ? "Cámara" : "Look"}</div>
-                  <div><span className="text-emerald-300 font-black">✕</span> {lang === "es" ? "Saltar / Aceptar" : "Jump / OK"}</div>
-                  <div><span className="text-rose-300 font-black">R2</span> {lang === "es" ? "Romper / Atacar" : "Break / Hit"}</div>
-                  <div><span className="text-emerald-300 font-black">L2</span> {lang === "es" ? "Poner / Abrir" : "Place / Use"}</div>
-                  <div><span className="text-amber-300 font-black">L1 / R1</span> {lang === "es" ? "Cambiar Bloque" : "Hotbar"}</div>
-                  <div><span className="text-pink-300 font-black">△</span> {lang === "es" ? "Inventario" : "Inventory"}</div>
-                  <div><span className="text-violet-300 font-black">□</span> {lang === "es" ? "Brocha / Comer" : "Brush / Eat"}</div>
-                  <div><span className="text-amber-300 font-black">Options</span> {lang === "es" ? "Pausa" : "Pause"}</div>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* Tab 2: 🖼️ GRÁFICOS & RENDIMIENTO */}
-          {settingsSection === "graphics" && (
-            <div className="flex flex-col w-full gap-4 flex-1 min-h-0 overflow-y-auto pr-1">
-              {/* Tamaño de Televisión y Área Segura (Overscan TV / PS4) */}
-              <div className="bg-zinc-900/70 p-3.5 rounded-2xl border border-emerald-500/30 flex flex-col gap-3">
-                <div className="flex items-center justify-between gap-2">
-                  <label className="text-emerald-400 text-[10px] font-bold uppercase tracking-wider flex items-center gap-1.5">
-                    <i className="fas fa-tv text-xs" />
-                    <span>{lang === "es" ? "Tamaño de Televisión y Área Segura" : "TV Display Size & Safe Area"}</span>
-                  </label>
-                  <span className="text-[9px] font-mono text-zinc-300 bg-zinc-800 px-2 py-0.5 rounded-lg border border-white/10">
-                    {screenSize.width}×{screenSize.height} {isTvModeActive ? "• TV" : ""}
-                  </span>
-                </div>
-
-                {/* Modo Pantalla / TV */}
-                <div className="grid grid-cols-3 gap-2">
-                  {([
-                    { id: "auto", es: "Automático", en: "Auto" },
-                    { id: "tv", es: "Modo TV", en: "TV Mode" },
-                    { id: "standard", es: "Estándar", en: "Standard" },
-                  ] as const).map((opt) => (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      onClick={() => {
-                        resumeAudio();
-                        setTvDisplayMode(opt.id);
-                        try {
-                          localStorage.setItem("minecraft_tv_mode", opt.id);
-                        } catch {}
-                        triggerTvBorderGuide();
-                      }}
-                      className={`py-2 px-2 rounded-xl text-[10px] font-bold border transition ${
-                        tvDisplayMode === opt.id
-                          ? "bg-emerald-500 border-transparent text-white shadow-md font-extrabold"
-                          : "bg-zinc-950/60 border-white/10 text-zinc-400 hover:text-white"
-                      }`}
-                    >
-                      {lang === "es" ? opt.es : opt.en}
-                    </button>
-                  ))}
-                </div>
-
-                {/* Ajuste de Tamaño / Márgenes del Televisor (Overscan 85% - 100%) */}
-                <div className="flex flex-col gap-1.5">
-                  <div className="flex justify-between items-center text-[10px]">
-                    <span className="text-zinc-300 font-bold">
-                      {lang === "es" ? "Ajuste de Bordes del Televisor (Overscan)" : "TV Screen Border Fit (Overscan)"}
-                    </span>
-                    <span className="text-emerald-300 font-mono font-black bg-zinc-800 px-2 py-0.5 rounded-lg border border-white/10">
-                      {effectiveTvOverscan}%{tvOverscanCustom === null ? " (Auto)" : ""}
-                    </span>
-                  </div>
-                  <input
-                    type="range"
-                    min="85"
-                    max="100"
-                    step="1"
-                    value={effectiveTvOverscan}
-                    onChange={(e) => {
-                      const val = parseInt(e.target.value, 10);
-                      setTvOverscanCustom(val);
-                      try {
-                        localStorage.setItem("minecraft_tv_overscan", String(val));
-                      } catch {}
-                      triggerTvBorderGuide();
-                    }}
-                    className="w-full accent-emerald-400 h-2 bg-zinc-800 rounded-lg appearance-none cursor-pointer"
-                  />
-                  <div className="grid grid-cols-5 gap-1.5 mt-0.5">
-                    {[
-                      { val: null as number | null, label: "Auto" },
-                      { val: 100, label: "100%" },
-                      { val: 96, label: "96% TV" },
-                      { val: 92, label: "92% TV" },
-                      { val: 88, label: "88%" },
-                    ].map((preset) => {
-                      const isSel = preset.val === null ? tvOverscanCustom === null : tvOverscanCustom === preset.val;
-                      return (
+                      <div className="voxel-inset p-3 flex flex-col justify-between gap-2">
+                        <span className="text-zinc-200 font-bold text-xs">
+                          {lang === "es" ? "Efectos de Panorámica 3D" : "3D Panorama Effects"}
+                        </span>
                         <button
-                          key={preset.label}
                           type="button"
                           onClick={() => {
                             resumeAudio();
-                            setTvOverscanCustom(preset.val);
-                            try {
-                              if (preset.val === null) localStorage.removeItem("minecraft_tv_overscan");
-                              else localStorage.setItem("minecraft_tv_overscan", String(preset.val));
-                            } catch {}
-                            triggerTvBorderGuide();
+                            playUiClickSound("tap");
+                            const updated = { ...perfConfig, reduceVisualEffects: !perfConfig.reduceVisualEffects };
+                            setPerfConfig(updated);
+                            localStorage.setItem("minecraft_performance_config", JSON.stringify(updated));
                           }}
-                          className={`py-1 rounded-lg text-[9px] font-bold border transition ${
-                            isSel
-                              ? "bg-emerald-600/40 border-emerald-400 text-white"
-                              : "bg-zinc-950/60 border-white/10 text-zinc-400 hover:text-white"
+                          className={`voxel-btn w-full px-3 text-xs ${
+                            perfConfig.reduceVisualEffects ? "voxel-btn-primary" : ""
                           }`}
                         >
-                          {preset.label}
+                          {perfConfig.reduceVisualEffects
+                            ? (lang === "es" ? "Reducido (Ligero)" : "Reduced (Light)")
+                            : (lang === "es" ? "Completo (Nieve / Luces)" : "Full (Snow / Lights)")}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Camera & FOV */}
+                  <div className="voxel-card p-4 flex flex-col gap-3">
+                    <span className="text-emerald-300 text-xs font-black uppercase tracking-wider flex items-center gap-2">
+                      <i className="fas fa-video" />
+                      <span>{lang === "es" ? "Cámara y Campo de Visión (FOV)" : "Camera & Field of View"}</span>
+                    </span>
+
+                    <div className="grid grid-cols-3 gap-2">
+                      {([
+                        { id: "first" as const, label: t.first_person },
+                        { id: "second" as const, label: t.second_person },
+                        { id: "third" as const, label: t.third_person },
+                      ]).map((cam) => (
+                        <button
+                          key={cam.id}
+                          type="button"
+                          onClick={() => {
+                            resumeAudio();
+                            playUiClickSound("tap");
+                            setPerspective(cam.id);
+                          }}
+                          className={`voxel-btn px-2 text-xs ${perspective === cam.id ? "voxel-btn-primary" : ""}`}
+                        >
+                          {cam.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="voxel-inset p-3 flex flex-col gap-2">
+                      <div className="flex justify-between items-center">
+                        <span className="text-zinc-200 font-bold text-xs">{t.fov}</span>
+                        <span className="text-white font-mono font-black text-xs bg-zinc-900 px-2.5 py-1 border border-white/10">
+                          {fov}° {fov >= 110 ? "🔥" : ""}
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min="50"
+                        max="120"
+                        value={fov}
+                        onChange={(e) => setFov(parseInt(e.target.value, 10))}
+                        className="w-full accent-emerald-400 h-2 bg-zinc-800 cursor-pointer"
+                      />
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        resumeAudio();
+                        try {
+                          if (!document.fullscreenElement) {
+                            document.documentElement.requestFullscreen?.().catch(() => {});
+                          } else {
+                            document.exitFullscreen?.().catch(() => {});
+                          }
+                        } catch {}
+                      }}
+                      className="voxel-btn w-full px-4 text-xs"
+                    >
+                      <i className={`fas ${isFullscreen ? "fa-compress" : "fa-expand"} text-emerald-400`} />
+                      <span>
+                        {isFullscreen
+                          ? (lang === "es" ? "Salir de Pantalla Completa" : "Exit Fullscreen")
+                          : (lang === "es" ? "Activar Pantalla Completa" : "Enable Fullscreen Mode")}
+                      </span>
+                    </button>
+                  </div>
+                </>
+              )}
+
+              {/* 2. RENDIMIENTO Y DIAGNÓSTICO */}
+              {settingsSection === "performance" && (
+                <>
+                  <div className="voxel-card p-4 flex flex-col gap-3">
+                    <span className="text-amber-300 text-xs font-black uppercase tracking-wider flex items-center gap-2">
+                      <i className="fas fa-bolt" />
+                      <span>{lang === "es" ? "Optimización de 60 FPS y Memoria" : "60 FPS & Memory Optimization"}</span>
+                    </span>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div className="voxel-inset p-3.5 flex items-center justify-between gap-3">
+                        <div className="flex flex-col min-w-0">
+                          <span className="text-white font-bold text-xs">{t.ultra_optimization}</span>
+                          <span className="text-[10px] text-zinc-400 leading-snug mt-0.5">
+                            {lang === "es" ? "Acelera renderizado para dispositivos móviles" : "Fast rendering for mobile devices"}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            resumeAudio();
+                            playUiClickSound("tap");
+                            setUltraOptimization(!ultraOptimization);
+                          }}
+                          className={`voxel-btn px-3.5 shrink-0 text-xs ${ultraOptimization ? "voxel-btn-primary" : ""}`}
+                        >
+                          {ultraOptimization ? "ON" : "OFF"}
+                        </button>
+                      </div>
+
+                      <div className="voxel-inset p-3.5 flex items-center justify-between gap-3">
+                        <div className="flex flex-col min-w-0">
+                          <span className="text-white font-bold text-xs">
+                            {lang === "es" ? "Auto-Calidad Adaptativa" : "Adaptive Auto-Quality"}
+                          </span>
+                          <span className="text-[10px] text-zinc-400 leading-snug mt-0.5">
+                            {lang === "es" ? "Ajusta DPR y efectos entre 30 y 60 FPS" : "Balances DPR and effects (30–60 FPS)"}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            resumeAudio();
+                            playUiClickSound("tap");
+                            const updated = { ...perfConfig, autoQuality: !(perfConfig.autoQuality ?? true) };
+                            setPerfConfig(updated);
+                            localStorage.setItem("minecraft_performance_config", JSON.stringify(updated));
+                          }}
+                          className={`voxel-btn px-3.5 shrink-0 text-xs ${(perfConfig.autoQuality ?? true) ? "voxel-btn-cyan" : ""}`}
+                        >
+                          {(perfConfig.autoQuality ?? true) ? "ACTIVA" : "MANUAL"}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* RAM & FPS Telemetry */}
+                  <div className="voxel-card p-4 flex flex-col gap-3">
+                    <div className="flex items-center justify-between flex-wrap gap-2">
+                      <span className="text-cyan-300 text-xs font-black uppercase tracking-wider flex items-center gap-2">
+                        <i className="fas fa-microchip" />
+                        <span>{lang === "es" ? "Telemetría y Caché de RAM" : "Telemetry & RAM Cache"}</span>
+                      </span>
+                      <span className="text-[10px] font-mono text-zinc-400 bg-zinc-950 px-2.5 py-1 border border-white/10">
+                        {ultraOptimization ? "Cap: 64 Chunks (Eco 4GB)" : "Cap: 108 Chunks"}
+                      </span>
+                    </div>
+                    {perfTelemetry ? (
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center font-mono">
+                        <div className="voxel-inset p-3">
+                          <div className="text-[10px] text-zinc-400">FPS</div>
+                          <div className="text-base font-black text-emerald-300">{perfTelemetry.fps}</div>
+                        </div>
+                        <div className="voxel-inset p-3">
+                          <div className="text-[10px] text-zinc-400">PERFIL</div>
+                          <div className="text-base font-black text-cyan-300 uppercase">{perfTelemetry.tier}</div>
+                        </div>
+                        <div className="voxel-inset p-3">
+                          <div className="text-[10px] text-zinc-400">CHUNKS</div>
+                          <div className="text-base font-black text-white">{perfTelemetry.activeChunks}/{perfTelemetry.cachedChunks}</div>
+                        </div>
+                        <div className="voxel-inset p-3">
+                          <div className="text-[10px] text-zinc-400">RAM</div>
+                          <div className="text-base font-black text-amber-300">
+                            {perfTelemetry.heapMb !== null ? `${perfTelemetry.heapMb}MB` : perfTelemetry.tier.toUpperCase()}
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      <p className="text-xs font-mono text-zinc-400 voxel-inset p-3">
+                        {lang === "es"
+                          ? "Entra a un mundo para medir FPS, DPR adaptativo y limpieza automática de chunks."
+                          : "Enter a world to view live FPS, adaptive DPR, and LRU chunk trimming."}
+                      </p>
+                    )}
+                  </div>
+
+                  {/* Live System Diagnostics */}
+                  <div className="voxel-card p-4 flex flex-col gap-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-xs font-black uppercase tracking-wider text-emerald-300 flex items-center gap-2">
+                          <i className="fas fa-heart-pulse" />
+                          <span>{lang === "es" ? "Diagnóstico en Vivo del Sistema" : "Live System Diagnostics"}</span>
+                        </h3>
+                        <p className="text-[10px] font-mono text-zinc-400 mt-0.5">
+                          {diagnosticsSnapshot?.checkedAt
+                            ? `${lang === "es" ? "Última medición:" : "Last checked:"} ${new Date(diagnosticsSnapshot.checkedAt).toLocaleTimeString()}${diagnosticsSnapshot.latencyMs !== null ? ` · ${diagnosticsSnapshot.latencyMs}ms` : ""}`
+                            : lang === "es" ? "Comprobando servicios..." : "Checking services..."}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={diagnosticsLoading}
+                          onClick={() => {
+                            playUiClickSound("tap");
+                            void runSystemDiagnostics();
+                          }}
+                          className="voxel-btn voxel-btn-primary px-3 text-xs"
+                        >
+                          <i className={`fas ${diagnosticsLoading ? "fa-spinner fa-spin" : "fa-rotate"}`} />
+                          <span>{lang === "es" ? "Actualizar" : "Refresh"}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            playUiClickSound("confirm");
+                            setMcpPairEpoch((n) => n + 1);
+                            setTimeout(() => void runSystemDiagnostics(), 450);
+                          }}
+                          className="voxel-btn voxel-btn-sky px-3 text-xs"
+                        >
+                          <i className="fas fa-plug" />
+                          <span>{lang === "es" ? "Reconectar MCP" : "Reconnect MCP"}</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <div className="voxel-inset p-3 flex flex-col gap-1">
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-black text-white flex items-center gap-1.5">
+                            <i className="fas fa-server text-sky-400" /> Render / HTTP
+                          </span>
+                          <span className={`text-[10px] font-mono font-black px-2 py-0.5 ${diagnosticsSnapshot?.renderOk ? "bg-emerald-500/20 text-emerald-300" : "bg-rose-500/20 text-rose-300"}`}>
+                            {diagnosticsSnapshot?.renderOk ? "OK" : "OFFLINE"}
+                          </span>
+                        </div>
+                        <p className="text-[10px] font-mono text-zinc-400 truncate">
+                          Host: {diagnosticsSnapshot?.renderHost || (typeof window !== "undefined" ? window.location.host : "localhost:3000")}
+                          {diagnosticsSnapshot?.latencyMs !== null && diagnosticsSnapshot?.latencyMs !== undefined ? ` · ${diagnosticsSnapshot.latencyMs} ms` : ""}
+                        </p>
+                      </div>
+
+                      <div className="voxel-inset p-3 flex flex-col gap-1">
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-black text-white flex items-center gap-1.5">
+                            <i className="fas fa-fire text-amber-400" /> Firebase
+                          </span>
+                          <span className={`text-[10px] font-mono font-black px-2 py-0.5 ${diagnosticsSnapshot?.firebaseAuthOk ? (diagnosticsSnapshot?.firestorePaused ? "bg-amber-500/20 text-amber-300" : "bg-emerald-500/20 text-emerald-300") : "bg-zinc-800 text-zinc-400"}`}>
+                            {diagnosticsSnapshot?.firebaseAuthOk ? (diagnosticsSnapshot?.firestorePaused ? "QUOTA PAUSED" : "CONECTADO") : "INVITADO"}
+                          </span>
+                        </div>
+                        <p className="text-[10px] font-mono text-zinc-400 truncate">
+                          {diagnosticsSnapshot?.firebaseAuthOk
+                            ? "Auth activo · Cuenta vinculada"
+                            : lang === "es" ? "Sin sesión Google/Firebase Auth activa" : "No active Firebase Auth user"}
+                        </p>
+                      </div>
+
+                      <div className="voxel-inset p-3 flex flex-col gap-1">
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-black text-white flex items-center gap-1.5">
+                            <i className="fas fa-user-shield text-indigo-400" /> {lang === "es" ? "Sesión" : "Session"}
+                          </span>
+                          <span className={`text-[10px] font-mono font-black px-2 py-0.5 ${diagnosticsSnapshot?.sessionDiagnostics?.hasToken ? "bg-emerald-500/20 text-emerald-300" : "bg-amber-500/20 text-amber-300"}`}>
+                            {diagnosticsSnapshot?.sessionDiagnostics?.hasToken ? "ACTIVA" : "LOCAL"}
+                          </span>
+                        </div>
+                        <p className="text-[10px] font-mono text-zinc-400 truncate">
+                          Usuario: {currentUser || "Invitado"} · Pairing: {diagnosticsSnapshot?.sessionDiagnostics?.pairingCodeConfigured ? "OK" : "Pendiente"}
+                        </p>
+                      </div>
+
+                      <div className="voxel-inset p-3 flex flex-col gap-1">
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-black text-white flex items-center gap-1.5">
+                            <i className="fas fa-globe text-emerald-400" /> {lang === "es" ? "Mundo" : "World"}
+                          </span>
+                          <span className={`text-[10px] font-mono font-black px-2 py-0.5 ${currentWorld ? "bg-emerald-500/20 text-emerald-300" : "bg-zinc-800 text-zinc-400"}`}>
+                            {currentWorld ? (currentWorld.worldType === "debug" ? "DEBUG" : currentWorld.gameMode.toUpperCase()) : "MENÚ"}
+                          </span>
+                        </div>
+                        <p className="text-[10px] font-mono text-zinc-400 truncate">
+                          {currentWorld
+                            ? `${currentWorld.name} · Dim: ${dimension} · ${activePlayers.length + 1} jug.`
+                            : lang === "es" ? "Ningún mundo activo cargado" : "No active world loaded"}
+                        </p>
+                      </div>
+
+                      <div className="voxel-inset p-3 flex flex-col gap-1">
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-black text-white flex items-center gap-1.5">
+                            <i className="fas fa-diagram-project text-purple-400" /> MCP / OAuth
+                          </span>
+                          <span className={`text-[10px] font-mono font-black px-2 py-0.5 ${diagnosticsSnapshot?.mcpToolsCount ? "bg-emerald-500/20 text-emerald-300" : "bg-amber-500/20 text-amber-300"}`}>
+                            {diagnosticsSnapshot?.mcpToolsCount ? `${diagnosticsSnapshot.mcpToolsCount} TOOLS` : "VERIFICAR"}
+                          </span>
+                        </div>
+                        <p className="text-[10px] font-mono text-zinc-400 truncate">
+                          OAuth RS256: {diagnosticsSnapshot?.mcpOAuthEnabled ? "Configurado" : "Local/Env"} · Bridge: {diagnosticsSnapshot?.bridgePaired ? `Paired (${diagnosticsSnapshot.bridgeActiveCount})` : "Sin enlazar"}
+                        </p>
+                      </div>
+
+                      <div className="voxel-inset p-3 flex flex-col gap-1">
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-black text-white flex items-center gap-1.5">
+                            <i className="fas fa-satellite-dish text-cyan-400" /> SSE Stream
+                          </span>
+                          <span className={`text-[10px] font-mono font-black px-2 py-0.5 uppercase ${
+                            mcpSseStatus === "connected"
+                              ? "bg-emerald-500/20 text-emerald-300"
+                              : mcpSseStatus === "connecting" || mcpSseStatus === "reconnecting"
+                                ? "bg-amber-500/20 text-amber-300"
+                                : mcpSseStatus === "blocked"
+                                  ? "bg-rose-500/20 text-rose-300"
+                                  : "bg-zinc-800 text-zinc-400"
+                          }`}>
+                            {mcpSseStatus}
+                          </span>
+                        </div>
+                        <p className="text-[10px] font-mono text-zinc-400 truncate">
+                          {mcpLastError ? `Error: ${mcpLastError}` : currentWorld ? "EventSource listo en mundo" : "Se activa al entrar a un mundo"}
+                        </p>
+                      </div>
+
+                      <div className="voxel-inset p-3 flex flex-col gap-1 sm:col-span-2">
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-black text-white flex items-center gap-1.5">
+                            <span>✨</span> Gemini IA
+                          </span>
+                          <span className={`text-[10px] font-mono font-black px-2 py-0.5 ${diagnosticsSnapshot?.geminiConfigured ? "bg-emerald-500/20 text-emerald-300" : "bg-amber-500/20 text-amber-300"}`}>
+                            {diagnosticsSnapshot?.geminiConfigured ? "CONECTADO" : "SIN CLAVE SERVIDOR"}
+                          </span>
+                        </div>
+                        <p className="text-[10px] font-mono text-zinc-400 truncate">
+                          Modelo: {diagnosticsSnapshot?.geminiModel || geminiServerStatus.model} · RAM: {diagnosticsSnapshot?.deviceMemoryGb ? `${diagnosticsSnapshot.deviceMemoryGb} GB` : "N/D"} · CPU: {diagnosticsSnapshot?.hardwareConcurrency ? `${diagnosticsSnapshot.hardwareConcurrency} núcleos` : "N/D"} · Perfil móvil/4GB: {perfConfig.reduceVisualEffects ? "Optimizado" : "Estándar"}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                </>
+              )}
+
+              {/* 3. TEXTURAS */}
+              {settingsSection === "textures" && (
+                <div className="voxel-card p-4 flex flex-col gap-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-fuchsia-300 text-xs font-black uppercase tracking-wider flex items-center gap-2">
+                      <i className="fas fa-palette" />
+                      <span>{lang === "es" ? "Perfiles Oficiales de Texturas" : "Official Texture Profiles"}</span>
+                    </span>
+                    <span className="text-[10px] font-mono text-zinc-200 bg-zinc-950 px-2.5 py-1 border border-white/10 uppercase">
+                      GPU: {deviceCapabilities.tier.toUpperCase()} • {deviceCapabilities.cores}C / {deviceCapabilities.memoryGb}GB
+                    </span>
+                  </div>
+                  <p className="text-xs text-zinc-300 voxel-inset p-3 leading-relaxed">
+                    {lang === "es" ? deviceCapabilities.summaryEs : deviceCapabilities.summaryEn}
+                  </p>
+
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                    {([
+                      TEXTURE_PROFILES.simplified,
+                      TEXTURE_PROFILES.normal,
+                      deviceCapabilities.tier === "mid" ? TEXTURE_PROFILES.vibrant_mid : TEXTURE_PROFILES.vibrant_visual,
+                    ]).map((prof) => {
+                      const active = (perfConfig.textureProfile || "normal") === prof.id ||
+                        ((prof.id === "vibrant_visual" || prof.id === "vibrant_mid") &&
+                         (perfConfig.textureProfile === "vibrant_visual" || perfConfig.textureProfile === "vibrant_mid"));
+                      const check = canUseTextureProfile(prof.id, deviceCapabilities);
+                      return (
+                        <button
+                          key={prof.id}
+                          type="button"
+                          onClick={() => {
+                            resumeAudio();
+                            const verdict = canUseTextureProfile(prof.id, deviceCapabilities);
+                            if (!verdict.allowed) {
+                              setHudToast(verdict.reasonEs || "Perfil no compatible con tu hardware");
+                              setTimeout(() => setHudToast(null), 2800);
+                              return;
+                            }
+                            playUiClickSound("confirm");
+                            const updated: PerformanceConfig = {
+                              ...perfConfig,
+                              textureProfile: verdict.resolvedProfile,
+                            };
+                            setPerfConfig(updated);
+                            localStorage.setItem("minecraft_performance_config", JSON.stringify(updated));
+                            if (verdict.reasonEs) {
+                              setHudToast(verdict.reasonEs);
+                              setTimeout(() => setHudToast(null), 2800);
+                            }
+                          }}
+                          className={`p-4 text-left transition flex flex-col justify-between gap-2.5 cursor-pointer min-h-[120px] ${
+                            active
+                              ? "voxel-card-selected"
+                              : !check.allowed
+                                ? "voxel-card opacity-60"
+                                : "voxel-card hover:border-white/30"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-sm font-black uppercase text-white">
+                              {lang === "es" ? prof.nameEs : prof.nameEn}
+                            </span>
+                            {active ? (
+                              <span className="text-[10px] font-mono bg-emerald-500/25 text-emerald-300 px-2 py-0.5 border border-emerald-400/40">
+                                {lang === "es" ? "ACTIVO" : "ACTIVE"}
+                              </span>
+                            ) : !check.allowed ? (
+                              <span className="text-[9px] font-mono bg-red-500/20 text-red-300 px-2 py-0.5">
+                                GAMA MEDIA+
+                              </span>
+                            ) : null}
+                          </div>
+                          <span className="text-xs text-zinc-300 leading-relaxed">
+                            {lang === "es" ? prof.descEs : prof.descEn}
+                          </span>
                         </button>
                       );
                     })}
                   </div>
                 </div>
+              )}
 
-                {/* Escala de Interfaz para TV / Distancia */}
-                <div className="flex flex-col gap-1.5">
-                  <div className="flex justify-between items-center text-[10px]">
-                    <span className="text-zinc-300 font-bold">
-                      {lang === "es" ? "Tamaño de Interfaz en Televisión" : "TV UI Scale"}
-                    </span>
-                    <div className="flex items-center gap-1.5">
-                      <span className="text-white font-mono font-black bg-zinc-800 px-2 py-0.5 rounded-lg border border-white/10">
-                        {Math.round(effectiveTvUiScale * 100)}%{tvUiScaleCustom === null ? " (Auto)" : ""}
+              {/* 4. CHUNKS */}
+              {settingsSection === "chunks" && (
+                <>
+                  <div className="voxel-card p-4 flex flex-col gap-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-emerald-300 text-xs font-black uppercase tracking-wider flex items-center gap-2">
+                        <i className="fas fa-layer-group" />
+                        <span>{lang === "es" ? "Presets Oficiales de Chunks (6 Modos)" : "Official Chunk Streaming Presets"}</span>
                       </span>
-                      {tvUiScaleCustom !== null && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setTvUiScaleCustom(null);
-                            try { localStorage.removeItem("minecraft_tv_ui_scale"); } catch {}
-                          }}
-                          className="text-[9px] bg-zinc-800 hover:bg-zinc-700 text-emerald-300 px-2 py-0.5 rounded-lg border border-white/10 font-bold"
-                        >
-                          Auto
-                        </button>
-                      )}
+                      <span className="text-[10px] font-mono text-emerald-300 bg-zinc-950 px-2.5 py-1 border border-white/10 uppercase">
+                        {perfConfig.chunkPreset || "balanced"}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
+                      {Object.values(CHUNK_PRESETS).map((preset) => {
+                        const isSel = (perfConfig.chunkPreset || "balanced") === preset.id;
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            onClick={() => {
+                              resumeAudio();
+                              playUiClickSound("tap");
+                              const applied = applyChunkPreset(preset.id, perfConfig);
+                              setPerfConfig(applied);
+                              localStorage.setItem("minecraft_performance_config", JSON.stringify(applied));
+                            }}
+                            className={`voxel-btn px-2 py-2.5 flex-col gap-0.5 text-center ${
+                              isSel ? "voxel-btn-primary" : ""
+                            }`}
+                          >
+                            <span className="text-[11px] leading-tight">{lang === "es" ? preset.nameEs : preset.nameEn}</span>
+                            <span className="text-[10px] font-mono opacity-80">{preset.config.renderDistance} ch</span>
+                          </button>
+                        );
+                      })}
                     </div>
                   </div>
-                  <input
-                    type="range"
-                    min="0.85"
-                    max="1.35"
-                    step="0.05"
-                    value={effectiveTvUiScale}
-                    onChange={(e) => {
-                      const val = parseFloat(e.target.value);
-                      setTvUiScaleCustom(val);
-                      try {
-                        localStorage.setItem("minecraft_tv_ui_scale", String(val));
-                      } catch {}
-                    }}
-                    className="w-full accent-emerald-400 h-2 bg-zinc-800 rounded-lg appearance-none cursor-pointer"
-                  />
-                </div>
 
-                {/* Botón Pantalla Completa en TV */}
-                <button
-                  type="button"
-                  onClick={() => {
-                    resumeAudio();
-                    try {
-                      if (!document.fullscreenElement) {
-                        document.documentElement.requestFullscreen?.().catch(() => {});
-                      } else {
-                        document.exitFullscreen?.().catch(() => {});
-                      }
-                    } catch {}
-                  }}
-                  className="w-full py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-white/10 text-white text-[10px] font-bold uppercase tracking-wider flex items-center justify-center gap-2 transition"
-                >
-                  <i className={`fas ${isFullscreen ? "fa-compress" : "fa-expand"} text-emerald-400`} />
-                  <span>
-                    {isFullscreen
-                      ? (lang === "es" ? "Salir de Pantalla Completa" : "Exit Fullscreen")
-                      : (lang === "es" ? "Pantalla Completa para TV" : "TV Fullscreen Mode")}
-                  </span>
-                </button>
-              </div>
-
-              {/* Ultra Optimización */}
-              <div className="bg-zinc-900/60 p-3.5 rounded-2xl border border-white/5 flex items-center justify-between">
-                <div className="flex flex-col">
-                  <span className="text-white font-bold text-xs flex items-center gap-2">
-                    <i className="fas fa-bolt text-amber-400" />
-                    <span>{t.ultra_optimization}</span>
-                  </span>
-                  <span className="text-[9px] text-zinc-400 font-mono mt-0.5">
-                    {lang === "es" ? "Acelera renderizado para máxima fluidez a 60 FPS" : "Fast mobile rendering for solid 60 FPS"}
-                  </span>
-                </div>
-                <button
-                  onClick={() => {
-                    resumeAudio();
-                    setUltraOptimization(!ultraOptimization);
-                  }}
-                  className={`px-4 py-2 rounded-xl font-mono font-black text-xs border transition-all ${
-                    ultraOptimization
-                      ? "bg-emerald-600 border-emerald-400 text-white shadow-lg shadow-emerald-500/20"
-                      : "bg-zinc-800 border-white/10 text-zinc-400"
-                  }`}
-                >
-                  {ultraOptimization ? "ACTIVADO" : "DESACTIVADO"}
-                </button>
-              </div>
-
-              {/* Distancia de Renderizado de Chunks */}
-              <div className="bg-zinc-900/60 p-3.5 rounded-2xl border border-white/5 flex flex-col gap-2">
-                <div className="flex justify-between items-center">
-                  <label className="text-emerald-400 text-[10px] font-bold uppercase tracking-wider flex items-center gap-1.5">
-                    <i className="fas fa-cubes text-xs" />
-                    <span>{lang === "es" ? "Distancia de Render (Chunks)" : "Render Distance (Chunks)"}</span>
-                  </label>
-                  <span className="text-white font-mono font-black text-xs bg-zinc-800 px-2 py-0.5 rounded-lg border border-white/10">
-                    {perfConfig.renderDistance} Chunks
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min="1"
-                  max="5"
-                  step="1"
-                  value={perfConfig.renderDistance}
-                  onChange={(e) => {
-                    const updated = { ...perfConfig, renderDistance: parseInt(e.target.value) };
-                    setPerfConfig(updated);
-                    localStorage.setItem("minecraft_performance_config", JSON.stringify(updated));
-                  }}
-                  className="w-full accent-emerald-400 h-2 bg-zinc-800 rounded-lg appearance-none cursor-pointer mt-1"
-                />
-              </div>
-
-              {/* Distancia de Simulación */}
-              <div className="bg-zinc-900/60 p-3.5 rounded-2xl border border-white/5 flex flex-col gap-2">
-                <div className="flex justify-between items-center">
-                  <label className="text-emerald-400 text-[10px] font-bold uppercase tracking-wider flex items-center gap-1.5">
-                    <i className="fas fa-clock text-xs" />
-                    <span>{lang === "es" ? "Distancia de Simulación" : "Simulation Distance"}</span>
-                  </label>
-                  <span className="text-white font-mono font-black text-xs bg-zinc-800 px-2 py-0.5 rounded-lg border border-white/10">
-                    {perfConfig.simulationDistance} Radio
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min="1"
-                  max="4"
-                  step="1"
-                  value={perfConfig.simulationDistance}
-                  onChange={(e) => {
-                    const updated = { ...perfConfig, simulationDistance: parseInt(e.target.value) };
-                    setPerfConfig(updated);
-                    localStorage.setItem("minecraft_performance_config", JSON.stringify(updated));
-                  }}
-                  className="w-full accent-emerald-400 h-2 bg-zinc-800 rounded-lg appearance-none cursor-pointer mt-1"
-                />
-              </div>
-
-              {/* Límite de Entidades y Chunks Simultáneos */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="bg-zinc-900/60 p-3.5 rounded-2xl border border-white/5 flex flex-col gap-2">
-                  <div className="flex justify-between items-center">
-                    <span className="text-zinc-300 font-bold text-[10px] uppercase">
-                      {lang === "es" ? "Límite Mobs" : "Max Entities"}
-                    </span>
-                    <span className="text-white font-mono font-bold text-xs bg-zinc-800 px-1.5 py-0.5 rounded">
-                      {perfConfig.maxEntities}
-                    </span>
-                  </div>
-                  <input
-                    type="range"
-                    min="5"
-                    max="50"
-                    step="5"
-                    value={perfConfig.maxEntities}
-                    onChange={(e) => {
-                      const updated = { ...perfConfig, maxEntities: parseInt(e.target.value) };
-                      setPerfConfig(updated);
-                      localStorage.setItem("minecraft_performance_config", JSON.stringify(updated));
-                    }}
-                    className="w-full accent-emerald-400 h-1.5 bg-zinc-800 rounded-lg appearance-none cursor-pointer"
-                  />
-                </div>
-
-                <div className="bg-zinc-900/60 p-3.5 rounded-2xl border border-white/5 flex flex-col gap-2">
-                  <div className="flex justify-between items-center">
-                    <span className="text-zinc-300 font-bold text-[10px] uppercase">
-                      {lang === "es" ? "Chunks/Tick" : "Chunks/Tick"}
-                    </span>
-                    <span className="text-white font-mono font-bold text-xs bg-zinc-800 px-1.5 py-0.5 rounded">
-                      {perfConfig.maxConcurrentChunks}
-                    </span>
-                  </div>
-                  <input
-                    type="range"
-                    min="1"
-                    max="8"
-                    step="1"
-                    value={perfConfig.maxConcurrentChunks}
-                    onChange={(e) => {
-                      const updated = { ...perfConfig, maxConcurrentChunks: parseInt(e.target.value) };
-                      setPerfConfig(updated);
-                      localStorage.setItem("minecraft_performance_config", JSON.stringify(updated));
-                    }}
-                    className="w-full accent-emerald-400 h-1.5 bg-zinc-800 rounded-lg appearance-none cursor-pointer"
-                  />
-                </div>
-              </div>
-
-              {/* Botones de Iluminación, Partículas y Efectos */}
-              <div className="grid grid-cols-3 gap-2">
-                <button
-                  onClick={() => {
-                    const updated = { ...perfConfig, particlesEnabled: !perfConfig.particlesEnabled };
-                    setPerfConfig(updated);
-                    localStorage.setItem("minecraft_performance_config", JSON.stringify(updated));
-                  }}
-                  className={`p-2.5 rounded-xl border text-center transition flex flex-col items-center gap-1 ${
-                    perfConfig.particlesEnabled
-                      ? "bg-emerald-600/30 border-emerald-500 text-emerald-300"
-                      : "bg-zinc-900 border-white/5 text-zinc-400"
-                  }`}
-                >
-                  <span className="text-[10px] font-bold uppercase">{lang === "es" ? "Partículas" : "Particles"}</span>
-                  <span className="text-[9px] font-mono font-black">{perfConfig.particlesEnabled ? "ON" : "OFF"}</span>
-                </button>
-
-                <button
-                  onClick={() => {
-                    const updated = { ...perfConfig, lightingQuality: perfConfig.lightingQuality === "high" ? "low" : "high" as any };
-                    setPerfConfig(updated);
-                    localStorage.setItem("minecraft_performance_config", JSON.stringify(updated));
-                  }}
-                  className={`p-2.5 rounded-xl border text-center transition flex flex-col items-center gap-1 ${
-                    perfConfig.lightingQuality === "high"
-                      ? "bg-amber-600/30 border-amber-500 text-amber-300"
-                      : "bg-zinc-900 border-white/5 text-zinc-400"
-                  }`}
-                >
-                  <span className="text-[10px] font-bold uppercase">{lang === "es" ? "Iluminación" : "Lighting"}</span>
-                  <span className="text-[9px] font-mono font-black">{perfConfig.lightingQuality === "high" ? "ALTA" : "BAJA"}</span>
-                </button>
-
-                <button
-                  onClick={() => {
-                    const updated = { ...perfConfig, effectsQuality: perfConfig.effectsQuality === "high" ? "low" : "high" as any };
-                    setPerfConfig(updated);
-                    localStorage.setItem("minecraft_performance_config", JSON.stringify(updated));
-                  }}
-                  className={`p-2.5 rounded-xl border text-center transition flex flex-col items-center gap-1 ${
-                    perfConfig.effectsQuality === "high"
-                      ? "bg-sky-600/30 border-sky-500 text-sky-300"
-                      : "bg-zinc-900 border-white/5 text-zinc-400"
-                  }`}
-                >
-                  <span className="text-[10px] font-bold uppercase">{lang === "es" ? "Efectos" : "Effects"}</span>
-                  <span className="text-[9px] font-mono font-black">{perfConfig.effectsQuality === "high" ? "ALTO" : "BAJO"}</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    const updated = { ...perfConfig, reduceVisualEffects: !perfConfig.reduceVisualEffects };
-                    setPerfConfig(updated);
-                    localStorage.setItem("minecraft_performance_config", JSON.stringify(updated));
-                  }}
-                  className={`col-span-2 p-2.5 rounded-xl border text-center transition flex flex-col items-center gap-1 cursor-pointer ${
-                    perfConfig.reduceVisualEffects
-                      ? "bg-emerald-600/30 border-emerald-400 text-emerald-200"
-                      : "bg-zinc-900 border-white/5 text-zinc-300 hover:text-white"
-                  }`}
-                >
-                  <span className="text-[10px] font-bold uppercase">
-                    {lang === "es" ? "Reducir Efectos Panorámica 3D (Nieve / Luces)" : "Reduce 3D Panorama Effects (Snow / Lights)"}
-                  </span>
-                  <span className="text-[9px] font-mono font-black">
-                    {perfConfig.reduceVisualEffects ? (lang === "es" ? "ACTIVADO (LIGERO)" : "ENABLED (LIGHT)") : (lang === "es" ? "DESACTIVADO (COMPLETO)" : "DISABLED (FULL)")}
-                  </span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    const updated = { ...perfConfig, ambientEffects: !(perfConfig.ambientEffects ?? true) };
-                    setPerfConfig(updated);
-                    localStorage.setItem("minecraft_performance_config", JSON.stringify(updated));
-                  }}
-                  className={`p-2.5 rounded-xl border text-center transition flex flex-col items-center gap-1 cursor-pointer ${
-                    (perfConfig.ambientEffects ?? true)
-                      ? "bg-cyan-600/30 border-cyan-400 text-cyan-200"
-                      : "bg-zinc-900 border-white/5 text-zinc-400"
-                  }`}
-                >
-                  <span className="text-[10px] font-bold uppercase">{lang === "es" ? "Ambiente 3D" : "Ambient VFX"}</span>
-                  <span className="text-[9px] font-mono font-black">{(perfConfig.ambientEffects ?? true) ? "ON" : "OFF"}</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    const updated = { ...perfConfig, autoQuality: !(perfConfig.autoQuality ?? true) };
-                    setPerfConfig(updated);
-                    localStorage.setItem("minecraft_performance_config", JSON.stringify(updated));
-                  }}
-                  className={`col-span-2 p-2.5 rounded-xl border text-center transition flex flex-col items-center gap-1 cursor-pointer ${
-                    (perfConfig.autoQuality ?? true)
-                      ? "bg-emerald-600/30 border-emerald-400 text-emerald-200"
-                      : "bg-zinc-900 border-white/5 text-zinc-400"
-                  }`}
-                >
-                  <span className="text-[10px] font-bold uppercase">
-                    {lang === "es" ? "Auto-Calidad Adaptativa (30–60 FPS)" : "Adaptive Auto-Quality (30–60 FPS)"}
-                  </span>
-                  <span className="text-[9px] font-mono font-black">
-                    {(perfConfig.autoQuality ?? true) ? (lang === "es" ? "ACTIVA (DPR + PARTICULAS)" : "ACTIVE (DPR + VFX)") : "MANUAL"}
-                  </span>
-                </button>
-              </div>
-
-              {/* Telemetría de Rendimiento & Gestión de RAM (4 GB Android Safe) */}
-              <div className="bg-zinc-900/60 p-3.5 rounded-2xl border border-cyan-500/25 flex flex-col gap-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-cyan-300 text-[10px] font-bold uppercase tracking-wider flex items-center gap-1.5">
-                    <i className="fas fa-microchip text-xs" />
-                    <span>{lang === "es" ? "Rendimiento y Caché de RAM" : "Performance & RAM Cache"}</span>
-                  </span>
-                  <span className="text-[9px] font-mono text-zinc-400">
-                    {ultraOptimization ? "Cap: 64 Chunks (Eco)" : "Cap: 108 Chunks"}
-                  </span>
-                </div>
-                {perfTelemetry ? (
-                  <div className="grid grid-cols-4 gap-1.5 text-center font-mono">
-                    <div className="bg-zinc-950/70 rounded-xl p-2 border border-white/5">
-                      <div className="text-[9px] text-zinc-400">FPS</div>
-                      <div className="text-xs font-black text-emerald-300">{perfTelemetry.fps}</div>
-                    </div>
-                    <div className="bg-zinc-950/70 rounded-xl p-2 border border-white/5">
-                      <div className="text-[9px] text-zinc-400">PERFIL</div>
-                      <div className="text-xs font-black text-cyan-300 uppercase">{perfTelemetry.tier}</div>
-                    </div>
-                    <div className="bg-zinc-950/70 rounded-xl p-2 border border-white/5">
-                      <div className="text-[9px] text-zinc-400">CHUNKS</div>
-                      <div className="text-xs font-black text-white">{perfTelemetry.activeChunks}/{perfTelemetry.cachedChunks}</div>
-                    </div>
-                    <div className="bg-zinc-950/70 rounded-xl p-2 border border-white/5">
-                      <div className="text-[9px] text-zinc-400">RAM</div>
-                      <div className="text-xs font-black text-amber-300">{perfTelemetry.heapMb !== null ? `${perfTelemetry.heapMb}MB` : perfTelemetry.tier.toUpperCase()}</div>
-                    </div>
-                  </div>
-                ) : (
-                  <p className="text-[10px] font-mono text-zinc-400">
-                    {lang === "es"
-                      ? "Entra a un mundo para medir FPS, DPR adaptativo y limpieza automática de chunks."
-                      : "Enter a world to view live FPS, adaptive DPR, and LRU chunk trimming."}
-                  </p>
-                )}
-              </div>
-            </div>
-          )}
-
-          {/* Tab 3: 🎵 AUDIO & MÚSICA */}
-          {settingsSection === "audio" && (
-            <div className="flex flex-col w-full gap-4 flex-1 min-h-0 overflow-y-auto pr-1">
-              {/* Selector de Modo de Música */}
-              <div className="bg-zinc-900/60 p-3.5 rounded-2xl border border-white/5 flex flex-col gap-2.5">
-                <label className="text-emerald-400 text-[10px] font-bold uppercase tracking-wider flex items-center gap-1.5">
-                  <i className="fas fa-compact-disc text-xs" />
-                  <span>{lang === "es" ? "Motor de Banda Sonora y Música" : "Soundtrack Engine"}</span>
-                </label>
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                  <button
-                    onClick={() => {
-                      resumeAudio();
-                      setMusicContext(isInWorldScene ? "world" : "menu");
-                      setMusicMode('soundtrack');
-                      setMusicModeState('soundtrack');
-                      setIsProceduralActive(true);
-                      setIsMusicPlayingState(false);
-                      setTimeout(() => setCurrentTrackTitle(getMusicTrackTitle()), 100);
-                    }}
-                    className={`p-3 rounded-2xl border text-center transition flex flex-col items-center gap-1 ${
-                      musicMode === 'soundtrack'
-                        ? "bg-emerald-600/30 border-emerald-500 text-emerald-300 shadow-lg shadow-emerald-500/20 font-black"
-                        : "bg-zinc-900 border-white/5 text-zinc-400 hover:text-white"
-                    }`}
-                  >
-                    <span className="text-lg">🎵</span>
-                    <span className="text-[10px] font-bold uppercase">Banda Sonora</span>
-                    <span className="text-[8px] text-zinc-500 font-mono">Menú / Mundo</span>
-                  </button>
-
-                  <button
-                    onClick={() => {
-                      resumeAudio();
-                      setMusicMode('c418');
-                      setMusicModeState('c418');
-                      setIsProceduralActive(true);
-                      setIsMusicPlayingState(false);
-                      setTimeout(() => setCurrentTrackTitle(getMusicTrackTitle()), 100);
-                    }}
-                    className={`p-3 rounded-2xl border text-center transition flex flex-col items-center gap-1 ${
-                      musicMode === 'c418'
-                        ? "bg-emerald-600/30 border-emerald-500 text-emerald-300 shadow-lg shadow-emerald-500/20 font-black"
-                        : "bg-zinc-900 border-white/5 text-zinc-400 hover:text-white"
-                    }`}
-                  >
-                    <span className="text-lg">🎹</span>
-                    <span className="text-[10px] font-bold uppercase">C418 Piano</span>
-                    <span className="text-[8px] text-zinc-500 font-mono">Alta Fidelidad</span>
-                  </button>
-
-                  <button
-                    onClick={() => {
-                      resumeAudio();
-                      setMusicMode('chiptune');
-                      setMusicModeState('chiptune');
-                      setIsProceduralActive(true);
-                      setIsMusicPlayingState(false);
-                      setTimeout(() => setCurrentTrackTitle(getMusicTrackTitle()), 100);
-                    }}
-                    className={`p-3 rounded-2xl border text-center transition flex flex-col items-center gap-1 ${
-                      musicMode === 'chiptune'
-                        ? "bg-amber-600/30 border-amber-500 text-amber-300 shadow-lg shadow-amber-500/20 font-black"
-                        : "bg-zinc-900 border-white/5 text-zinc-400 hover:text-white"
-                    }`}
-                  >
-                    <span className="text-lg">🕹️</span>
-                    <span className="text-[10px] font-bold uppercase">Retro 8-Bit</span>
-                    <span className="text-[8px] text-zinc-500 font-mono">Chiptune</span>
-                  </button>
-
-                  <button
-                    onClick={() => {
-                      setMusicMode('custom');
-                      setMusicModeState('custom');
-                      setIsProceduralActive(false);
-                      if (isCustomMusicLoaded()) {
-                        playCustomBackgroundMusic();
-                        setIsMusicPlayingState(true);
-                      }
-                      setTimeout(() => setCurrentTrackTitle(getMusicTrackTitle()), 100);
-                    }}
-                    className={`p-3 rounded-2xl border text-center transition flex flex-col items-center gap-1 ${
-                      musicMode === 'custom'
-                        ? "bg-sky-600/30 border-sky-500 text-sky-300 shadow-lg shadow-sky-500/20 font-black"
-                        : "bg-zinc-900 border-white/5 text-zinc-400 hover:text-white"
-                    }`}
-                  >
-                    <span className="text-lg">📁</span>
-                    <span className="text-[10px] font-bold uppercase">MP3 Propio</span>
-                    <span className="text-[8px] text-zinc-500 font-mono">Subir Archivo</span>
-                  </button>
-                </div>
-              </div>
-
-              {/* Reproductor Activo & Pista Sonando */}
-              <div className="bg-zinc-900/60 p-3.5 rounded-2xl border border-white/5 flex items-center justify-between gap-3">
-                <div className="flex items-center gap-3 truncate max-w-[70%]">
-                  <div className="flex items-center gap-1 h-4 text-emerald-400 shrink-0">
-                    <span className="w-1 h-3.5 bg-emerald-400 animate-pulse rounded-full" />
-                    <span className="w-1 h-5 bg-emerald-400 animate-pulse rounded-full delay-100" />
-                    <span className="w-1 h-2.5 bg-emerald-400 animate-pulse rounded-full delay-200" />
-                  </div>
-                  <div className="flex flex-col truncate">
-                    <span className="text-zinc-400 text-[8px] uppercase font-bold tracking-wider">
-                      {lang === "es" ? "Pista en Reproducción:" : "Now Playing:"}
-                    </span>
-                    <span className="text-emerald-300 font-black truncate text-xs">
-                      {currentTrackTitle}
-                    </span>
-                  </div>
-                </div>
-
-                {(musicMode === "c418" || (musicMode === "soundtrack" && currentWorld !== null)) && (
-                  <button
-                    onClick={() => {
-                      resumeAudio();
-                      skipToNextTrack();
-                      setTimeout(() => setCurrentTrackTitle(getMusicTrackTitle()), 150);
-                    }}
-                    className="bg-emerald-600 hover:bg-emerald-500 text-white font-bold px-3 py-1.5 rounded-xl text-xs flex items-center gap-1.5 transition shrink-0 active:scale-95 shadow-md"
-                  >
-                    <span>{lang === "es" ? "Siguiente" : "Next"}</span>
-                    <i className="fas fa-forward-step" />
-                  </button>
-                )}
-              </div>
-
-              {/* Subir MP3 */}
-              <div className="bg-zinc-900/60 p-3.5 rounded-2xl border border-white/5 flex flex-col gap-2">
-                <label className="w-full bg-zinc-800 hover:bg-zinc-700 py-2.5 rounded-xl text-white font-bold text-xs text-center cursor-pointer transition active:scale-95 border border-white/5 flex items-center justify-center gap-2">
-                  <i className="fas fa-cloud-arrow-up text-sky-400" />
-                  <span>{lang === "es" ? "Cargar Archivo MP3 para Música" : "Upload MP3 File"}</span>
-                  <input
-                    type="file"
-                    accept="audio/mp3,audio/*"
-                    onChange={(e) => {
-                      handleMusicUpload(e);
-                      setMusicModeState('custom');
-                      setTimeout(() => setCurrentTrackTitle(getMusicTrackTitle()), 200);
-                    }}
-                    className="hidden"
-                  />
-                </label>
-
-                {musicFileName && (
-                  <div className="flex items-center justify-between bg-zinc-950/70 p-2.5 rounded-xl border border-white/5">
-                    <span className="text-white text-xs truncate max-w-[65%] font-mono">{musicFileName}</span>
-                    <button
-                      onClick={() => {
-                        if (isMusicPlaying) {
-                          pauseCustomBackgroundMusic();
-                          setIsMusicPlayingState(false);
-                        } else {
-                          playCustomBackgroundMusic();
-                          setIsMusicPlayingState(true);
-                          setMusicModeState('custom');
-                        }
-                      }}
-                      className={`px-3 py-1 rounded-lg text-xs font-bold uppercase transition ${
-                        isMusicPlaying ? "bg-red-500/20 text-red-300" : "bg-emerald-500/20 text-emerald-300"
-                      }`}
-                    >
-                      {isMusicPlaying ? "Pausar" : "Reproducir"}
-                    </button>
-                  </div>
-                )}
-              </div>
-
-              {/* Mezclador de Audio de 5 Canales Independientes */}
-              <div className="bg-zinc-900/60 p-3.5 rounded-2xl border border-white/5 flex flex-col gap-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <label className="text-emerald-400 text-[10px] font-bold uppercase tracking-wider flex items-center gap-1.5">
-                    <i className="fas fa-sliders text-xs" />
-                    <span>{lang === "es" ? "Mezclador de Audio (5 Canales)" : "Audio Mixer (5 Channels)"}</span>
-                  </label>
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        resumeAudio();
-                        playUiClickSound("confirm");
-                      }}
-                      className="min-h-[34px] px-2.5 py-1 rounded-lg bg-sky-600/30 hover:bg-sky-600/50 border border-sky-400/40 text-sky-200 text-[10px] font-bold uppercase cursor-pointer"
-                    >
-                      <i className="fas fa-bell mr-1" />
-                      {lang === "es" ? "Probar UI" : "Test UI"}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        resumeAudio();
-                        const defaults: Record<AudioChannel, number> = {
-                          master: 0.85,
-                          music: 0.65,
-                          ambient: 0.65,
-                          ui: 0.85,
-                          sfx: 0.85,
-                        };
-                        (Object.keys(defaults) as AudioChannel[]).forEach((ch) => {
-                          setAudioChannelVolume(ch, defaults[ch]);
-                        });
-                        setCustomBackgroundMusicVolume(defaults.music);
-                        setMusicVolume(defaults.music);
-                        setAudioChannelVolumes(getAudioChannelVolumes());
-                        playUiClickSound("confirm");
-                      }}
-                      className="min-h-[34px] px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-white/10 text-zinc-300 text-[10px] font-bold uppercase cursor-pointer"
-                    >
-                      {lang === "es" ? "Restablecer" : "Reset"}
-                    </button>
-                  </div>
-                </div>
-
-                {([
-                  { id: "master" as AudioChannel, icon: "fa-volume-high", labelEs: "Maestro General", labelEn: "Master Output", color: "accent-emerald-400" },
-                  { id: "music" as AudioChannel, icon: "fa-music", labelEs: "Música y Discos", labelEn: "Music & Discs", color: "accent-sky-400" },
-                  { id: "ambient" as AudioChannel, icon: "fa-wind", labelEs: "Ambiente y Clima", labelEn: "Ambient & Weather", color: "accent-cyan-400" },
-                  { id: "ui" as AudioChannel, icon: "fa-hand-pointer", labelEs: "Interfaz y Botones", labelEn: "UI & Buttons", color: "accent-indigo-400" },
-                  { id: "sfx" as AudioChannel, icon: "fa-hammer", labelEs: "Efectos del Juego", labelEn: "Gameplay SFX", color: "accent-amber-400" },
-                ]).map((ch) => {
-                  const val = audioChannelVolumes[ch.id] ?? 0.8;
-                  return (
-                    <div key={ch.id} className="bg-zinc-950/60 border border-white/5 rounded-xl p-2.5 flex flex-col gap-1.5">
-                      <div className="flex items-center justify-between text-xs">
-                        <span className="text-zinc-200 font-bold flex items-center gap-2">
-                          <i className={`fas ${ch.icon} text-emerald-400 w-4 text-center`} />
-                          <span>{lang === "es" ? ch.labelEs : ch.labelEn}</span>
+                  <div className="voxel-card p-4 grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                    <div className="voxel-inset p-3.5 flex flex-col gap-2">
+                      <div className="flex justify-between items-center">
+                        <span className="text-emerald-300 text-xs font-bold uppercase">
+                          {lang === "es" ? "Distancia de Render" : "Render Distance"}
                         </span>
-                        <span className="text-white font-mono font-black text-[11px] bg-zinc-800 px-2 py-0.5 rounded-md border border-white/10 tabular-nums">
-                          {Math.round(val * 100)}%
+                        <span className="text-white font-mono font-black text-xs bg-zinc-900 px-2 py-0.5 border border-white/10">
+                          {perfConfig.renderDistance} Chunks
                         </span>
                       </div>
                       <input
                         type="range"
-                        min="0"
-                        max="1"
-                        step="0.01"
-                        value={val}
+                        min="1"
+                        max="8"
+                        step="1"
+                        value={perfConfig.renderDistance}
                         onChange={(e) => {
-                          const nextVal = parseFloat(e.target.value);
-                          setAudioChannelVolume(ch.id, nextVal);
-                          if (ch.id === "music") {
-                            setCustomBackgroundMusicVolume(nextVal);
-                            setMusicVolume(nextVal);
-                          }
-                          setAudioChannelVolumes(getAudioChannelVolumes());
+                          const updated: PerformanceConfig = { ...perfConfig, chunkPreset: "custom", renderDistance: parseInt(e.target.value, 10) };
+                          setPerfConfig(updated);
+                          localStorage.setItem("minecraft_performance_config", JSON.stringify(updated));
                         }}
-                        className={`w-full ${ch.color} h-2 bg-zinc-800 rounded-lg appearance-none cursor-pointer`}
+                        className="w-full accent-emerald-400 h-2 bg-zinc-800 cursor-pointer"
                       />
                     </div>
-                  );
-                })}
-              </div>
-            </div>
-          )}
 
-          {/* Tab 4: 🌍 MUNDO & GENERACIÓN PROCEDURAL */}
-          {settingsSection === "world" && (
-            <div className="flex flex-col w-full gap-4 flex-1 min-h-0 overflow-y-auto pr-1">
-              {/* Acciones de Guardado y Archivos */}
-              <div className="bg-zinc-900/60 p-3.5 rounded-2xl border border-white/5 flex flex-col gap-2.5">
-                <label className="text-emerald-400 text-[10px] font-bold uppercase tracking-wider flex items-center gap-1.5">
-                  <i className="fas fa-floppy-disk text-xs" />
-                  <span>{lang === "es" ? "Gestión de Mundos y Archivos" : "World Management"}</span>
-                </label>
-
-                {currentWorld && (
-                  <div className="grid grid-cols-2 gap-2">
-                    <button
-                      onClick={handleManualSave}
-                      className="bg-emerald-600 hover:bg-emerald-500 py-2.5 rounded-xl text-white font-bold text-xs uppercase flex items-center justify-center gap-1.5 transition active:scale-95 shadow-md"
-                    >
-                      <i className="fas fa-save" /> {lang === "es" ? "Guardar Ahora" : "Save Now"}
-                    </button>
-                    <button
-                      onClick={handleExportWorld}
-                      className="bg-indigo-600 hover:bg-indigo-500 py-2.5 rounded-xl text-white font-bold text-xs uppercase flex items-center justify-center gap-1.5 transition active:scale-95 shadow-md"
-                    >
-                      <i className="fas fa-file-export" /> {lang === "es" ? "Exportar JSON" : "Export JSON"}
-                    </button>
-                    <button
-                      onClick={() => {
-                        const farPos = { x: 1515, y: 110, z: 1515 };
-                        setPlayerPos(farPos);
-                        activePlayerPosRef.current = farPos;
-                        setAppState("playing");
-                        setHudToast(lang === "es" ? "👾 ¡Viajado a los FAR LANDS (X:1515, Z:1515)!" : "👾 Traveled to the FAR LANDS (X:1515, Z:1515)!");
-                        setTimeout(() => setHudToast(null), 3000);
-                      }}
-                      className="col-span-2 bg-gradient-to-r from-amber-600 to-yellow-600 hover:from-amber-500 hover:to-yellow-500 py-2.5 rounded-xl text-white font-black text-xs uppercase flex items-center justify-center gap-2 transition active:scale-95 shadow-lg border border-yellow-400/30"
-                    >
-                      <i className="fas fa-compass text-yellow-200" />
-                      <span>{lang === "es" ? "Viajar a los Far Lands (X:1515, Z:1515)" : "Travel to Far Lands"}</span>
-                    </button>
-                  </div>
-                )}
-
-                <label className="w-full bg-zinc-800 hover:bg-zinc-700 py-2.5 rounded-xl text-white font-bold text-xs uppercase flex items-center justify-center gap-2 cursor-pointer transition active:scale-95 border border-white/5">
-                  <i className="fas fa-file-import text-emerald-400" />
-                  <span>{lang === "es" ? "Importar mundo desde archivo (.json)" : "Import world (.json)"}</span>
-                  <input
-                    type="file"
-                    accept=".json"
-                    onChange={handleImportWorld}
-                    className="hidden"
-                  />
-                </label>
-              </div>
-
-              {/* Generación Procedural (Simplex, Ridged, FBM) */}
-              <div className="bg-zinc-900/60 p-3.5 rounded-2xl border border-white/5 flex flex-col gap-3">
-                <div className="flex justify-between items-center border-b border-white/10 pb-2">
-                  <span className="text-emerald-400 text-[10px] font-black uppercase tracking-wider font-mono">
-                    ⚙️ {lang === "es" ? "Ajustes de Ruido Procedural" : "Noise Procedural Settings"}
-                  </span>
-                  <button
-                    onClick={() => {
-                      const reset = { ...DEFAULT_NOISE_CONFIG };
-                      setNoiseConfig(reset);
-                      localStorage.setItem("minecraft_noise_config", JSON.stringify(reset));
-                    }}
-                    className="text-[9px] bg-red-500/20 hover:bg-red-500/30 text-red-300 font-bold px-2 py-0.5 rounded-lg border border-red-500/30 uppercase"
-                  >
-                    {lang === "es" ? "Restablecer" : "Reset"}
-                  </button>
-                </div>
-
-                {/* 1. Cuevas Simplex 3D */}
-                <div className="flex items-center justify-between">
-                  <span className="text-white text-xs font-bold">1. Simplex Noise 3D (Cuevas)</span>
-                  <button
-                    onClick={() => {
-                      const updated = { ...noiseConfig, simplex3DEnabled: !noiseConfig.simplex3DEnabled };
-                      setNoiseConfig(updated);
-                      localStorage.setItem("minecraft_noise_config", JSON.stringify(updated));
-                    }}
-                    className={`text-[9px] font-black px-2.5 py-1 rounded-lg border ${
-                      noiseConfig.simplex3DEnabled ? "bg-emerald-500 text-white border-emerald-400" : "bg-zinc-800 text-zinc-400 border-white/10"
-                    }`}
-                  >
-                    {noiseConfig.simplex3DEnabled ? "ON" : "OFF"}
-                  </button>
-                </div>
-
-                {/* 2. Ridged Noise (Crestas) */}
-                <div className="flex items-center justify-between">
-                  <span className="text-white text-xs font-bold">2. Ridged Noise (Montañas Suaves)</span>
-                  <button
-                    onClick={() => {
-                      const updated = { ...noiseConfig, ridgedEnabled: !noiseConfig.ridgedEnabled };
-                      setNoiseConfig(updated);
-                      localStorage.setItem("minecraft_noise_config", JSON.stringify(updated));
-                    }}
-                    className={`text-[9px] font-black px-2.5 py-1 rounded-lg border ${
-                      noiseConfig.ridgedEnabled ? "bg-emerald-500 text-white border-emerald-400" : "bg-zinc-800 text-zinc-400 border-white/10"
-                    }`}
-                  >
-                    {noiseConfig.ridgedEnabled ? "ON" : "OFF"}
-                  </button>
-                </div>
-
-                {/* 3. FBM Detalle Fractal */}
-                <div className="flex items-center justify-between">
-                  <span className="text-white text-xs font-bold">3. FBM Fractal (Relieve)</span>
-                  <button
-                    onClick={() => {
-                      const updated = { ...noiseConfig, fbmEnabled: !noiseConfig.fbmEnabled };
-                      setNoiseConfig(updated);
-                      localStorage.setItem("minecraft_noise_config", JSON.stringify(updated));
-                    }}
-                    className={`text-[9px] font-black px-2.5 py-1 rounded-lg border ${
-                      noiseConfig.fbmEnabled ? "bg-emerald-500 text-white border-emerald-400" : "bg-zinc-800 text-zinc-400 border-white/10"
-                    }`}
-                  >
-                    {noiseConfig.fbmEnabled ? "ON" : "OFF"}
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* Tab 5: 🌐 MULTIJUGADOR & CUENTA */}
-          {settingsSection === "multiplayer" && (
-            <div className="flex flex-col w-full gap-4 flex-1 min-h-0 overflow-y-auto pr-1">
-              {/* Estado de Conexión */}
-              <div className="bg-zinc-900/60 p-3.5 rounded-2xl border border-white/5 flex items-center justify-between">
-                <div className="flex items-center gap-2.5">
-                  <span
-                    className={`w-2.5 h-2.5 rounded-full shrink-0 ${
-                      mpConnectionStatus === "connected"
-                        ? "bg-emerald-400"
-                        : mpConnectionStatus === "connecting" || mpConnectionStatus === "reconnecting"
-                          ? "bg-amber-400"
-                          : "bg-rose-400"
-                    }`}
-                  />
-                  <div className="flex flex-col">
-                    <span className="text-white font-bold text-xs">
-                      {mpConnectionStatus === "connected"
-                        ? (lang === "es" ? "Estado Multijugador: Conectado" : "Multiplayer Status: Connected")
-                        : mpConnectionStatus === "reconnecting"
-                          ? (lang === "es" ? "Estado Multijugador: Reconectando" : "Multiplayer Status: Reconnecting")
-                          : mpConnectionStatus === "connecting"
-                            ? (lang === "es" ? "Estado Multijugador: Conectando" : "Multiplayer Status: Connecting")
-                            : (lang === "es" ? "Estado Multijugador: Fuera de Mundo / Local" : "Multiplayer Status: Offline / Local")}
-                    </span>
-                    <span className="text-[9px] text-zinc-400 font-mono">
-                      {mpLastSyncAt
-                        ? `Última sincronización: ${new Date(mpLastSyncAt).toLocaleTimeString()}`
-                        : "Firestore Realtime Synchronization"}
-                    </span>
-                  </div>
-                </div>
-                <span
-                  className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded-md border uppercase ${
-                    mpConnectionStatus === "connected"
-                      ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/30"
-                      : mpConnectionStatus === "connecting" || mpConnectionStatus === "reconnecting"
-                        ? "bg-amber-500/20 text-amber-300 border-amber-500/30"
-                        : "bg-zinc-800 text-zinc-400 border-white/10"
-                  }`}
-                >
-                  {mpConnectionStatus === "connected"
-                    ? "ACTIVO"
-                    : mpConnectionStatus === "reconnecting"
-                      ? "RECONECTANDO"
-                      : mpConnectionStatus === "connecting"
-                        ? "CONECTANDO"
-                        : "LOCAL"}
-                </span>
-              </div>
-
-              {/* Código del Mundo + Sesión */}
-              <div className="bg-zinc-900/60 p-3.5 rounded-2xl border border-white/5 flex flex-col gap-2">
-                {currentWorld && (
-                  <div className="flex flex-col gap-1 border-b border-white/5 pb-2.5 mb-1">
-                    <span className="text-emerald-400 text-[10px] font-bold uppercase tracking-wider">
-                      {lang === "es" ? "Código de este Mundo (Invita Amigos)" : "Current World Code (Invite Friends)"}
-                    </span>
-                    <div className="flex items-center justify-between bg-zinc-950/70 p-2.5 rounded-xl border border-emerald-500/25 gap-2">
-                      <span className="text-emerald-300 font-mono text-xs font-bold truncate">{currentWorld.id}</span>
-                      <button
-                        onClick={() => {
-                          navigator.clipboard?.writeText(currentWorld.id);
-                          setHudToast(lang === "es" ? "🌍 Código del mundo copiado" : "🌍 World code copied");
-                          setTimeout(() => setHudToast(null), 2500);
+                    <div className="voxel-inset p-3.5 flex flex-col gap-2">
+                      <div className="flex justify-between items-center">
+                        <span className="text-emerald-300 text-xs font-bold uppercase">
+                          {lang === "es" ? "Distancia de Simulación" : "Simulation Distance"}
+                        </span>
+                        <span className="text-white font-mono font-black text-xs bg-zinc-900 px-2 py-0.5 border border-white/10">
+                          {perfConfig.simulationDistance} Radio
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min="1"
+                        max="5"
+                        step="1"
+                        value={perfConfig.simulationDistance}
+                        onChange={(e) => {
+                          const updated: PerformanceConfig = { ...perfConfig, chunkPreset: "custom", simulationDistance: parseInt(e.target.value, 10) };
+                          setPerfConfig(updated);
+                          localStorage.setItem("minecraft_performance_config", JSON.stringify(updated));
                         }}
-                        className="bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-bold px-2.5 py-1 rounded-lg shrink-0 active:scale-95"
+                        className="w-full accent-emerald-400 h-2 bg-zinc-800 cursor-pointer"
+                      />
+                    </div>
+
+                    <div className="voxel-inset p-3.5 flex flex-col gap-2">
+                      <div className="flex justify-between items-center">
+                        <span className="text-zinc-200 text-xs font-bold uppercase">
+                          {lang === "es" ? "Límite de Entidades" : "Max Entities"}
+                        </span>
+                        <span className="text-white font-mono font-black text-xs bg-zinc-900 px-2 py-0.5 border border-white/10">
+                          {perfConfig.maxEntities}
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min="5"
+                        max="50"
+                        step="5"
+                        value={perfConfig.maxEntities}
+                        onChange={(e) => {
+                          const updated: PerformanceConfig = { ...perfConfig, chunkPreset: "custom", maxEntities: parseInt(e.target.value, 10) };
+                          setPerfConfig(updated);
+                          localStorage.setItem("minecraft_performance_config", JSON.stringify(updated));
+                        }}
+                        className="w-full accent-emerald-400 h-2 bg-zinc-800 cursor-pointer"
+                      />
+                    </div>
+
+                    <div className="voxel-inset p-3.5 flex flex-col gap-2">
+                      <div className="flex justify-between items-center">
+                        <span className="text-zinc-200 text-xs font-bold uppercase">
+                          {lang === "es" ? "Chunks por Tick" : "Max Chunks / Tick"}
+                        </span>
+                        <span className="text-white font-mono font-black text-xs bg-zinc-900 px-2 py-0.5 border border-white/10">
+                          {perfConfig.maxConcurrentChunks}
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min="1"
+                        max="8"
+                        step="1"
+                        value={perfConfig.maxConcurrentChunks}
+                        onChange={(e) => {
+                          const updated: PerformanceConfig = { ...perfConfig, chunkPreset: "custom", maxConcurrentChunks: parseInt(e.target.value, 10) };
+                          setPerfConfig(updated);
+                          localStorage.setItem("minecraft_performance_config", JSON.stringify(updated));
+                        }}
+                        className="w-full accent-emerald-400 h-2 bg-zinc-800 cursor-pointer"
+                      />
+                    </div>
+                  </div>
+                </>
+              )}
+
+              {/* 5. AUDIO */}
+              {settingsSection === "audio" && (
+                <>
+                  <div className="voxel-card p-4 flex flex-col gap-3">
+                    <span className="text-emerald-300 text-xs font-black uppercase tracking-wider flex items-center gap-2">
+                      <i className="fas fa-compact-disc" />
+                      <span>{lang === "es" ? "Motor de Banda Sonora y Música" : "Soundtrack Engine"}</span>
+                    </span>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          resumeAudio();
+                          setMusicContext(isInWorldScene ? "world" : "menu");
+                          setMusicMode("soundtrack");
+                          setMusicModeState("soundtrack");
+                          setIsProceduralActive(true);
+                          setIsMusicPlayingState(false);
+                          setTimeout(() => setCurrentTrackTitle(getMusicTrackTitle()), 100);
+                        }}
+                        className={`voxel-btn p-3 flex-col gap-1 text-center ${musicMode === "soundtrack" ? "voxel-btn-primary" : ""}`}
                       >
-                        <i className="fas fa-copy mr-1" />
-                        {lang === "es" ? "Copiar" : "Copy"}
+                        <span className="text-lg">🎵</span>
+                        <span className="text-[11px]">Banda Sonora</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          resumeAudio();
+                          setMusicMode("c418");
+                          setMusicModeState("c418");
+                          setIsProceduralActive(true);
+                          setIsMusicPlayingState(false);
+                          setTimeout(() => setCurrentTrackTitle(getMusicTrackTitle()), 100);
+                        }}
+                        className={`voxel-btn p-3 flex-col gap-1 text-center ${musicMode === "c418" ? "voxel-btn-primary" : ""}`}
+                      >
+                        <span className="text-lg">🎹</span>
+                        <span className="text-[11px]">C418 Piano</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          resumeAudio();
+                          setMusicMode("chiptune");
+                          setMusicModeState("chiptune");
+                          setIsProceduralActive(true);
+                          setIsMusicPlayingState(false);
+                          setTimeout(() => setCurrentTrackTitle(getMusicTrackTitle()), 100);
+                        }}
+                        className={`voxel-btn p-3 flex-col gap-1 text-center ${musicMode === "chiptune" ? "voxel-btn-amber" : ""}`}
+                      >
+                        <span className="text-lg">🕹️</span>
+                        <span className="text-[11px]">Retro 8-Bit</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMusicMode("custom");
+                          setMusicModeState("custom");
+                          setIsProceduralActive(false);
+                          if (isCustomMusicLoaded()) {
+                            playCustomBackgroundMusic();
+                            setIsMusicPlayingState(true);
+                          }
+                          setTimeout(() => setCurrentTrackTitle(getMusicTrackTitle()), 100);
+                        }}
+                        className={`voxel-btn p-3 flex-col gap-1 text-center ${musicMode === "custom" ? "voxel-btn-sky" : ""}`}
+                      >
+                        <span className="text-lg">📁</span>
+                        <span className="text-[11px]">MP3 Propio</span>
                       </button>
                     </div>
+
+                    {/* Now Playing + Upload MP3 */}
+                    <div className="voxel-inset p-3 flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-center gap-3 min-w-0 flex-1">
+                        <div className="flex items-center gap-1 h-4 text-emerald-400 shrink-0">
+                          <span className="w-1 h-3.5 bg-emerald-400 animate-pulse" />
+                          <span className="w-1 h-5 bg-emerald-400 animate-pulse delay-100" />
+                          <span className="w-1 h-2.5 bg-emerald-400 animate-pulse delay-200" />
+                        </div>
+                        <div className="flex flex-col min-w-0">
+                          <span className="text-zinc-400 text-[10px] uppercase font-bold tracking-wider">
+                            {lang === "es" ? "Pista en Reproducción:" : "Now Playing:"}
+                          </span>
+                          <span className="text-emerald-300 font-black truncate text-xs">{currentTrackTitle}</span>
+                        </div>
+                      </div>
+                      {(musicMode === "c418" || (musicMode === "soundtrack" && currentWorld !== null)) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            resumeAudio();
+                            skipToNextTrack();
+                            setTimeout(() => setCurrentTrackTitle(getMusicTrackTitle()), 150);
+                          }}
+                          className="voxel-btn voxel-btn-primary px-3 text-xs shrink-0"
+                        >
+                          <span>{lang === "es" ? "Siguiente" : "Next"}</span>
+                          <i className="fas fa-forward-step" />
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="flex flex-col gap-2">
+                      <label className="voxel-btn w-full px-3 text-xs cursor-pointer">
+                        <i className="fas fa-cloud-arrow-up text-sky-400" />
+                        <span>{lang === "es" ? "Cargar Archivo MP3 para Música" : "Upload MP3 File"}</span>
+                        <input
+                          type="file"
+                          accept="audio/mp3,audio/*"
+                          onChange={(e) => {
+                            handleMusicUpload(e);
+                            setMusicModeState("custom");
+                            setTimeout(() => setCurrentTrackTitle(getMusicTrackTitle()), 200);
+                          }}
+                          className="hidden"
+                        />
+                      </label>
+                      {musicFileName && (
+                        <div className="voxel-inset p-2.5 flex items-center justify-between gap-2">
+                          <span className="text-white text-xs truncate font-mono">{musicFileName}</span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (isMusicPlaying) {
+                                pauseCustomBackgroundMusic();
+                                setIsMusicPlayingState(false);
+                              } else {
+                                playCustomBackgroundMusic();
+                                setIsMusicPlayingState(true);
+                                setMusicModeState("custom");
+                              }
+                            }}
+                            className={`voxel-btn px-3 text-xs ${isMusicPlaying ? "voxel-btn-danger" : "voxel-btn-primary"}`}
+                          >
+                            {isMusicPlaying ? "Pausar" : "Reproducir"}
+                          </button>
+                        </div>
+                      )}
+                    </div>
                   </div>
-                )}
 
-                <span className="text-emerald-400 text-[10px] font-bold uppercase tracking-wider">
-                  {lang === "es" ? "Tu Identificador de Sesión" : "Session Player ID"}
-                </span>
-                <div className="flex items-center justify-between bg-zinc-950/70 p-2.5 rounded-xl border border-white/5 gap-2">
-                  <span className="text-white font-mono text-xs truncate">{currentUniqueId}</span>
-                  <button
-                    onClick={() => {
-                      navigator.clipboard?.writeText(currentUniqueId);
-                      setHudToast(lang === "es" ? "📋 ID de jugador copiado al portapapeles" : "📋 Player ID copied to clipboard");
-                      setTimeout(() => setHudToast(null), 2500);
-                    }}
-                    className="bg-zinc-800 hover:bg-zinc-700 text-white text-[10px] font-bold px-2.5 py-1 rounded-lg shrink-0 border border-white/10 active:scale-95"
-                  >
-                    <i className="fas fa-copy mr-1" />
-                    Copiar
-                  </button>
-                </div>
-              </div>
+                  {/* 6-Channel Mixer */}
+                  <div className="voxel-card p-4 flex flex-col gap-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-emerald-300 text-xs font-black uppercase tracking-wider flex items-center gap-2">
+                        <i className="fas fa-sliders" />
+                        <span>{lang === "es" ? "Mezclador de Audio (6 Canales)" : "Audio Mixer (6 Channels)"}</span>
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            resumeAudio();
+                            playUiClickSound("confirm");
+                          }}
+                          className="voxel-btn voxel-btn-sky px-3 text-[11px]"
+                        >
+                          <i className="fas fa-bell" />
+                          <span>{lang === "es" ? "Probar UI" : "Test UI"}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            resumeAudio();
+                            const defaults: Record<AudioChannel, number> = {
+                              master: 0.85,
+                              music: 0.65,
+                              ambient: 0.65,
+                              ui: 0.85,
+                              sfx: 0.85,
+                              creatures: 0.85,
+                            };
+                            (Object.keys(defaults) as AudioChannel[]).forEach((ch) => {
+                              setAudioChannelVolume(ch, defaults[ch]);
+                            });
+                            setCustomBackgroundMusicVolume(defaults.music);
+                            setMusicVolume(defaults.music);
+                            setAudioChannelVolumes(getAudioChannelVolumes());
+                            playUiClickSound("confirm");
+                          }}
+                          className="voxel-btn px-3 text-[11px]"
+                        >
+                          {lang === "es" ? "Restablecer" : "Reset"}
+                        </button>
+                      </div>
+                    </div>
 
-              {/* Jugadores Activos en el Mundo */}
-              <div className="bg-zinc-900/60 p-3.5 rounded-2xl border border-white/5 flex flex-col gap-2">
-                <div className="flex justify-between items-center">
-                  <span className="text-emerald-400 text-[10px] font-bold uppercase tracking-wider flex items-center gap-1.5">
-                    <i className="fas fa-user-group text-xs" />
-                    <span>{lang === "es" ? "Jugadores en el Mundo" : "Players in World"} ({activePlayers.length + 1})</span>
-                  </span>
-                </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      {([
+                        { id: "master" as AudioChannel, icon: "fa-volume-high", labelEs: "Maestro General", labelEn: "Master Output", color: "accent-emerald-400" },
+                        { id: "music" as AudioChannel, icon: "fa-music", labelEs: "Música y Discos", labelEn: "Music & Discs", color: "accent-sky-400" },
+                        { id: "ambient" as AudioChannel, icon: "fa-wind", labelEs: "Ambiente y Clima", labelEn: "Ambient & Weather", color: "accent-cyan-400" },
+                        { id: "creatures" as AudioChannel, icon: "fa-paw", labelEs: "Criaturas y Mobs 3D", labelEn: "3D Creatures & Mobs", color: "accent-rose-400" },
+                        { id: "ui" as AudioChannel, icon: "fa-hand-pointer", labelEs: "Interfaz y Botones", labelEn: "UI & Buttons", color: "accent-indigo-400" },
+                        { id: "sfx" as AudioChannel, icon: "fa-hammer", labelEs: "Efectos del Juego", labelEn: "Gameplay SFX", color: "accent-amber-400" },
+                      ]).map((ch) => {
+                        const val = audioChannelVolumes[ch.id] ?? 0.8;
+                        return (
+                          <div key={ch.id} className="voxel-inset p-3 flex flex-col gap-2">
+                            <div className="flex items-center justify-between text-xs">
+                              <span className="text-zinc-200 font-bold flex items-center gap-2">
+                                <i className={`fas ${ch.icon} text-emerald-400 w-4 text-center`} />
+                                <span>{lang === "es" ? ch.labelEs : ch.labelEn}</span>
+                              </span>
+                              <span className="text-white font-mono font-black text-[11px] bg-zinc-900 px-2 py-0.5 border border-white/10 tabular-nums">
+                                {Math.round(val * 100)}%
+                              </span>
+                            </div>
+                            <input
+                              type="range"
+                              min="0"
+                              max="1"
+                              step="0.01"
+                              value={val}
+                              onChange={(e) => {
+                                const nextVal = parseFloat(e.target.value);
+                                setAudioChannelVolume(ch.id, nextVal);
+                                if (ch.id === "music") {
+                                  setCustomBackgroundMusicVolume(nextVal);
+                                  setMusicVolume(nextVal);
+                                }
+                                setAudioChannelVolumes(getAudioChannelVolumes());
+                              }}
+                              className={`w-full ${ch.color} h-2 bg-zinc-800 cursor-pointer`}
+                            />
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </>
+              )}
 
-                <div className="flex flex-col gap-1.5 mt-1">
-                  {/* Tú */}
-                  <div className="flex items-center justify-between bg-emerald-950/20 border border-emerald-500/30 p-2 rounded-xl text-xs">
-                    <div className="flex items-center gap-2">
-                      <span className="w-2 h-2 rounded-full bg-emerald-400" />
-                      <span className="text-white font-bold">
-                        {currentUser || "Tú"}{" "}
-                        <span className="text-emerald-400 text-[10px]">
-                          (Tú){customSkin.monkeyMode ? " 🐒" : ""}
+              {/* 6. CONTROLES */}
+              {settingsSection === "controls" && (
+                <>
+                  <div className="voxel-card p-4 flex flex-col gap-3">
+                    <span className="text-emerald-300 text-xs font-black uppercase tracking-wider flex items-center gap-2">
+                      <i className="fas fa-hand-pointer" />
+                      <span>{lang === "es" ? "Controles Táctiles y Accesibilidad" : "Touch Controls & Accessibility"}</span>
+                    </span>
+
+                    <div className="grid grid-cols-3 gap-2">
+                      {(["auto", "yes", "no"] as const).map((mode) => {
+                        const isActive = touchControlsMode === mode;
+                        const modeText =
+                          mode === "auto"
+                            ? (lang === "es" ? "Automático" : "Auto")
+                            : mode === "yes"
+                              ? (lang === "es" ? "Siempre Activo" : "Always On")
+                              : (lang === "es" ? "Oculto" : "Hidden");
+                        return (
+                          <button
+                            key={mode}
+                            type="button"
+                            onClick={() => {
+                              resumeAudio();
+                              playUiClickSound("tap");
+                              setTouchControlsMode(mode);
+                            }}
+                            className={`voxel-btn px-2 text-xs ${isActive ? "voxel-btn-primary" : ""}`}
+                          >
+                            {modeText}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                      <div className="voxel-inset p-3.5 flex flex-col gap-2">
+                        <div className="flex justify-between items-center text-xs">
+                          <span className="text-zinc-200 font-bold">
+                            {lang === "es" ? "Escala de Botones Táctiles" : "Touch HUD Scale"}
+                          </span>
+                          <span className="text-emerald-300 font-mono font-black bg-zinc-900 px-2 py-0.5 border border-white/10">
+                            {Math.round(touchHudScale * 100)}%
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min="0.8"
+                          max="1.25"
+                          step="0.05"
+                          value={touchHudScale}
+                          onChange={(e) => {
+                            const val = parseFloat(e.target.value);
+                            setTouchHudScale(val);
+                            try { localStorage.setItem("minecraft_touch_hud_scale", String(val)); } catch {}
+                          }}
+                          className="w-full accent-emerald-400 h-2 bg-zinc-800 cursor-pointer"
+                        />
+                      </div>
+
+                      <div className="voxel-inset p-3.5 flex flex-col justify-between gap-2">
+                        <span className="text-zinc-200 font-bold text-xs">
+                          {lang === "es" ? "Disposición de Mano" : "Handedness Layout"}
                         </span>
+                        <div className="grid grid-cols-2 gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              resumeAudio();
+                              playUiClickSound("tap");
+                              setTouchLeftHanded((prev) => {
+                                const next = !prev;
+                                try { localStorage.setItem("minecraft_touch_lefthanded", String(next)); } catch {}
+                                return next;
+                              });
+                            }}
+                            className={`voxel-btn px-2 text-[11px] ${touchLeftHanded ? "voxel-btn-sky" : ""}`}
+                          >
+                            {touchLeftHanded ? (lang === "es" ? "Modo Zurdo" : "Left-Handed") : (lang === "es" ? "Estándar" : "Standard")}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              resumeAudio();
+                              playUiClickSound("tap");
+                              setAutoJumpEnabled((prev) => {
+                                const next = !prev;
+                                localStorage.setItem("minecraft_autojump", String(next));
+                                return next;
+                              });
+                            }}
+                            className={`voxel-btn px-2 text-[11px] ${autoJumpEnabled ? "voxel-btn-primary" : ""}`}
+                          >
+                            {lang === "es" ? `Auto-Salto: ${autoJumpEnabled ? "SÍ" : "NO"}` : `Auto-Jump: ${autoJumpEnabled ? "ON" : "OFF"}`}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Mobile Web Auto-Rotation */}
+                    <div className="voxel-inset p-3.5 flex flex-col gap-2.5">
+                      <div className="flex items-center justify-between">
+                        <span className="text-zinc-200 font-bold text-xs flex items-center gap-2">
+                          <i className="fas fa-rotate text-emerald-400" />
+                          <span>{lang === "es" ? "Rotación en Teléfonos (Web)" : "Mobile Web Auto-Rotation"}</span>
+                        </span>
+                        <span className="text-[10px] font-mono text-zinc-400">
+                          {isPortrait ? (lang === "es" ? "Vertical" : "Portrait") : (lang === "es" ? "Horizontal" : "Landscape")}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-3 gap-2">
+                        {([
+                          { mode: "auto", labelEs: "Automática", labelEn: "Auto" },
+                          { mode: "landscape", labelEs: "Horizontal", labelEn: "Landscape" },
+                          { mode: "portrait", labelEs: "Vertical", labelEn: "Portrait" },
+                        ] as const).map((item) => {
+                          const isActive = webAutoRotateMode === item.mode;
+                          return (
+                            <button
+                              key={item.mode}
+                              type="button"
+                              onClick={() => {
+                                resumeAudio();
+                                playUiClickSound("tap");
+                                applyMobileRotationSelection(item.mode, item.mode !== "auto");
+                              }}
+                              className={`voxel-btn px-2 text-xs ${isActive ? "voxel-btn-primary" : ""}`}
+                            >
+                              {lang === "es" ? item.labelEs : item.labelEn}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      {sensorStatus === "needs_permission" && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            resumeAudio();
+                            applyMobileRotationSelection("auto", false);
+                          }}
+                          className="voxel-btn voxel-btn-sky w-full text-xs"
+                        >
+                          {lang === "es" ? "Activar Sensor de Giro en iPhone/Web" : "Enable Gyroscope Sensor"}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* PS4 DualShock 4 */}
+                  <div className="voxel-card p-4 flex flex-col gap-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-sky-300 text-xs font-black uppercase tracking-wider flex items-center gap-2">
+                        <i className="fab fa-playstation text-sm text-sky-400" />
+                        <span>{lang === "es" ? "Soporte PS4 / DualShock 4" : "PS4 / DualShock 4 Support"}</span>
+                      </span>
+                      <span
+                        className={`text-[10px] font-mono font-black px-2.5 py-0.5 border ${
+                          gamepadInfo.connected
+                            ? "bg-emerald-500/20 border-emerald-400/50 text-emerald-300"
+                            : "bg-zinc-900 border-white/10 text-zinc-400"
+                        }`}
+                      >
+                        {gamepadInfo.connected
+                          ? (gamepadInfo.isPlayStation ? "DualShock PS4 ✓" : "Gamepad ✓")
+                          : (lang === "es" ? "Esperando mando..." : "Waiting...")}
                       </span>
                     </div>
-                    <span className="text-zinc-400 font-mono text-[10px]">
-                      X:{Math.round(activePlayerPosRef.current.x)} Y:{Math.round(activePlayerPosRef.current.y - 55)} Z:{Math.round(activePlayerPosRef.current.z)}
-                    </span>
-                  </div>
 
-                  {/* Otros jugadores */}
-                  {activePlayers.map((p) => {
-                    const qColor =
-                      p.connectionQuality === "good"
-                        ? "bg-emerald-400"
-                        : p.connectionQuality === "fair"
-                          ? "bg-amber-400"
-                          : "bg-rose-400";
-                    return (
-                      <div key={p.id} className="flex items-center justify-between bg-zinc-950/50 border border-white/5 p-2 rounded-xl text-xs gap-2">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span className={`w-2 h-2 rounded-full shrink-0 ${qColor}`} title={p.connectionQuality || "good"} />
-                          <span className="text-white font-bold truncate">{p.name}</span>
-                          {p.animState?.monkeyMode && (
-                            <span className="text-[9px] bg-amber-500/20 text-amber-300 px-1.5 py-0.5 rounded font-mono shrink-0">🐒</span>
-                          )}
-                          {p.animState?.sprinting && (
-                            <span className="text-[9px] text-sky-300 shrink-0" title="Sprint">🏃</span>
-                          )}
-                          {p.animState?.crouching && (
-                            <span className="text-[9px] text-zinc-300 shrink-0" title="Agachado">🧎</span>
-                          )}
-                        </div>
-                        <div className="flex items-center gap-2 shrink-0">
-                          <span className="text-zinc-400 font-mono text-[10px]">
-                            X:{Math.round(p.pos?.x || 0)} Y:{Math.round((p.pos?.y || 80) - 55)} Z:{Math.round(p.pos?.z || 0)}
-                          </span>
-                          {currentWorld && (
+                    <div className="voxel-inset p-3 flex flex-col gap-1.5">
+                      <div className="flex justify-between items-center text-xs">
+                        <span className="text-zinc-200 font-bold">
+                          {lang === "es" ? "Sensibilidad Cámara (Stick R3)" : "Right Stick Sensitivity"}
+                        </span>
+                        <span className="text-white font-mono font-black bg-zinc-900 px-2 py-0.5 border border-white/10">
+                          {gamepadSensitivity.toFixed(1)}x
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min="0.4"
+                        max="2.4"
+                        step="0.1"
+                        value={gamepadSensitivity}
+                        onChange={(e) => {
+                          const val = parseFloat(e.target.value);
+                          setGamepadSensitivity(val);
+                          try { localStorage.setItem("minecraft_gamepad_sens", String(val)); } catch {}
+                        }}
+                        className="w-full accent-sky-400 h-2 bg-zinc-800 cursor-pointer"
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          resumeAudio();
+                          playUiClickSound("tap");
+                          const next = !gamepadInvertY;
+                          setGamepadInvertY(next);
+                          try { localStorage.setItem("minecraft_gamepad_invert_y", String(next)); } catch {}
+                        }}
+                        className={`voxel-btn px-3 text-xs ${gamepadInvertY ? "voxel-btn-sky" : ""}`}
+                      >
+                        <i className="fas fa-arrows-up-down" />
+                        <span>{lang === "es" ? `Invertir Eje Y: ${gamepadInvertY ? "SÍ" : "NO"}` : `Invert Y: ${gamepadInvertY ? "ON" : "OFF"}`}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          resumeAudio();
+                          playUiClickSound("tap");
+                          setSettingsSection("interface");
+                        }}
+                        className="voxel-btn voxel-btn-primary px-3 text-xs"
+                      >
+                        <i className="fas fa-tv" />
+                        <span>{lang === "es" ? "Ajustar Tamaño TV →" : "Adjust TV Size →"}</span>
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-[10px] font-mono text-zinc-300 voxel-inset p-3">
+                      <div><span className="text-sky-300 font-black">L3 Stick</span> {lang === "es" ? "Mover" : "Move"}</div>
+                      <div><span className="text-sky-300 font-black">R3 Stick</span> {lang === "es" ? "Cámara" : "Look"}</div>
+                      <div><span className="text-emerald-300 font-black">✕</span> {lang === "es" ? "Saltar / Aceptar" : "Jump / OK"}</div>
+                      <div><span className="text-rose-300 font-black">R2</span> {lang === "es" ? "Romper / Atacar" : "Break / Hit"}</div>
+                      <div><span className="text-emerald-300 font-black">L2</span> {lang === "es" ? "Poner / Abrir" : "Place / Use"}</div>
+                      <div><span className="text-amber-300 font-black">L1 / R1</span> {lang === "es" ? "Cambiar Bloque" : "Hotbar"}</div>
+                      <div><span className="text-pink-300 font-black">△</span> {lang === "es" ? "Inventario" : "Inventory"}</div>
+                      <div><span className="text-violet-300 font-black">□</span> {lang === "es" ? "Brocha / Comer" : "Brush / Eat"}</div>
+                      <div><span className="text-amber-300 font-black">Options</span> {lang === "es" ? "Pausa" : "Pause"}</div>
+                    </div>
+                  </div>
+                </>
+              )}
+
+              {/* 7. INTERFAZ */}
+              {settingsSection === "interface" && (
+                <>
+                  <div className="voxel-card p-4 flex flex-col gap-3.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-emerald-300 text-xs font-black uppercase tracking-wider flex items-center gap-2">
+                        <i className="fas fa-tv" />
+                        <span>{lang === "es" ? "Tamaño de Televisión y Área Segura" : "TV Display Size & Safe Area"}</span>
+                      </span>
+                      <span className="text-[10px] font-mono text-zinc-300 bg-zinc-950 px-2.5 py-1 border border-white/10">
+                        {screenSize.width}×{screenSize.height} {isTvModeActive ? "• TV" : ""}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-2">
+                      {([
+                        { id: "auto", es: "Automático", en: "Auto" },
+                        { id: "tv", es: "Modo TV", en: "TV Mode" },
+                        { id: "standard", es: "Estándar", en: "Standard" },
+                      ] as const).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => {
+                            resumeAudio();
+                            playUiClickSound("tap");
+                            setTvDisplayMode(opt.id);
+                            try { localStorage.setItem("minecraft_tv_mode", opt.id); } catch {}
+                            triggerTvBorderGuide();
+                          }}
+                          className={`voxel-btn px-2 text-xs ${tvDisplayMode === opt.id ? "voxel-btn-primary" : ""}`}
+                        >
+                          {lang === "es" ? opt.es : opt.en}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="voxel-inset p-3.5 flex flex-col gap-2">
+                      <div className="flex justify-between items-center text-xs">
+                        <span className="text-zinc-200 font-bold">
+                          {lang === "es" ? "Ajuste de Bordes del Televisor (Overscan)" : "TV Screen Border Fit (Overscan)"}
+                        </span>
+                        <span className="text-emerald-300 font-mono font-black bg-zinc-900 px-2 py-0.5 border border-white/10">
+                          {effectiveTvOverscan}%{tvOverscanCustom === null ? " (Auto)" : ""}
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min="85"
+                        max="100"
+                        step="1"
+                        value={effectiveTvOverscan}
+                        onChange={(e) => {
+                          const val = parseInt(e.target.value, 10);
+                          setTvOverscanCustom(val);
+                          try { localStorage.setItem("minecraft_tv_overscan", String(val)); } catch {}
+                          triggerTvBorderGuide();
+                        }}
+                        className="w-full accent-emerald-400 h-2 bg-zinc-800 cursor-pointer"
+                      />
+                      <div className="grid grid-cols-5 gap-1.5 mt-1">
+                        {[
+                          { val: null as number | null, label: "Auto" },
+                          { val: 100, label: "100%" },
+                          { val: 96, label: "96% TV" },
+                          { val: 92, label: "92% TV" },
+                          { val: 88, label: "88%" },
+                        ].map((preset) => {
+                          const isSel = preset.val === null ? tvOverscanCustom === null : tvOverscanCustom === preset.val;
+                          return (
                             <button
+                              key={preset.label}
+                              type="button"
                               onClick={() => {
-                                const tpPos = { x: (p.pos?.x || 0) + 1.5, y: (p.pos?.y || 80) + 0.5, z: (p.pos?.z || 0) + 1.5 };
-                                if (p.dimension && p.dimension !== dimension) {
-                                  setDimension(p.dimension as "overworld" | "nether");
-                                }
-                                setPlayerPos(tpPos);
-                                activePlayerPosRef.current = tpPos;
-                                setAppState("playing");
-                                setHudToast(`🌀 Teletransportado hacia ${p.name}`);
-                                setTimeout(() => setHudToast(null), 2500);
+                                resumeAudio();
+                                playUiClickSound("tap");
+                                setTvOverscanCustom(preset.val);
+                                try {
+                                  if (preset.val === null) localStorage.removeItem("minecraft_tv_overscan");
+                                  else localStorage.setItem("minecraft_tv_overscan", String(preset.val));
+                                } catch {}
+                                triggerTvBorderGuide();
                               }}
-                              className="bg-sky-600 hover:bg-sky-500 text-white text-[9px] font-black px-2 py-1 rounded-lg uppercase active:scale-95"
+                              className={`voxel-btn min-h-[38px] text-[10px] px-1 ${isSel ? "voxel-btn-primary" : ""}`}
                             >
-                              TP
+                              {preset.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="voxel-inset p-3.5 flex flex-col gap-2">
+                      <div className="flex justify-between items-center text-xs">
+                        <span className="text-zinc-200 font-bold">
+                          {lang === "es" ? "Escala de Interfaz Global / TV" : "Global / TV UI Scale"}
+                        </span>
+                        <div className="flex items-center gap-2">
+                          <span className="text-white font-mono font-black bg-zinc-900 px-2 py-0.5 border border-white/10">
+                            {Math.round(effectiveTvUiScale * 100)}%{tvUiScaleCustom === null ? " (Auto)" : ""}
+                          </span>
+                          {tvUiScaleCustom !== null && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setTvUiScaleCustom(null);
+                                try { localStorage.removeItem("minecraft_tv_ui_scale"); } catch {}
+                              }}
+                              className="voxel-btn min-h-[34px] px-2 text-[10px]"
+                            >
+                              Auto
                             </button>
                           )}
                         </div>
                       </div>
-                    );
-                  })}
-
-                  {activePlayers.length === 0 && (
-                    <div className="text-center text-zinc-500 text-xs py-3 italic">
-                      {lang === "es" ? "No hay otros jugadores en este mundo actualmente. ¡Invita a tus amigos!" : "No other players in this world right now. Invite friends!"}
+                      <input
+                        type="range"
+                        min="0.85"
+                        max="1.35"
+                        step="0.05"
+                        value={effectiveTvUiScale}
+                        onChange={(e) => {
+                          const val = parseFloat(e.target.value);
+                          setTvUiScaleCustom(val);
+                          try { localStorage.setItem("minecraft_tv_ui_scale", String(val)); } catch {}
+                        }}
+                        className="w-full accent-emerald-400 h-2 bg-zinc-800 cursor-pointer"
+                      />
                     </div>
-                  )}
-                </div>
-              </div>
+                  </div>
 
-              {/* Botones Rápidos de Red */}
-              <div className="grid grid-cols-2 gap-2 mt-1">
-                <button
-                  onClick={() => {
-                    resumeAudio();
-                    playUiClickSound("tap");
-                    setIsFriendsOpen(true);
-                  }}
-                  className="min-h-[42px] bg-purple-600/30 hover:bg-purple-600/40 border border-purple-500/40 text-purple-200 font-bold py-2.5 rounded-xl text-xs uppercase flex items-center justify-center gap-2 transition active:scale-95 cursor-pointer"
-                >
-                  <i className="fas fa-user-plus" />
-                  <span>{lang === "es" ? "Amigos e Invitaciones" : "Friends & Invites"}</span>
-                </button>
-                <button
-                  onClick={() => {
-                    resumeAudio();
-                    playUiClickSound("tap");
-                    setIsLeaderboardOpen(true);
-                  }}
-                  className="min-h-[42px] bg-amber-600/30 hover:bg-amber-600/40 border border-amber-500/40 text-amber-200 font-bold py-2.5 rounded-xl text-xs uppercase flex items-center justify-center gap-2 transition active:scale-95 cursor-pointer"
-                >
-                  <i className="fas fa-trophy" />
-                  <span>{lang === "es" ? "Clasificación Global" : "Leaderboard"}</span>
-                </button>
-              </div>
+                  {/* Quick Avatar / Character View & Monkey Mode */}
+                  <div className="voxel-card p-4 flex flex-col gap-3">
+                    <div className="flex items-center justify-between flex-wrap gap-2">
+                      <span className="text-emerald-300 text-xs font-black uppercase tracking-wider flex items-center gap-2">
+                        <i className="fas fa-user-astronaut" />
+                        <span>{lang === "es" ? "Apariencia Rápida del Jugador (Skin 3D)" : "Quick Player Appearance (3D Skin)"}</span>
+                      </span>
+                      <span className="text-[10px] font-mono text-zinc-400">
+                        {lang === "es" ? "Visible en 2ª/3ª persona y Red" : "Visible in 2nd/3rd person & Multi"}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2">
+                      {Object.values(CHARACTER_SKINS).map((skin) => {
+                        const isSkinOwned =
+                          skin.id === "dragon" ? (vipActive || mvpActive || ownedShopItems.includes("skin_dragon")) :
+                          skin.id === "angel" ? (vipActive || mvpActive || ownedShopItems.includes("skin_angel")) :
+                          skin.id === "titan" ? (vipActive || mvpActive || ownedShopItems.includes("skin_titan")) :
+                          skin.id === "poseidon" ? (vipActive || mvpActive || ownedShopItems.includes("skin_poseidon")) :
+                          skin.id === "obsidian" ? (mvpActive || ownedShopItems.includes("skin_obsidian")) :
+                          true;
+                        const isSelected = characterSkin === skin.id;
+                        return (
+                          <button
+                            key={skin.id}
+                            type="button"
+                            onClick={() => {
+                              resumeAudio();
+                              if (isSkinOwned) {
+                                handleSelectSkin(skin.id);
+                              } else {
+                                setShopCategory("skins");
+                                setSelectedProduct((`skin_${skin.id}`) as any);
+                                setPaymentMethod("indefs");
+                                setPaymentStep("form");
+                                setIsShopOpen(true);
+                              }
+                            }}
+                            className={`p-2.5 text-left transition-all flex items-center gap-2.5 cursor-pointer ${
+                              isSelected
+                                ? "voxel-card-selected"
+                                : isSkinOwned
+                                  ? "voxel-card hover:border-white/25"
+                                  : "voxel-card opacity-80"
+                            }`}
+                          >
+                            <div
+                              className="w-9 h-9 shrink-0 border border-white/25 flex flex-col overflow-hidden"
+                              style={{ backgroundColor: skin.id === "custom" ? customSkin.shirt : skin.shirt }}
+                            >
+                              <div className="h-4 w-full flex items-center justify-center" style={{ backgroundColor: skin.id === "custom" ? customSkin.skin : skin.skin }}>
+                                <div className="w-4 h-1" style={{ backgroundColor: skin.id === "custom" ? customSkin.eyes : skin.eyes }} />
+                              </div>
+                              <div className="flex-1 w-full flex items-center justify-center">
+                                <span className="w-2 h-2" style={{ backgroundColor: skin.id === "custom" ? customSkin.accent : skin.badgeColor }} />
+                              </div>
+                            </div>
+                            <div className="flex flex-col min-w-0 flex-1">
+                              <span className="text-xs font-black text-white truncate">
+                                {lang === "es" ? skin.nameEs : skin.nameEn}
+                              </span>
+                              <span className="text-[10px] font-mono uppercase text-zinc-400 truncate">
+                                {!isSkinOwned
+                                  ? (lang === "es" ? "Disponible (Tienda)" : "Available (Shop)")
+                                  : isSelected
+                                    ? (lang === "es" ? "Equipado" : "Equipped")
+                                    : (lang === "es" ? "Desbloqueado" : "Owned")}
+                              </span>
+                            </div>
+                            {isSelected ? (
+                              <i className="fas fa-check-circle text-emerald-400 text-sm shrink-0" />
+                            ) : !isSkinOwned ? (
+                              <i className="fas fa-lock text-amber-400 text-sm shrink-0" />
+                            ) : null}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="voxel-inset p-3.5 flex items-center justify-between gap-3">
+                      <div className="flex flex-col min-w-0">
+                        <span className="text-xs font-bold text-amber-300 flex items-center gap-1.5">
+                          <span>🐒</span>
+                          <span>{lang === "es" ? "Modo Mono (Animación Especial)" : "Monkey Mode (Special Animation)"}</span>
+                        </span>
+                        <span className="text-[11px] text-zinc-400 mt-0.5">
+                          {lang === "es"
+                            ? "Caminata agachada con nudillos, saltos ágiles e idle rascándose (Tecla M)"
+                            : "Knuckle-walk stance, agile hops & head-scratch idle (Key M)"}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          resumeAudio();
+                          handleToggleMonkeyMode();
+                        }}
+                        className={`voxel-btn px-4 text-xs shrink-0 ${customSkin.monkeyMode ? "voxel-btn-amber" : ""}`}
+                      >
+                        {customSkin.monkeyMode ? "ACTIVADO" : "OFF"}
+                      </button>
+                    </div>
+                  </div>
+                </>
+              )}
+
+              {/* 8. IDIOMA */}
+              {settingsSection === "language" && (
+                <div className="voxel-card p-4 flex flex-col gap-3.5">
+                  <span className="text-emerald-300 text-xs font-black uppercase tracking-wider flex items-center gap-2">
+                    <i className="fas fa-globe" />
+                    <span>{t.language}</span>
+                  </span>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                    {([
+                      { code: "es" as Language, name: "Español", region: "ES / LATAM" },
+                      { code: "en" as Language, name: "English", region: "US / UK" },
+                      { code: "fr" as Language, name: "Français", region: "FR / CA" },
+                      { code: "pt" as Language, name: "Português", region: "PT / BR" },
+                      { code: "de" as Language, name: "Deutsch", region: "DE / AT" },
+                    ]).map((item) => {
+                      const active = lang === item.code;
+                      return (
+                        <button
+                          key={item.code}
+                          type="button"
+                          onClick={() => {
+                            resumeAudio();
+                            playUiClickSound("confirm");
+                            setLang(item.code);
+                          }}
+                          className={`p-3.5 text-left transition flex items-center justify-between gap-2 cursor-pointer min-h-[60px] ${
+                            active ? "voxel-card-selected" : "voxel-card hover:border-white/25"
+                          }`}
+                        >
+                          <div className="flex flex-col">
+                            <span className="text-sm font-black text-white uppercase">{item.name}</span>
+                            <span className="text-[10px] font-mono text-zinc-400">{item.region}</span>
+                          </div>
+                          {active && <i className="fas fa-circle-check text-emerald-400 text-base" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* 9. CUENTA */}
+              {settingsSection === "account" && (
+                <>
+                  <div className="voxel-card p-4 flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <span
+                        className={`w-3 h-3 shrink-0 ${
+                          mpConnectionStatus === "connected"
+                            ? "bg-emerald-400"
+                            : mpConnectionStatus === "connecting" || mpConnectionStatus === "reconnecting"
+                              ? "bg-amber-400"
+                              : "bg-rose-400"
+                        }`}
+                      />
+                      <div className="flex flex-col min-w-0">
+                        <span className="text-white font-black text-sm">
+                          {mpConnectionStatus === "connected"
+                            ? (lang === "es" ? "Multijugador: Conectado" : "Multiplayer: Connected")
+                            : mpConnectionStatus === "reconnecting"
+                              ? (lang === "es" ? "Multijugador: Reconectando" : "Multiplayer: Reconnecting")
+                              : mpConnectionStatus === "connecting"
+                                ? (lang === "es" ? "Multijugador: Conectando" : "Multiplayer: Connecting")
+                                : (lang === "es" ? "Multijugador: Fuera de Mundo / Local" : "Multiplayer: Offline / Local")}
+                        </span>
+                        <span className="text-[11px] text-zinc-400 font-mono truncate">
+                          {mpLastSyncAt
+                            ? `Última sincronización: ${new Date(mpLastSyncAt).toLocaleTimeString()}`
+                            : "Firestore Realtime Synchronization"}
+                        </span>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        resumeAudio();
+                        playUiClickSound("tap");
+                        setIsAccountModalOpen(true);
+                      }}
+                      className="voxel-btn voxel-btn-sky px-4 text-xs"
+                    >
+                      <i className={`${googleUser ? "fab fa-google" : "fas fa-user-shield"}`} />
+                      <span>{googleUser ? (lang === "es" ? "Gestionar Google" : "Manage Google") : (lang === "es" ? "Conectar Cuenta" : "Sign In")}</span>
+                    </button>
+                  </div>
+
+                  <div className="voxel-card p-4 flex flex-col gap-3">
+                    {currentWorld && (
+                      <div className="flex flex-col gap-1.5 pb-2 border-b border-white/10">
+                        <span className="text-emerald-300 text-xs font-black uppercase tracking-wider">
+                          {lang === "es" ? "Código de este Mundo (Invita Amigos)" : "Current World Code (Invite Friends)"}
+                        </span>
+                        <div className="voxel-inset p-2.5 flex items-center justify-between gap-2">
+                          <span className="text-emerald-300 font-mono text-xs font-bold truncate">{currentWorld.id}</span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              navigator.clipboard?.writeText(currentWorld.id);
+                              setHudToast(lang === "es" ? "🌍 Código del mundo copiado" : "🌍 World code copied");
+                              setTimeout(() => setHudToast(null), 2500);
+                            }}
+                            className="voxel-btn voxel-btn-primary px-3 text-xs shrink-0"
+                          >
+                            <i className="fas fa-copy" />
+                            <span>{lang === "es" ? "Copiar" : "Copy"}</span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    <span className="text-emerald-300 text-xs font-black uppercase tracking-wider">
+                      {lang === "es" ? "Tu Identificador de Sesión" : "Session Player ID"}
+                    </span>
+                    <div className="voxel-inset p-2.5 flex items-center justify-between gap-2">
+                      <span className="text-white font-mono text-xs truncate">{currentUniqueId}</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigator.clipboard?.writeText(currentUniqueId);
+                          setHudToast(lang === "es" ? "📋 ID de jugador copiado al portapapeles" : "📋 Player ID copied to clipboard");
+                          setTimeout(() => setHudToast(null), 2500);
+                        }}
+                        className="voxel-btn px-3 text-xs shrink-0"
+                      >
+                        <i className="fas fa-copy" />
+                        <span>{lang === "es" ? "Copiar" : "Copy"}</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Active Players in World */}
+                  <div className="voxel-card p-4 flex flex-col gap-2.5">
+                    <span className="text-emerald-300 text-xs font-black uppercase tracking-wider flex items-center gap-2">
+                      <i className="fas fa-user-group" />
+                      <span>{lang === "es" ? "Jugadores en el Mundo" : "Players in World"} ({activePlayers.length + 1})</span>
+                    </span>
+
+                    <div className="flex flex-col gap-2">
+                      <div className="voxel-inset p-2.5 border-emerald-500/35 flex items-center justify-between text-xs">
+                        <div className="flex items-center gap-2">
+                          <span className="w-2.5 h-2.5 bg-emerald-400" />
+                          <span className="text-white font-bold">
+                            {currentUser || "Tú"} <span className="text-emerald-400 text-[11px]">(Tú){customSkin.monkeyMode ? " 🐒" : ""}</span>
+                          </span>
+                        </div>
+                        <span className="text-zinc-400 font-mono text-[11px]">
+                          X:{Math.round(activePlayerPosRef.current.x)} Y:{Math.round(activePlayerPosRef.current.y - 55)} Z:{Math.round(activePlayerPosRef.current.z)}
+                        </span>
+                      </div>
+
+                      {activePlayers.map((p) => (
+                        <div key={p.id} className="voxel-inset p-2.5 flex items-center justify-between text-xs gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span
+                              className={`w-2.5 h-2.5 shrink-0 ${
+                                p.connectionQuality === "good" ? "bg-emerald-400" : p.connectionQuality === "fair" ? "bg-amber-400" : "bg-rose-400"
+                              }`}
+                            />
+                            <span className="text-white font-bold truncate">{p.name}</span>
+                            {p.animState?.monkeyMode && <span className="text-[10px]">🐒</span>}
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <span className="text-zinc-400 font-mono text-[11px]">
+                              X:{Math.round(p.pos?.x || 0)} Y:{Math.round((p.pos?.y || 80) - 55)} Z:{Math.round(p.pos?.z || 0)}
+                            </span>
+                            {currentWorld && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const tpPos = { x: (p.pos?.x || 0) + 1.5, y: (p.pos?.y || 80) + 0.5, z: (p.pos?.z || 0) + 1.5 };
+                                  if (p.dimension && p.dimension !== dimension) {
+                                    setDimension(p.dimension as "overworld" | "nether");
+                                  }
+                                  setPlayerPos(tpPos);
+                                  activePlayerPosRef.current = tpPos;
+                                  setAppState("playing");
+                                  setHudToast(`🌀 Teletransportado hacia ${p.name}`);
+                                  setTimeout(() => setHudToast(null), 2500);
+                                }}
+                                className="voxel-btn voxel-btn-sky min-h-[34px] px-2.5 text-[10px]"
+                              >
+                                TP
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+
+                      {activePlayers.length === 0 && (
+                        <div className="text-center text-zinc-400 text-xs py-3">
+                          {lang === "es" ? "No hay otros jugadores en este mundo actualmente." : "No other players in this world right now."}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          resumeAudio();
+                          playUiClickSound("tap");
+                          setIsFriendsOpen(true);
+                        }}
+                        className="voxel-btn voxel-btn-purple px-3 text-xs"
+                      >
+                        <i className="fas fa-user-plus" />
+                        <span>{lang === "es" ? "Amigos e Invitaciones" : "Friends & Invites"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          resumeAudio();
+                          playUiClickSound("tap");
+                          setIsLeaderboardOpen(true);
+                        }}
+                        className="voxel-btn voxel-btn-amber px-3 text-xs"
+                      >
+                        <i className="fas fa-trophy" />
+                        <span>{lang === "es" ? "Clasificación Global" : "Leaderboard"}</span>
+                      </button>
+                    </div>
+                  </div>
+                </>
+              )}
+
+              {/* 10. SEGURIDAD */}
+              {settingsSection === "security" && (
+                <>
+                  <div className="voxel-card p-4 flex flex-col gap-3">
+                    <span className="text-emerald-300 text-xs font-black uppercase tracking-wider flex items-center gap-2">
+                      <i className="fas fa-shield-heart" />
+                      <span>{lang === "es" ? "Copias de Seguridad y Portabilidad de Mundos" : "World Backups & Recovery"}</span>
+                    </span>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          resumeAudio();
+                          playUiClickSound("tap");
+                          setIsRecoveryModalOpen(true);
+                        }}
+                        className="voxel-btn voxel-btn-primary px-3 text-xs"
+                      >
+                        <i className="fas fa-shield-heart" />
+                        <span>{lang === "es" ? "Centro de Recuperación (IndexedDB)" : "Backups & Recovery Center"}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          resumeAudio();
+                          playUiClickSound("confirm");
+                          handleExportFullRecoveryBundle();
+                        }}
+                        className="voxel-btn voxel-btn-sky px-3 text-xs"
+                      >
+                        <i className="fas fa-box-archive" />
+                        <span>{lang === "es" ? "Exportar Todo (.json)" : "Full Backup Bundle"}</span>
+                      </button>
+                    </div>
+
+                    {currentWorld && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <button
+                          type="button"
+                          onClick={handleManualSave}
+                          className="voxel-btn voxel-btn-primary px-3 text-xs"
+                        >
+                          <i className="fas fa-save" />
+                          <span>{lang === "es" ? "Guardar Mundo Ahora" : "Save Now"}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleExportWorld()}
+                          className="voxel-btn voxel-btn-purple px-3 text-xs"
+                        >
+                          <i className="fas fa-file-export" />
+                          <span>{lang === "es" ? "Exportar Mundo JSON" : "Export World JSON"}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const farPos = { x: 1515, y: 110, z: 1515 };
+                            setPlayerPos(farPos);
+                            activePlayerPosRef.current = farPos;
+                            setAppState("playing");
+                            setHudToast(lang === "es" ? "👾 ¡Viajado a los FAR LANDS (X:1515, Z:1515)!" : "👾 Traveled to the FAR LANDS (X:1515, Z:1515)!");
+                            setTimeout(() => setHudToast(null), 3000);
+                          }}
+                          className="sm:col-span-2 voxel-btn voxel-btn-amber px-3 text-xs"
+                        >
+                          <i className="fas fa-compass" />
+                          <span>{lang === "es" ? "Viajar a los Far Lands (X:1515, Z:1515)" : "Travel to Far Lands"}</span>
+                        </button>
+                      </div>
+                    )}
+
+                    <label className="voxel-btn w-full px-3 text-xs cursor-pointer">
+                      <i className="fas fa-file-import text-emerald-400" />
+                      <span>{lang === "es" ? "Importar Mundo desde Archivo (.json)" : "Import World (.json)"}</span>
+                      <input type="file" accept=".json" onChange={handleImportWorld} className="hidden" />
+                    </label>
+                  </div>
+
+                  {/* World Procedural Noise Controls */}
+                  <div className="voxel-card p-4 flex flex-col gap-3">
+                    <div className="flex justify-between items-center border-b border-white/10 pb-2">
+                      <span className="text-emerald-300 text-xs font-black uppercase tracking-wider font-mono">
+                        ⚙️ {lang === "es" ? "Ajustes de Ruido Procedural del Mundo" : "Procedural Noise Guards"}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const reset = { ...DEFAULT_NOISE_CONFIG };
+                          setNoiseConfig(reset);
+                          localStorage.setItem("minecraft_noise_config", JSON.stringify(reset));
+                        }}
+                        className="voxel-btn voxel-btn-danger min-h-[36px] px-3 text-[11px]"
+                      >
+                        {lang === "es" ? "Restablecer" : "Reset"}
+                      </button>
+                    </div>
+
+                    <div className="flex flex-col gap-2">
+                      <div className="voxel-inset p-3 flex items-center justify-between gap-2">
+                        <span className="text-white text-xs font-bold">1. Simplex Noise 3D (Cuevas)</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const updated = { ...noiseConfig, simplex3DEnabled: !noiseConfig.simplex3DEnabled };
+                            setNoiseConfig(updated);
+                            localStorage.setItem("minecraft_noise_config", JSON.stringify(updated));
+                          }}
+                          className={`voxel-btn min-h-[36px] px-3 text-xs ${noiseConfig.simplex3DEnabled ? "voxel-btn-primary" : ""}`}
+                        >
+                          {noiseConfig.simplex3DEnabled ? "ON" : "OFF"}
+                        </button>
+                      </div>
+
+                      <div className="voxel-inset p-3 flex items-center justify-between gap-2">
+                        <span className="text-white text-xs font-bold">2. Ridged Noise (Montañas Suaves)</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const updated = { ...noiseConfig, ridgedEnabled: !noiseConfig.ridgedEnabled };
+                            setNoiseConfig(updated);
+                            localStorage.setItem("minecraft_noise_config", JSON.stringify(updated));
+                          }}
+                          className={`voxel-btn min-h-[36px] px-3 text-xs ${noiseConfig.ridgedEnabled ? "voxel-btn-primary" : ""}`}
+                        >
+                          {noiseConfig.ridgedEnabled ? "ON" : "OFF"}
+                        </button>
+                      </div>
+
+                      <div className="voxel-inset p-3 flex items-center justify-between gap-2">
+                        <span className="text-white text-xs font-bold">3. FBM Fractal (Relieve)</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const updated = { ...noiseConfig, fbmEnabled: !noiseConfig.fbmEnabled };
+                            setNoiseConfig(updated);
+                            localStorage.setItem("minecraft_noise_config", JSON.stringify(updated));
+                          }}
+                          className={`voxel-btn min-h-[36px] px-3 text-xs ${noiseConfig.fbmEnabled ? "voxel-btn-primary" : ""}`}
+                        >
+                          {noiseConfig.fbmEnabled ? "ON" : "OFF"}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </>
+              )}
             </div>
-          )}
-
-          {/* Tab 6: 🩺 SISTEMA & DIAGNÓSTICO EN VIVO */}
-          {settingsSection === "diagnostics" && (
-            <div className="flex flex-col w-full gap-3 flex-1 min-h-0 overflow-y-auto pr-1">
-              <div className="bg-zinc-900/80 border border-white/10 rounded-2xl p-3.5 flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h3 className="text-xs font-black uppercase tracking-wider text-emerald-300 flex items-center gap-1.5">
-                    <i className="fas fa-heart-pulse" />
-                    <span>{lang === "es" ? "Diagnóstico en Vivo del Sistema" : "Live System Diagnostics"}</span>
-                  </h3>
-                  <p className="text-[10px] font-mono text-zinc-400 mt-0.5">
-                    {diagnosticsSnapshot?.checkedAt
-                      ? `${lang === "es" ? "Última medición:" : "Last checked:"} ${new Date(diagnosticsSnapshot.checkedAt).toLocaleTimeString()}${diagnosticsSnapshot.latencyMs !== null ? ` · ${diagnosticsSnapshot.latencyMs}ms` : ""}`
-                      : lang === "es" ? "Comprobando servicios..." : "Checking services..."}
-                  </p>
-                </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={diagnosticsLoading}
-                    onClick={() => {
-                      playUiClickSound("tap");
-                      void runSystemDiagnostics();
-                    }}
-                    className="min-h-[38px] px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:bg-zinc-800 text-white text-[11px] font-black uppercase cursor-pointer flex items-center gap-1.5"
-                  >
-                    <i className={`fas ${diagnosticsLoading ? "fa-spinner fa-spin" : "fa-rotate"}`} />
-                    <span>{lang === "es" ? "Actualizar" : "Refresh"}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      playUiClickSound("confirm");
-                      setMcpPairEpoch((n) => n + 1);
-                      setTimeout(() => void runSystemDiagnostics(), 450);
-                    }}
-                    className="min-h-[38px] px-3 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-black uppercase cursor-pointer flex items-center gap-1.5"
-                  >
-                    <i className="fas fa-plug" />
-                    <span>{lang === "es" ? "Reconectar MCP" : "Reconnect MCP"}</span>
-                  </button>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                {/* 1. Render */}
-                <div className="bg-zinc-900/75 border border-white/10 rounded-xl p-3 flex flex-col gap-1">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-black text-white flex items-center gap-1.5">
-                      <i className="fas fa-server text-sky-400" /> Render / HTTP
-                    </span>
-                    <span className={`text-[10px] font-mono font-black px-2 py-0.5 rounded ${diagnosticsSnapshot?.renderOk ? "bg-emerald-500/20 text-emerald-300" : "bg-rose-500/20 text-rose-300"}`}>
-                      {diagnosticsSnapshot?.renderOk ? "OK" : "OFFLINE"}
-                    </span>
-                  </div>
-                  <p className="text-[10px] font-mono text-zinc-400 truncate">
-                    Host: {diagnosticsSnapshot?.renderHost || (typeof window !== "undefined" ? window.location.host : "localhost:3000")}
-                    {diagnosticsSnapshot?.latencyMs !== null && diagnosticsSnapshot?.latencyMs !== undefined ? ` · ${diagnosticsSnapshot.latencyMs} ms` : ""}
-                  </p>
-                </div>
-
-                {/* 2. Firebase */}
-                <div className="bg-zinc-900/75 border border-white/10 rounded-xl p-3 flex flex-col gap-1">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-black text-white flex items-center gap-1.5">
-                      <i className="fas fa-fire text-amber-400" /> Firebase
-                    </span>
-                    <span className={`text-[10px] font-mono font-black px-2 py-0.5 rounded ${diagnosticsSnapshot?.firebaseAuthOk ? (diagnosticsSnapshot?.firestorePaused ? "bg-amber-500/20 text-amber-300" : "bg-emerald-500/20 text-emerald-300") : "bg-zinc-800 text-zinc-400"}`}>
-                      {diagnosticsSnapshot?.firebaseAuthOk ? (diagnosticsSnapshot?.firestorePaused ? "QUOTA PAUSED" : "CONECTADO") : "INVITADO"}
-                    </span>
-                  </div>
-                  <p className="text-[10px] font-mono text-zinc-400 truncate">
-                    {diagnosticsSnapshot?.firebaseAuthOk
-                      ? `Auth activo · Cuenta vinculada`
-                      : lang === "es" ? "Sin sesión Google/Firebase Auth activa" : "No active Firebase Auth user"}
-                  </p>
-                </div>
-
-                {/* 3. Sesión */}
-                <div className="bg-zinc-900/75 border border-white/10 rounded-xl p-3 flex flex-col gap-1">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-black text-white flex items-center gap-1.5">
-                      <i className="fas fa-user-shield text-indigo-400" /> {lang === "es" ? "Sesión" : "Session"}
-                    </span>
-                    <span className={`text-[10px] font-mono font-black px-2 py-0.5 rounded ${diagnosticsSnapshot?.sessionDiagnostics?.hasToken ? "bg-emerald-500/20 text-emerald-300" : "bg-amber-500/20 text-amber-300"}`}>
-                      {diagnosticsSnapshot?.sessionDiagnostics?.hasToken ? "ACTIVA" : "LOCAL"}
-                    </span>
-                  </div>
-                  <p className="text-[10px] font-mono text-zinc-400 truncate">
-                    Usuario: {currentUser || "Invitado"} · Pairing: {diagnosticsSnapshot?.sessionDiagnostics?.pairingCodeConfigured ? "OK" : "Pendiente"}
-                  </p>
-                </div>
-
-                {/* 4. Mundo */}
-                <div className="bg-zinc-900/75 border border-white/10 rounded-xl p-3 flex flex-col gap-1">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-black text-white flex items-center gap-1.5">
-                      <i className="fas fa-globe text-emerald-400" /> {lang === "es" ? "Mundo" : "World"}
-                    </span>
-                    <span className={`text-[10px] font-mono font-black px-2 py-0.5 rounded ${currentWorld ? "bg-emerald-500/20 text-emerald-300" : "bg-zinc-800 text-zinc-400"}`}>
-                      {currentWorld ? (currentWorld.worldType === "debug" ? "DEBUG" : currentWorld.gameMode.toUpperCase()) : "MENÚ"}
-                    </span>
-                  </div>
-                  <p className="text-[10px] font-mono text-zinc-400 truncate">
-                    {currentWorld
-                      ? `${currentWorld.name} · Dim: ${dimension} · ${activePlayers.length + 1} jug.`
-                      : lang === "es" ? "Ningún mundo activo cargado" : "No active world loaded"}
-                  </p>
-                </div>
-
-                {/* 5. MCP */}
-                <div className="bg-zinc-900/75 border border-white/10 rounded-xl p-3 flex flex-col gap-1">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-black text-white flex items-center gap-1.5">
-                      <i className="fas fa-diagram-project text-purple-400" /> MCP / OAuth
-                    </span>
-                    <span className={`text-[10px] font-mono font-black px-2 py-0.5 rounded ${diagnosticsSnapshot?.mcpToolsCount ? "bg-emerald-500/20 text-emerald-300" : "bg-amber-500/20 text-amber-300"}`}>
-                      {diagnosticsSnapshot?.mcpToolsCount ? `${diagnosticsSnapshot.mcpToolsCount} TOOLS` : "VERIFICAR"}
-                    </span>
-                  </div>
-                  <p className="text-[10px] font-mono text-zinc-400 truncate">
-                    OAuth RS256: {diagnosticsSnapshot?.mcpOAuthEnabled ? "Configurado" : "Local/Env"} · Bridge: {diagnosticsSnapshot?.bridgePaired ? `Paired (${diagnosticsSnapshot.bridgeActiveCount})` : "Sin enlazar"}
-                  </p>
-                </div>
-
-                {/* 6. SSE */}
-                <div className="bg-zinc-900/75 border border-white/10 rounded-xl p-3 flex flex-col gap-1">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-black text-white flex items-center gap-1.5">
-                      <i className="fas fa-satellite-dish text-cyan-400" /> SSE Stream
-                    </span>
-                    <span className={`text-[10px] font-mono font-black px-2 py-0.5 rounded uppercase ${
-                      mcpSseStatus === "connected"
-                        ? "bg-emerald-500/20 text-emerald-300"
-                        : mcpSseStatus === "connecting" || mcpSseStatus === "reconnecting"
-                        ? "bg-amber-500/20 text-amber-300"
-                        : mcpSseStatus === "blocked"
-                        ? "bg-rose-500/20 text-rose-300"
-                        : "bg-zinc-800 text-zinc-400"
-                    }`}>
-                      {mcpSseStatus}
-                    </span>
-                  </div>
-                  <p className="text-[10px] font-mono text-zinc-400 truncate">
-                    {mcpLastError ? `Error: ${mcpLastError}` : currentWorld ? "EventSource listo en mundo" : "Se activa al entrar a un mundo"}
-                  </p>
-                </div>
-
-                {/* 7. Gemini */}
-                <div className="bg-zinc-900/75 border border-white/10 rounded-xl p-3 flex flex-col gap-1 sm:col-span-2">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-black text-white flex items-center gap-1.5">
-                      <span>✨</span> Gemini IA
-                    </span>
-                    <span className={`text-[10px] font-mono font-black px-2 py-0.5 rounded ${diagnosticsSnapshot?.geminiConfigured ? "bg-emerald-500/20 text-emerald-300" : "bg-amber-500/20 text-amber-300"}`}>
-                      {diagnosticsSnapshot?.geminiConfigured ? "CONECTADO" : "SIN CLAVE SERVIDOR"}
-                    </span>
-                  </div>
-                  <p className="text-[10px] font-mono text-zinc-400 truncate">
-                    Modelo: {diagnosticsSnapshot?.geminiModel || geminiServerStatus.model} · RAM: {diagnosticsSnapshot?.deviceMemoryGb ? `${diagnosticsSnapshot.deviceMemoryGb} GB` : "N/D"} · CPU: {diagnosticsSnapshot?.hardwareConcurrency ? `${diagnosticsSnapshot.hardwareConcurrency} núcleos` : "N/D"} · Perfil móvil/4GB: {perfConfig.reduceVisualEffects ? "Optimizado" : "Estándar"}
-                  </p>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* Action Bar: Botón Volver */}
-          <div className="w-full pt-2.5 sm:pt-4 mt-1.5 sm:mt-2 border-t border-white/10 flex items-center gap-3 shrink-0">
-            <button
-              onClick={() => {
-                resumeAudio();
-                setAppState(currentWorld ? "playing" : "menu");
-              }}
-              className="w-full bg-gradient-to-r from-emerald-600 to-teal-600 hover:brightness-110 text-white font-black py-2.5 sm:py-3 rounded-2xl text-center uppercase tracking-wider transition-all active:scale-[0.98] shadow-xl shadow-emerald-500/20 text-xs sm:text-sm flex items-center justify-center gap-2 cursor-pointer"
-            >
-              <i className="fas fa-arrow-left" />
-              <span>{currentWorld ? (lang === "es" ? "VOLVER AL JUEGO" : "BACK TO GAME") : (lang === "es" ? "VOLVER AL MENÚ" : "BACK TO MENU")}</span>
-            </button>
           </div>
         </div>
         {!asOverlay && renderLeaderboardModal()}
@@ -19447,7 +21049,7 @@ const App: React.FC = () => {
         const current = prev[fKey] || { ...EMPTY_FURNACE_STATE };
         const updated = { ...updater(current), updatedAt: Date.now() };
         const nextMap = { ...prev, [fKey]: updated };
-        if (currentWorld) (currentWorld as any).furnaceStates = nextMap;
+        persistCurrentWorldState({ furnaceStates: nextMap });
         return nextMap;
       });
     };
@@ -19472,7 +21074,7 @@ const App: React.FC = () => {
         const rem = (next[type] || 0) - take;
         if (rem <= 0) delete next[type];
         else next[type] = rem;
-        if (currentWorld) (currentWorld as any).survivalInventory = next;
+        persistCurrentWorldState({ survivalInventory: next });
         return next;
       });
     };
@@ -19497,7 +21099,7 @@ const App: React.FC = () => {
         const rem = (next[type] || 0) - take;
         if (rem <= 0) delete next[type];
         else next[type] = rem;
-        if (currentWorld) (currentWorld as any).survivalInventory = next;
+        persistCurrentWorldState({ survivalInventory: next });
         return next;
       });
     };
@@ -19514,7 +21116,7 @@ const App: React.FC = () => {
       }));
       setSurvivalInventory((inv) => {
         const next = { ...inv, [item]: (inv[item] || 0) + qty };
-        if (currentWorld) (currentWorld as any).survivalInventory = next;
+        persistCurrentWorldState({ survivalInventory: next });
         return next;
       });
     };
@@ -19530,7 +21132,7 @@ const App: React.FC = () => {
       }));
       setSurvivalInventory((inv) => {
         const next = { ...inv, [item]: (inv[item] || 0) + qty };
-        if (currentWorld) (currentWorld as any).survivalInventory = next;
+        persistCurrentWorldState({ survivalInventory: next });
         return next;
       });
     };
@@ -19541,7 +21143,7 @@ const App: React.FC = () => {
         const outQty = furnaceOutputCount;
         setSurvivalInventory((inv) => {
           const next = { ...inv, [outItem]: (inv[outItem] || 0) + outQty };
-          if (currentWorld) (currentWorld as any).survivalInventory = next;
+          persistCurrentWorldState({ survivalInventory: next });
           return next;
         });
         updateActiveFurnace((cur) => ({
@@ -19861,9 +21463,7 @@ const App: React.FC = () => {
           if (v > 0) cleaned[Number(k)] = v;
         });
         const nextChests = { ...prev, [chestKey]: cleaned };
-        if (currentWorld) {
-          (currentWorld as any).chestInventories = nextChests;
-        }
+        persistCurrentWorldState({ chestInventories: nextChests });
         return nextChests;
       });
     };
@@ -19877,7 +21477,7 @@ const App: React.FC = () => {
         const rem = (next[type] || 0) - move;
         if (rem <= 0) delete next[type];
         else next[type] = rem;
-        if (currentWorld) (currentWorld as any).survivalInventory = next;
+        persistCurrentWorldState({ survivalInventory: next });
         return next;
       });
       updateActiveChest((chest) => ({ ...chest, [type]: (chest[type] || 0) + move }));
@@ -19891,7 +21491,7 @@ const App: React.FC = () => {
       updateActiveChest((chest) => ({ ...chest, [type]: Math.max(0, (chest[type] || 0) - move) }));
       setSurvivalInventory((inv) => {
         const next = { ...inv, [type]: (inv[type] || 0) + move };
-        if (currentWorld) (currentWorld as any).survivalInventory = next;
+        persistCurrentWorldState({ survivalInventory: next });
         return next;
       });
       playPlaceSound(type);
@@ -19923,7 +21523,7 @@ const App: React.FC = () => {
         }
       }
       setSurvivalInventory(nextInv);
-      if (currentWorld) (currentWorld as any).survivalInventory = nextInv;
+      persistCurrentWorldState({ survivalInventory: nextInv });
       updateActiveChest((chest) => {
         const nextC = { ...chest };
         Object.entries(movedEntries).forEach(([k, v]) => {
@@ -20470,7 +22070,18 @@ const App: React.FC = () => {
         onBlockEdit={handleBlockEdit}
         onSelectBlock={setCurrentBlock}
         worldType={currentWorld?.worldType || "normal"}
-        gameMode={currentWorld?.gameMode || "survival"}
+        gameMode={currentWorld?.hardcoreDead && hardcoreSpectating ? "spectator" : normalizedActiveMode}
+        seed={currentWorld?.seed}
+        difficulty={currentWorld?.difficulty || "normal"}
+        dayNightCycle={currentWorld?.dayNightCycle ?? true}
+        boundaryRadius={currentWorld?.boundaryRadius}
+        customModeRules={currentWorld?.customModeRules || null}
+        minigameConfig={currentWorld?.minigameConfig || null}
+        hardcoreDead={Boolean(currentWorld?.hardcoreDead)}
+        onHardcoreDeath={handleHardcoreDeath}
+        addonEffects={activeAddonEffects}
+        chunkPreset={currentWorld?.chunkPreset || perfConfig.chunkPreset}
+        textureProfile={perfConfig.textureProfile || "normal"}
         onOpenCraftingTable={handleOpenCraftingTable}
         onOpenFurnace={handleOpenFurnace}
         onOpenCartographyTable={handleOpenCartographyTable}
@@ -20524,6 +22135,48 @@ const App: React.FC = () => {
         onVisitFrozenBiome={handleVisitFrozenBiome}
         onAimedBlockChange={currentWorld?.worldType === "debug" ? setAimedBlockInfo : undefined}
       />
+
+      {/* Hardcore Permanent Death Overlay */}
+      {normalizedActiveMode === "hardcore" && currentWorld?.hardcoreDead && !hardcoreSpectating && (
+        <div
+          onPointerDown={(e) => e.stopPropagation()}
+          onTouchStart={(e) => e.stopPropagation()}
+          className="fixed inset-0 z-[140] bg-red-950/88 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <div className="bg-zinc-950/95 border-2 border-red-500/60 rounded-3xl p-6 max-w-md w-full text-center shadow-2xl flex flex-col gap-4">
+            <div className="text-4xl">☠️</div>
+            <h2 className="text-2xl font-black text-red-400 minecraft-font uppercase tracking-wider">
+              {lang === "es" ? "¡HAS MUERTO EN HARDCORE!" : "YOU DIED IN HARDCORE!"}
+            </h2>
+            <p className="text-xs text-zinc-300 leading-relaxed">
+              {lang === "es"
+                ? "En el modo Hardcore solo cuentas con una vida. Tu mundo ha quedado sellado, pero puedes explorarlo como Espectador o volver al menú."
+                : "In Hardcore mode you only have one life. Your world is now locked, but you can fly around as Spectator or return to menu."}
+            </p>
+            <div className="grid grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  resumeAudio();
+                  setHardcoreSpectating(true);
+                }}
+                className="py-3 px-4 rounded-xl bg-sky-600 hover:bg-sky-500 text-white font-black text-xs uppercase cursor-pointer"
+              >
+                <i className="fas fa-eye mr-1.5" />
+                {lang === "es" ? "Espectar Mundo" : "Spectate World"}
+              </button>
+              <button
+                type="button"
+                onClick={handleSaveAndExit}
+                className="py-3 px-4 rounded-xl bg-red-600 hover:bg-red-500 text-white font-black text-xs uppercase cursor-pointer"
+              >
+                <i className="fas fa-sign-out-alt mr-1.5" />
+                {lang === "es" ? "Salir al Menú" : "Exit to Menu"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 pointer-events-none opacity-30">
         <div className="w-5 h-5 border border-white/50 rounded-full flex items-center justify-center">
@@ -20617,6 +22270,72 @@ const App: React.FC = () => {
                     ↩️
                   </button>
                 )}
+              </div>
+            )}
+
+            <div className="mt-1.5 flex items-center gap-1 flex-wrap">
+              <span
+                className="text-[8px] font-black uppercase px-1.5 py-0.5 rounded bg-zinc-900 border border-white/10"
+                style={{ color: OFFICIAL_GAME_MODES[normalizedActiveMode].accentHex }}
+              >
+                {lang === "es" ? OFFICIAL_GAME_MODES[normalizedActiveMode].shortEs : OFFICIAL_GAME_MODES[normalizedActiveMode].shortEn}
+              </span>
+              {activeAddonEffects.activeIds.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    resumeAudio();
+                    setIsAddonsHubOpen(true);
+                  }}
+                  className="text-[8px] font-mono font-bold px-1.5 py-0.5 rounded bg-violet-600/30 border border-violet-400/40 text-violet-200 cursor-pointer"
+                >
+                  🧩 {activeAddonEffects.activeIds.length}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  resumeAudio();
+                  setIsAddonsHubOpen(true);
+                }}
+                className="text-[8px] font-bold px-1.5 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 border border-white/10 text-zinc-300 cursor-pointer"
+              >
+                +Addons
+              </button>
+            </div>
+
+            {normalizedActiveMode === "minigames" && currentWorld?.minigameConfig && (
+              <div className="mt-1.5 bg-amber-950/60 border border-amber-400/40 rounded-lg p-1.5 flex flex-col gap-1">
+                <div className="flex items-center justify-between text-[9px] font-mono font-bold text-amber-200">
+                  <span>🎮 {currentWorld.minigameConfig.type.toUpperCase()}</span>
+                  <span>
+                    {Math.max(0, (currentWorld.minigameConfig.timeLimitSec || 120) - minigameRuntime.elapsedSec)}s
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-[9px] font-mono text-white">
+                  <span>
+                    {lang === "es" ? "Puntos" : "Score"}: {minigameRuntime.score}/{currentWorld.minigameConfig.targetScore || 100}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      resumeAudio();
+                      const arena = generateMinigameArenaEdits(
+                        currentWorld.minigameConfig!,
+                        Math.round(playerPos.y)
+                      );
+                      persistCurrentWorldState({ edits: { ...(currentWorld.edits || {}), ...arena.edits } });
+                      setPlayerPos(arena.spawnPos);
+                      activePlayerPosRef.current = arena.spawnPos;
+                      setMinigameRuntime({ active: true, elapsedSec: 0, score: 0, completed: false });
+                      setHudToast(lang === "es" ? "🏟️ Arena reiniciada" : "🏟️ Arena reset");
+                      setTimeout(() => setHudToast(null), 2000);
+                    }}
+                    className="px-1.5 py-0.5 rounded bg-amber-500 text-zinc-950 font-black text-[8px] uppercase cursor-pointer"
+                  >
+                    {lang === "es" ? "Reiniciar Arena" : "Reset"}
+                  </button>
+                </div>
               </div>
             )}
 
@@ -21147,9 +22866,10 @@ const App: React.FC = () => {
           )}
         </div>
 
-        {/* Top-Right: Utility Buttons (Zoom, Gemini IA, Chat, Configuración, Cuenta, Pausa) */}
-        <div className={`absolute top-0 right-0 flex flex-col items-end gap-1.5 pointer-events-none ${uiScaleConfig.containerPadding}`}>
-          <div className={`${useCompactUI || isCompactHeight ? "grid grid-cols-2 gap-1.5" : "flex flex-col gap-1.5"} pointer-events-auto`}>
+        {/* Top-Right: Primary HUD Quick Action Bar */}
+        <div className={`absolute top-0 right-0 flex flex-col items-end gap-2 pointer-events-none z-30 ${uiScaleConfig.containerPadding}`}>
+          <div className="flex items-center gap-1.5 sm:gap-2 pointer-events-auto bg-black/60 p-1.5 rounded-2xl border border-white/15 shadow-xl backdrop-blur-md">
+            {/* Zoom button */}
             <button
               onPointerDown={(e) => { e.stopPropagation(); setIsZooming(true); }}
               onPointerUp={(e) => { e.stopPropagation(); setIsZooming(false); }}
@@ -21157,30 +22877,15 @@ const App: React.FC = () => {
               onTouchStart={(e) => { e.preventDefault(); e.stopPropagation(); setIsZooming(true); }}
               onTouchEnd={(e) => { e.preventDefault(); e.stopPropagation(); setIsZooming(false); }}
               onTouchCancel={(e) => { e.preventDefault(); e.stopPropagation(); setIsZooming(false); }}
-              className={`bg-blue-600/90 hover:bg-blue-500 rounded-2xl border border-white/10 shadow-xl text-white flex items-center justify-center transition-all select-none pointer-events-auto touch-none ${uiScaleConfig.btnSize} ${isZooming ? 'ring-2 ring-white scale-95' : ''}`}
+              className={`bg-blue-600/90 hover:bg-blue-500 rounded-xl border border-blue-400/50 text-white flex items-center justify-center transition-all select-none pointer-events-auto touch-none ${uiScaleConfig.btnSize} ${isZooming ? 'ring-2 ring-white scale-95' : ''}`}
               title="Zoom"
               id="zoom-btn"
               style={{ touchAction: "none" }}
             >
               <i className={`fas fa-search-plus ${uiScaleConfig.btnIcon}`} />
             </button>
-            <button
-              onClick={() => {
-                resumeAudio();
-                setIsGeminiAgentPanelOpen((prev) => !prev);
-              }}
-              onPointerDown={(e) => e.stopPropagation()}
-              onTouchStart={(e) => e.stopPropagation()}
-              className={`${
-                geminiAgentConfig.enabled
-                  ? "neon-btn-strong"
-                  : "neon-btn"
-              } rounded-2xl active:scale-90 text-white flex items-center justify-center ${uiScaleConfig.btnSize}`}
-              title={lang === "es" ? "Agente Gemini IA" : "Gemini AI Agent"}
-              id="hud-gemini-agent-btn"
-            >
-              <i className={`fas fa-robot ${geminiAgentConfig.enabled ? "text-fuchsia-200 animate-pulse" : "text-purple-300"} ${uiScaleConfig.btnIcon}`} />
-            </button>
+
+            {/* Chat button */}
             <button
               onClick={() => {
                 resumeAudio();
@@ -21188,84 +22893,14 @@ const App: React.FC = () => {
               }}
               onPointerDown={(e) => e.stopPropagation()}
               onTouchStart={(e) => e.stopPropagation()}
-              className={`bg-sky-600/95 hover:bg-sky-500 rounded-2xl active:scale-90 border border-white/10 shadow-xl text-white flex items-center justify-center transition-all ${uiScaleConfig.btnSize}`}
-              title={lang === "es" ? "Chat Conectado (Global / Mundo / Amigos / Gemini)" : "Connected Chat"}
+              className={`bg-sky-600/95 hover:bg-sky-500 rounded-xl active:scale-90 border border-sky-400/50 text-white flex items-center justify-center transition-all ${uiScaleConfig.btnSize}`}
+              title={lang === "es" ? "Chat Conectado" : "Connected Chat"}
               id="hud-chat-btn"
             >
-              <i className={`fas fa-comments text-yellow-200 ${uiScaleConfig.btnIcon}`} />
+              <i className={`fas fa-comments text-amber-300 ${uiScaleConfig.btnIcon}`} />
             </button>
-            <button
-              onClick={() => {
-                resumeAudio();
-                setAppState("settings");
-              }}
-              onPointerDown={(e) => e.stopPropagation()}
-              onTouchStart={(e) => e.stopPropagation()}
-              className={`bg-zinc-800/95 hover:bg-zinc-700 rounded-2xl active:scale-90 border border-white/10 shadow-xl text-white flex items-center justify-center transition-all ${uiScaleConfig.btnSize}`}
-              title={lang === "es" ? "Configuración" : "Settings"}
-              id="hud-settings-btn"
-            >
-              <i className={`fas fa-cog text-emerald-400 ${uiScaleConfig.btnIcon}`} />
-            </button>
-            <button
-              onClick={() => {
-                resumeAudio();
-                setIsAccountModalOpen(true);
-              }}
-              onPointerDown={(e) => e.stopPropagation()}
-              onTouchStart={(e) => e.stopPropagation()}
-              className={`bg-indigo-600/95 hover:bg-indigo-500 rounded-2xl active:scale-90 border border-white/10 shadow-xl text-white flex items-center justify-center transition-all ${uiScaleConfig.btnSize}`}
-              title={lang === "es" ? "Cuenta, Google y API de Gemini" : "Account, Google & Gemini"}
-              id="hud-account-btn"
-            >
-              <i className={`${googleUser ? "fab fa-google text-emerald-300" : "fas fa-user-shield text-white"} ${uiScaleConfig.btnIcon}`} />
-            </button>
-            {showTouchControls && (
-              <button
-                type="button"
-                onClick={() => {
-                  resumeAudio();
-                  toggleManualScreenRotation();
-                }}
-                onPointerDown={(e) => e.stopPropagation()}
-                onTouchStart={(e) => e.stopPropagation()}
-                className={`${
-                  virtualRotationDeg !== 0 ? "bg-emerald-600/95" : "bg-zinc-800/95 hover:bg-zinc-700"
-                } rounded-2xl active:scale-90 border border-emerald-500/30 shadow-xl text-white flex items-center justify-center transition-all ${uiScaleConfig.btnSize}`}
-                title={lang === "es" ? "Girar Pantalla (Vertical / Horizontal)" : "Rotate Screen"}
-                id="hud-rotate-btn"
-              >
-                <i className={`fas fa-rotate ${virtualRotationDeg !== 0 ? "text-white" : "text-emerald-300"} ${uiScaleConfig.btnIcon}`} />
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => {
-                resumeAudio();
-                setIsProgressionModalOpen(true);
-              }}
-              onPointerDown={(e) => e.stopPropagation()}
-              onTouchStart={(e) => e.stopPropagation()}
-              className={`bg-emerald-700/90 hover:bg-emerald-600 rounded-2xl active:scale-90 border border-emerald-400/40 shadow-xl text-white flex flex-col items-center justify-center transition-all ${uiScaleConfig.btnSize}`}
-              title={lang === "es" ? "Progreso de Explorador" : "Explorer Progression"}
-              id="hud-progression-btn"
-            >
-              <i className={`fas fa-award text-amber-300 ${uiScaleConfig.btnIcon}`} />
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                resumeAudio();
-                setIsEmotePickerOpen((p) => !p);
-              }}
-              onPointerDown={(e) => e.stopPropagation()}
-              onTouchStart={(e) => e.stopPropagation()}
-              className={`bg-fuchsia-700/90 hover:bg-fuchsia-600 rounded-2xl active:scale-90 border border-fuchsia-300/40 shadow-xl text-white flex items-center justify-center transition-all ${uiScaleConfig.btnSize}`}
-              title={lang === "es" ? "Emotes 3D" : "3D Emotes"}
-              id="hud-emote-btn"
-            >
-              <i className={`fas fa-face-smile-wink text-pink-200 ${uiScaleConfig.btnIcon}`} />
-            </button>
+
+            {/* Pausa y Menú */}
             <button
               onClick={() => {
                 resumeAudio();
@@ -21273,13 +22908,207 @@ const App: React.FC = () => {
               }}
               onPointerDown={(e) => e.stopPropagation()}
               onTouchStart={(e) => e.stopPropagation()}
-              className={`bg-zinc-800/95 hover:bg-zinc-700 rounded-2xl active:scale-90 border border-amber-500/40 shadow-xl text-white flex items-center justify-center transition-all ${uiScaleConfig.btnSize}`}
-              title="Pausa y Menú"
+              className={`bg-zinc-800/95 hover:bg-zinc-700 rounded-xl active:scale-90 border border-amber-500/50 text-white flex items-center justify-center transition-all ${uiScaleConfig.btnSize}`}
+              title={lang === "es" ? "Pausa y Menú" : "Pause & Menu"}
               id="hud-pause-btn"
             >
-              <i className={`fas fa-pause ${uiScaleConfig.btnIcon}`} />
+              <i className={`fas fa-pause text-amber-400 ${uiScaleConfig.btnIcon}`} />
+            </button>
+
+            {/* Drawer Toggle Button */}
+            <button
+              type="button"
+              onClick={() => {
+                resumeAudio();
+                setHudUtilityDrawerOpen((prev) => !prev);
+              }}
+              onPointerDown={(e) => e.stopPropagation()}
+              onTouchStart={(e) => e.stopPropagation()}
+              className={`${
+                hudUtilityDrawerOpen
+                  ? "bg-amber-500 text-zinc-950 border-amber-300"
+                  : geminiAgentConfig.enabled
+                  ? "bg-purple-700 text-fuchsia-200 border-fuchsia-400 animate-pulse"
+                  : "bg-zinc-800/95 hover:bg-zinc-700 text-zinc-200 border-white/20"
+              } rounded-xl active:scale-90 border text-sm flex items-center justify-center transition-all ${uiScaleConfig.btnSize}`}
+              title={lang === "es" ? "Más utilidades del HUD" : "More HUD Utilities"}
+              id="hud-drawer-toggle-btn"
+            >
+              <i className={`fas ${hudUtilityDrawerOpen ? "fa-times" : "fa-ellipsis-v"} ${uiScaleConfig.btnIcon}`} />
             </button>
           </div>
+
+          {/* Collapsible Utility Drawer */}
+          {hudUtilityDrawerOpen && (
+            <div
+              onPointerDown={(e) => e.stopPropagation()}
+              onTouchStart={(e) => e.stopPropagation()}
+              className="pointer-events-auto voxel-panel bg-zinc-950/95 p-3 rounded-2xl border-2 border-zinc-700 shadow-2xl flex flex-col gap-2 min-w-[210px] max-w-[260px] voxel-enter"
+            >
+              <div className="flex items-center justify-between pb-1.5 border-b border-zinc-800">
+                <span className="text-[11px] font-black uppercase tracking-wider text-amber-400 flex items-center gap-1.5">
+                  <i className="fas fa-toolbox text-amber-400" />
+                  <span>{lang === "es" ? "Herramientas" : "Tools"}</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setHudUtilityDrawerOpen(false)}
+                  className="text-zinc-400 hover:text-white p-1 text-xs"
+                >
+                  <i className="fas fa-times" />
+                </button>
+              </div>
+
+              <div className="flex flex-col gap-1.5">
+                {/* Gemini AI Agent */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    resumeAudio();
+                    setIsGeminiAgentPanelOpen((prev) => !prev);
+                    setHudUtilityDrawerOpen(false);
+                  }}
+                  className={`w-full min-h-[40px] px-3 py-1.5 rounded-xl border text-left flex items-center gap-2.5 transition active:scale-95 ${
+                    geminiAgentConfig.enabled
+                      ? "bg-purple-950/80 border-purple-400 text-fuchsia-200 shadow-md shadow-purple-950/50"
+                      : "bg-zinc-900/90 hover:bg-zinc-800 border-zinc-700/80 text-zinc-200"
+                  }`}
+                >
+                  <div className="w-7 h-7 rounded-lg bg-purple-900/60 flex items-center justify-center shrink-0 border border-purple-500/40">
+                    <i className={`fas fa-robot text-xs ${geminiAgentConfig.enabled ? "text-fuchsia-300 animate-pulse" : "text-purple-300"}`} />
+                  </div>
+                  <div className="flex flex-col min-w-0">
+                    <span className="text-[11px] font-black uppercase text-white truncate">
+                      {lang === "es" ? "Gemini IA" : "Gemini AI"}
+                    </span>
+                    <span className="text-[9px] text-zinc-400 truncate">
+                      {geminiAgentConfig.enabled ? (lang === "es" ? "Activo y explorando" : "Active & exploring") : (lang === "es" ? "Compañero inteligente" : "Smart companion")}
+                    </span>
+                  </div>
+                </button>
+
+                {/* Configuración */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    resumeAudio();
+                    setAppState("settings");
+                    setHudUtilityDrawerOpen(false);
+                  }}
+                  className="w-full min-h-[40px] px-3 py-1.5 rounded-xl border border-zinc-700/80 bg-zinc-900/90 hover:bg-zinc-800 text-zinc-200 text-left flex items-center gap-2.5 transition active:scale-95"
+                >
+                  <div className="w-7 h-7 rounded-lg bg-emerald-900/60 flex items-center justify-center shrink-0 border border-emerald-500/40">
+                    <i className="fas fa-cog text-emerald-400 text-xs" />
+                  </div>
+                  <div className="flex flex-col min-w-0">
+                    <span className="text-[11px] font-black uppercase text-white truncate">
+                      {lang === "es" ? "Configuración" : "Settings"}
+                    </span>
+                    <span className="text-[9px] text-zinc-400 truncate">
+                      {lang === "es" ? "Gráficos, sonido y chunks" : "Graphics, sound & chunks"}
+                    </span>
+                  </div>
+                </button>
+
+                {/* Cuenta y Google */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    resumeAudio();
+                    setIsAccountModalOpen(true);
+                    setHudUtilityDrawerOpen(false);
+                  }}
+                  className="w-full min-h-[40px] px-3 py-1.5 rounded-xl border border-zinc-700/80 bg-zinc-900/90 hover:bg-zinc-800 text-zinc-200 text-left flex items-center gap-2.5 transition active:scale-95"
+                >
+                  <div className="w-7 h-7 rounded-lg bg-indigo-900/60 flex items-center justify-center shrink-0 border border-indigo-500/40">
+                    <i className={`${googleUser ? "fab fa-google text-emerald-300" : "fas fa-user-shield text-indigo-300"} text-xs`} />
+                  </div>
+                  <div className="flex flex-col min-w-0">
+                    <span className="text-[11px] font-black uppercase text-white truncate">
+                      {googleUser ? googleUser.name : (lang === "es" ? "Cuenta y API" : "Account & API")}
+                    </span>
+                    <span className="text-[9px] text-zinc-400 truncate">
+                      {googleUser ? (lang === "es" ? "Sincronizado con Google" : "Synced with Google") : (lang === "es" ? "Seguridad y API Gemini" : "Security & Gemini API")}
+                    </span>
+                  </div>
+                </button>
+
+                {/* Progreso de Explorador */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    resumeAudio();
+                    setIsProgressionModalOpen(true);
+                    setHudUtilityDrawerOpen(false);
+                  }}
+                  className="w-full min-h-[40px] px-3 py-1.5 rounded-xl border border-zinc-700/80 bg-zinc-900/90 hover:bg-zinc-800 text-zinc-200 text-left flex items-center gap-2.5 transition active:scale-95"
+                >
+                  <div className="w-7 h-7 rounded-lg bg-amber-900/60 flex items-center justify-center shrink-0 border border-amber-500/40">
+                    <i className="fas fa-award text-amber-300 text-xs" />
+                  </div>
+                  <div className="flex flex-col min-w-0">
+                    <span className="text-[11px] font-black uppercase text-white truncate">
+                      {lang === "es" ? "Progreso" : "Progression"}
+                    </span>
+                    <span className="text-[9px] text-zinc-400 truncate">
+                      {lang === "es" ? "Misiones y logros" : "Missions & achievements"}
+                    </span>
+                  </div>
+                </button>
+
+                {/* Emotes 3D */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    resumeAudio();
+                    setIsEmotePickerOpen((p) => !p);
+                    setHudUtilityDrawerOpen(false);
+                  }}
+                  className="w-full min-h-[40px] px-3 py-1.5 rounded-xl border border-zinc-700/80 bg-zinc-900/90 hover:bg-zinc-800 text-zinc-200 text-left flex items-center gap-2.5 transition active:scale-95"
+                >
+                  <div className="w-7 h-7 rounded-lg bg-fuchsia-900/60 flex items-center justify-center shrink-0 border border-fuchsia-500/40">
+                    <i className="fas fa-face-smile-wink text-pink-300 text-xs" />
+                  </div>
+                  <div className="flex flex-col min-w-0">
+                    <span className="text-[11px] font-black uppercase text-white truncate">
+                      {lang === "es" ? "Emotes 3D" : "3D Emotes"}
+                    </span>
+                    <span className="text-[9px] text-zinc-400 truncate">
+                      {lang === "es" ? "Animaciones de personaje" : "Character animations"}
+                    </span>
+                  </div>
+                </button>
+
+                {/* Rotar Pantalla (Touch devices) */}
+                {showTouchControls && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      resumeAudio();
+                      toggleManualScreenRotation();
+                    }}
+                    className={`w-full min-h-[40px] px-3 py-1.5 rounded-xl border text-left flex items-center gap-2.5 transition active:scale-95 ${
+                      virtualRotationDeg !== 0
+                        ? "bg-emerald-950/80 border-emerald-400 text-emerald-200"
+                        : "bg-zinc-900/90 hover:bg-zinc-800 border-zinc-700/80 text-zinc-200"
+                    }`}
+                  >
+                    <div className="w-7 h-7 rounded-lg bg-zinc-800 flex items-center justify-center shrink-0 border border-zinc-600">
+                      <i className={`fas fa-rotate text-xs ${virtualRotationDeg !== 0 ? "text-emerald-300" : "text-zinc-300"}`} />
+                    </div>
+                    <div className="flex flex-col min-w-0">
+                      <span className="text-[11px] font-black uppercase text-white truncate">
+                        {lang === "es" ? "Girar Pantalla" : "Rotate Screen"}
+                      </span>
+                      <span className="text-[9px] text-zinc-400 truncate">
+                        {virtualRotationDeg !== 0 ? `${virtualRotationDeg}°` : (lang === "es" ? "Vertical / Horizontal" : "Portrait / Landscape")}
+                      </span>
+                    </div>
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
 
           {isEmotePickerOpen && (
             <div
@@ -21559,7 +23388,8 @@ const App: React.FC = () => {
                           };
                           const started = autonomousAgent.start(bindings);
                           if (!started) {
-                            alert(lang === "es" ? "Entra a un mundo de juego antes de iniciar la IA autónoma." : "Enter a game world before starting the autonomous AI.");
+                            setHudToast(lang === "es" ? "⚠️ Entra a un mundo de juego antes de iniciar la IA autónoma." : "⚠️ Enter a game world before starting the autonomous AI.");
+                            setTimeout(() => setHudToast(null), 3000);
                           }
                         }}
                         className="flex-1 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-black uppercase tracking-wider text-[9.5px] shadow transition active:scale-95"
@@ -21718,8 +23548,12 @@ const App: React.FC = () => {
         <div className={`absolute inset-x-0 bottom-0 flex ${isPortrait && showTouchControls ? "flex-wrap gap-y-1.5" : ""} justify-between items-end transition-all duration-300 w-full ${uiScaleConfig.gapClass} ${uiScaleConfig.controlPadding}`}>
           {showTouchControls ? (
             <div
-              className={`pointer-events-auto flex items-end ${isPortrait ? "order-1 mb-0.5" : (isCompactHeight ? "mb-0.5" : "mb-1.5")} select-none shrink-0`}
-              style={{ touchAction: "none" }}
+              className={`pointer-events-auto flex items-end ${touchLeftHanded ? "order-3" : "order-1"} ${isPortrait ? "mb-0.5" : (isCompactHeight ? "mb-0.5" : "mb-1.5")} select-none shrink-0`}
+              style={{
+                touchAction: "none",
+                transform: touchHudScale !== 1 ? `scale(${touchHudScale})` : undefined,
+                transformOrigin: touchLeftHanded ? "bottom right" : "bottom left",
+              }}
               onPointerDown={(e) => e.stopPropagation()}
               onPointerMove={(e) => e.stopPropagation()}
               onPointerUp={(e) => e.stopPropagation()}
@@ -21831,7 +23665,7 @@ const App: React.FC = () => {
             </div>
           )}
 
-          <div className={`flex flex-col gap-1.5 sm:gap-3 items-center pointer-events-none min-w-0 ${isPortrait && showTouchControls ? "order-3 basis-full w-full max-w-full" : "flex-1 max-w-[calc(100%-156px)] sm:max-w-lg"}`}>
+          <div className={`flex flex-col gap-1.5 sm:gap-3 items-center pointer-events-none min-w-0 ${isPortrait && showTouchControls ? "order-3 basis-full w-full max-w-full" : "order-2 flex-1 max-w-[calc(100%-156px)] sm:max-w-lg"}`}>
             {/* HUD de Oxígeno, Vida y Comida */}
             <div
               className="flex flex-col gap-0.5 sm:gap-1 items-center drop-shadow-md w-full px-1 sm:px-2 mb-0.5 sm:mb-1 pointer-events-auto"
@@ -22199,7 +24033,11 @@ const App: React.FC = () => {
           {/* Action cluster on mobile: Build/Place, Attack/Break, and Jump buttons */}
           {showTouchControls ? (
             <div
-              className={`pointer-events-auto flex ${isPortrait ? "order-2 flex-row gap-2 mb-1" : `flex-col ${isCompactHeight ? "gap-1.5 mb-0.5" : "gap-2.5 mb-1.5"}`} items-center select-none shrink-0`}
+              className={`pointer-events-auto flex ${touchLeftHanded ? "order-1" : (isPortrait ? "order-2" : "order-3")} ${isPortrait ? "flex-row gap-2 mb-1" : `flex-col ${isCompactHeight ? "gap-1.5 mb-0.5" : "gap-2.5 mb-1.5"}`} items-center select-none shrink-0`}
+              style={{
+                transform: touchHudScale !== 1 ? `scale(${touchHudScale})` : undefined,
+                transformOrigin: touchLeftHanded ? "bottom left" : "bottom right",
+              }}
               onPointerDown={(e) => e.stopPropagation()}
               onTouchStart={(e) => e.stopPropagation()}
             >
@@ -22307,671 +24145,416 @@ const App: React.FC = () => {
           onMouseUp={(e) => e.stopPropagation()}
           onMouseMove={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
-          className="fixed inset-0 z-[100] bg-zinc-950/98 safe-area-inset p-3 sm:p-6 flex flex-col items-center overflow-y-auto"
+          className="fixed inset-0 z-[100] bg-black/90 safe-area-inset p-2 sm:p-4 flex flex-col items-center justify-start overflow-y-auto overscroll-contain"
         >
-          {/* Modal Header */}
-          <div className="flex justify-between w-full max-w-4xl mb-4 items-center border-b border-white/10 pb-3.5">
-            <div className="flex flex-col">
-              <h2 className="text-white text-xl sm:text-2xl font-bold minecraft-font uppercase tracking-wide">
-                {isCreativeMode
-                  ? "Inventario Creativo"
+          {/* Main Voxel Panel */}
+          <div className="voxel-panel voxel-enter p-3.5 sm:p-6 rounded-3xl w-full max-w-[min(68rem,calc(100vw-1rem))] max-h-[calc(100dvh-1rem)] my-auto flex flex-col gap-3.5 shadow-2xl relative overflow-hidden text-white">
+            
+            {/* Modal Header */}
+            <VoxelSubmenuHeader
+              title={
+                isCreativeMode
+                  ? (lang === "es" ? "Inventario Creativo" : "Creative Inventory")
                   : isCraftingTableActive
-                    ? "Mesa de Crafteo (3x3)"
-                    : "Mochila y Crafteo (2x2)"}
-              </h2>
-              <span className="text-xs text-zinc-400">
-                {isCreativeMode
-                  ? "Acceso completo a todos los bloques, comida y objetos"
+                    ? (lang === "es" ? "Mesa de Crafteo (3x3)" : "Crafting Table (3x3)")
+                    : (lang === "es" ? "Mochila y Crafteo (2x2)" : "Backpack & Crafting (2x2)")
+              }
+              subtitle={
+                isCreativeMode
+                  ? (lang === "es" ? "Acceso ilimitado a todos los bloques, útiles y alimentos" : "Unlimited access to all blocks, items and foods")
                   : isCraftingTableActive
-                    ? "Combina materiales en la cuadrícula 3x3 o usa el Libro de Recetas"
-                    : "Solo aparecen los objetos y comida recogidos"}
-              </span>
-            </div>
-            <button
-              type="button"
-              onPointerDown={(e) => e.stopPropagation()}
-              onTouchStart={(e) => e.stopPropagation()}
-              onClick={(e) => {
-                e.stopPropagation();
+                    ? (lang === "es" ? "Combina materiales en 3x3 o consulta el Libro de Recetas" : "Combine materials in 3x3 or use the Recipe Book")
+                    : (lang === "es" ? "Objetos recolectados en el mundo con acciones directas" : "World-gathered items with direct touch actions")
+              }
+              breadcrumb="INFDEV MOBILE — REMAKE"
+              icon={isCraftingTableActive ? "fa-hammer" : "fa-boxes-stacked"}
+              onBack={() => {
                 returnCraftGridToInventory();
                 setIsInventoryOpen(false);
                 setIsCraftingTableActive(false);
               }}
-              className="bg-zinc-800 hover:bg-zinc-700 w-11 h-11 rounded-full text-white flex items-center justify-center transition active:scale-95 border border-white/10 cursor-pointer"
-              aria-label="Cerrar inventario"
-            >
-              <i className="fas fa-times" />
-            </button>
-          </div>
-
-          {/* Tab Switcher */}
-          <div className="flex gap-2 sm:gap-3 mb-5 w-full max-w-4xl overflow-x-auto">
-            <button
-              type="button"
-              onClick={() => {
+              backLabel={lang === "es" ? "Volver al Juego" : "Back to Game"}
+              onClose={() => {
                 returnCraftGridToInventory();
-                setInventoryTab("items");
+                setIsInventoryOpen(false);
+                setIsCraftingTableActive(false);
               }}
-              className={`flex-1 min-h-[44px] py-2.5 px-3 sm:px-4 rounded-xl font-bold text-xs sm:text-sm transition-all flex items-center justify-center gap-2 active:scale-95 border cursor-pointer whitespace-nowrap ${
-                inventoryTab === "items"
-                  ? "bg-emerald-600 border-emerald-400 text-white shadow-lg shadow-emerald-500/20"
-                  : "bg-zinc-900 border-zinc-800 text-zinc-400 hover:bg-zinc-800"
-              }`}
-            >
-              <i className="fas fa-backpack text-base" />
-              <span>{isCreativeMode ? "Objetos y Bloques" : "Mochila y Comida"}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setInventoryTab("crafting")}
-              className={`flex-1 min-h-[44px] py-2.5 px-3 sm:px-4 rounded-xl font-bold text-xs sm:text-sm transition-all flex items-center justify-center gap-2 active:scale-95 border cursor-pointer whitespace-nowrap ${
-                inventoryTab === "crafting"
-                  ? "bg-emerald-600 border-emerald-400 text-white shadow-lg shadow-emerald-500/20"
-                  : "bg-zinc-900 border-zinc-800 text-zinc-400 hover:bg-zinc-800"
-              }`}
-            >
-              <i className="fas fa-hammer text-base" />
-              <span>{isCraftingTableActive ? "Crafteo 3x3" : "Crafteo 2x2"}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                returnCraftGridToInventory();
-                setInventoryTab("enchantments");
-              }}
-              className={`flex-1 min-h-[44px] py-2.5 px-3 sm:px-4 rounded-xl font-bold text-xs sm:text-sm transition-all flex items-center justify-center gap-2 active:scale-95 border cursor-pointer whitespace-nowrap ${
-                inventoryTab === "enchantments"
-                  ? "bg-purple-600 border-purple-400 text-white shadow-lg shadow-purple-500/20"
-                  : "bg-zinc-900 border-zinc-800 text-zinc-400 hover:bg-zinc-800"
-              }`}
-            >
-              <i className="fas fa-wand-magic-sparkles text-base" />
-              <span>{lang === "es" ? "Encantamientos" : "Enchanting"}</span>
-            </button>
-          </div>
+            />
 
-          {/* Tab 1: Mochila (Solo recolectados en Supervivencia; catálogo completo en Creativo) */}
-          {inventoryTab === "items" && (() => {
-            const isWinterHolidayItem = (tVal: BlockType) =>
-              tVal === BlockType.SNOW ||
-              tVal === BlockType.SNOW_LAYER ||
-              tVal === BlockType.ICE ||
-              tVal === BlockType.PACKED_ICE ||
-              tVal === BlockType.BLUE_ICE ||
-              tVal === BlockType.ICE_LANTERN ||
-              tVal === BlockType.FROST_HELMET ||
-              tVal === BlockType.FROST_CHESTPLATE ||
-              tVal === BlockType.FROST_LEGGINGS ||
-              tVal === BlockType.FROST_BOOTS ||
-              tVal === BlockType.CANDY_HELMET ||
-              tVal === BlockType.CANDY_CHESTPLATE ||
-              tVal === BlockType.CANDY_LEGGINGS ||
-              tVal === BlockType.CANDY_BOOTS ||
-              tVal === BlockType.ICE_SKATES ||
-              tVal === BlockType.CANDY_CANE_SWORD ||
-              tVal === BlockType.FROST_PICKAXE ||
-              tVal === BlockType.EVERGREEN_AXE ||
-              tVal === BlockType.SNOW_SHOVEL ||
-              tVal === BlockType.GINGERBREAD_COOKIE ||
-              tVal === BlockType.HOT_COCOA ||
-              tVal === BlockType.XMAS_TREE_DECOR ||
-              tVal === BlockType.XMAS_WREATH ||
-              tVal === BlockType.XMAS_LIGHTS ||
-              tVal === BlockType.XMAS_STOCKING ||
-              tVal === BlockType.XMAS_SNOWMAN_DECOR ||
-              tVal === BlockType.XMAS_GARLAND ||
-              tVal === BlockType.XMAS_GIFT_BOX ||
-              tVal === BlockType.XMAS_GIFT_GOLD ||
-              tVal === BlockType.CANDY_COIN_TOKEN ||
-              tVal === BlockType.FROST_SHARD ||
-              tVal === BlockType.FROST_CRYSTAL ||
-              tVal === BlockType.FROST_CRYSTAL_CLUSTER ||
-              tVal === BlockType.FROST_ICE ||
-              tVal === BlockType.SNOW_BRICK ||
-              tVal === BlockType.CANDY_CANE ||
-              tVal === BlockType.XMAS_SNOW_GLOBE ||
-              tVal === BlockType.XMAS_NUTCRACKER ||
-              tVal === BlockType.XMAS_CANDY_LANTERN ||
-              tVal === BlockType.XMAS_STAR_TOPPER ||
-              tVal === BlockType.XMAS_BELL_ORNAMENT ||
-              tVal === BlockType.BOOK_SILK_TOUCH ||
-              tVal === BlockType.BOOK_EFFICIENCY_1 ||
-              tVal === BlockType.BOOK_EFFICIENCY_3 ||
-              tVal === BlockType.BOOK_FORTUNE_1 ||
-              tVal === BlockType.BOOK_FORTUNE_2 ||
-              tVal === BlockType.SPAWN_EGG_FROZEN_ZOMBIE;
+            {/* Tab Navigation */}
+            <div className="flex gap-2 sm:gap-3 w-full shrink-0 overflow-x-auto pb-1">
+              <button
+                type="button"
+                onClick={() => {
+                  returnCraftGridToInventory();
+                  setInventoryTab("items");
+                }}
+                className={`voxel-tab ${inventoryTab === "items" ? "voxel-tab-active" : ""}`}
+              >
+                <i className="fas fa-backpack text-sm" />
+                <span>{isCreativeMode ? (lang === "es" ? "Objetos y Bloques" : "Objects & Blocks") : (lang === "es" ? "Mochila y Comida" : "Backpack & Food")}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setInventoryTab("crafting")}
+                className={`voxel-tab ${inventoryTab === "crafting" ? "voxel-tab-active" : ""}`}
+              >
+                <i className="fas fa-hammer text-sm" />
+                <span>{isCraftingTableActive ? (lang === "es" ? "Crafteo 3x3" : "Crafting 3x3") : (lang === "es" ? "Crafteo 2x2" : "Crafting 2x2")}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  returnCraftGridToInventory();
+                  setInventoryTab("enchantments");
+                }}
+                className={`voxel-tab ${inventoryTab === "enchantments" ? "voxel-tab-active" : ""}`}
+              >
+                <i className="fas fa-wand-magic-sparkles text-sm" />
+                <span>{lang === "es" ? "Encantamientos" : "Enchanting"}</span>
+              </button>
+            </div>
 
-            const classifyItem = (tVal: BlockType): "food" | "tools" | "nature" | "building" => {
-              if (isFoodItem(tVal) || tVal === BlockType.MUSHROOM_RED || tVal === BlockType.MUSHROOM_BROWN || tVal === BlockType.BUCKET_MILK) return "food";
-              const isToolOrUtility =
-                isUiToolBlock(tVal) ||
-                getArmorSlotFromBlock(tVal) !== null ||
-                isBookEnchantBlock(tVal) !== null ||
-                tVal === BlockType.TORCH || tVal === BlockType.BED || tVal === BlockType.CRAFTING_TABLE || tVal === BlockType.FURNACE ||
-                tVal === BlockType.CHEST || tVal === BlockType.CARTOGRAPHY_TABLE || tVal === BlockType.BUCKET_EMPTY ||
-                tVal === BlockType.BUCKET_WATER || tVal === BlockType.BUCKET_LAVA || tVal === BlockType.FLINT_AND_STEEL ||
-                tVal === BlockType.MAP || tVal === BlockType.LOCATOR_MAP || tVal === BlockType.DOOR || tVal === BlockType.JUKEBOX ||
-                tVal === BlockType.STICK || tVal === BlockType.COAL || tVal === BlockType.CHARCOAL ||
-                tVal === BlockType.RAW_IRON || tVal === BlockType.IRON_INGOT || tVal === BlockType.RAW_GOLD || tVal === BlockType.GOLD_INGOT ||
-                tVal === BlockType.RAW_COPPER || tVal === BlockType.COPPER_INGOT || tVal === BlockType.PAPER ||
-                tVal === BlockType.ENDER_PEARL || tVal === BlockType.ENDER_EYE || tVal === BlockType.ROTTEN_FLESH ||
-                tVal === BlockType.XMAS_GIFT_BOX || tVal === BlockType.XMAS_GIFT_GOLD ||
-                tVal === BlockType.FROST_SHARD || tVal === BlockType.FROST_CRYSTAL || tVal === BlockType.LEATHER ||
-                tVal === BlockType.MUSIC_DISC_CAT || tVal === BlockType.MUSIC_DISC_CHIRP || tVal === BlockType.MUSIC_DISC_BLOCKS || tVal === BlockType.MUSIC_DISC_MELLOHI;
-              if (isToolOrUtility) return "tools";
-              const isNatureOrOre =
-                tVal === BlockType.DIRT || tVal === BlockType.GRASS || tVal === BlockType.LEAVES || tVal === BlockType.FLOWER_RED ||
-                tVal === BlockType.FLOWER_YELLOW || tVal === BlockType.WATER || tVal === BlockType.LAVA || tVal === BlockType.OBSIDIAN ||
-                tVal === BlockType.COAL_ORE || tVal === BlockType.IRON_ORE || tVal === BlockType.GOLD_ORE || tVal === BlockType.COPPER_ORE ||
-                tVal === BlockType.REDSTONE_ORE || tVal === BlockType.DIAMOND_ORE || tVal === BlockType.NETHER_QUARTZ_ORE || tVal === BlockType.SULFUR ||
-                tVal === BlockType.REDSTONE || tVal === BlockType.SUGAR_CANE || tVal === BlockType.WHEAT || tVal === BlockType.BAMBOO ||
-                tVal === BlockType.CHICKEN_EGG || tVal === BlockType.FROG_EGGS || tVal === BlockType.DARK_LEAVES ||
-                tVal === BlockType.DARK_GRASS || tVal === BlockType.CHERRY_LEAVES || tVal === BlockType.SNOW || tVal === BlockType.ICE ||
-                tVal === BlockType.PACKED_ICE || tVal === BlockType.BLUE_ICE || tVal === BlockType.FROST_ICE || tVal === BlockType.PINE_LOG || tVal === BlockType.PINE_LEAVES;
-              return isNatureOrOre ? "nature" : "building";
-            };
+            {/* Tab 1: Mochila con Inspector Panel */}
+            {inventoryTab === "items" && (() => {
+              const isWinterHolidayItem = (tVal: BlockType) =>
+                tVal === BlockType.SNOW ||
+                tVal === BlockType.SNOW_LAYER ||
+                tVal === BlockType.ICE ||
+                tVal === BlockType.PACKED_ICE ||
+                tVal === BlockType.BLUE_ICE ||
+                tVal === BlockType.ICE_LANTERN ||
+                tVal === BlockType.FROST_HELMET ||
+                tVal === BlockType.FROST_CHESTPLATE ||
+                tVal === BlockType.FROST_LEGGINGS ||
+                tVal === BlockType.FROST_BOOTS ||
+                tVal === BlockType.CANDY_HELMET ||
+                tVal === BlockType.CANDY_CHESTPLATE ||
+                tVal === BlockType.CANDY_LEGGINGS ||
+                tVal === BlockType.CANDY_BOOTS ||
+                tVal === BlockType.ICE_SKATES ||
+                tVal === BlockType.CANDY_CANE_SWORD ||
+                tVal === BlockType.FROST_PICKAXE ||
+                tVal === BlockType.EVERGREEN_AXE ||
+                tVal === BlockType.SNOW_SHOVEL ||
+                tVal === BlockType.GINGERBREAD_COOKIE ||
+                tVal === BlockType.HOT_COCOA ||
+                tVal === BlockType.XMAS_TREE_DECOR ||
+                tVal === BlockType.XMAS_WREATH ||
+                tVal === BlockType.XMAS_LIGHTS ||
+                tVal === BlockType.XMAS_STOCKING ||
+                tVal === BlockType.XMAS_SNOWMAN_DECOR ||
+                tVal === BlockType.XMAS_GARLAND ||
+                tVal === BlockType.XMAS_GIFT_BOX ||
+                tVal === BlockType.XMAS_GIFT_GOLD ||
+                tVal === BlockType.CANDY_COIN_TOKEN ||
+                tVal === BlockType.FROST_SHARD ||
+                tVal === BlockType.FROST_CRYSTAL ||
+                tVal === BlockType.FROST_CRYSTAL_CLUSTER ||
+                tVal === BlockType.FROST_ICE ||
+                tVal === BlockType.SNOW_BRICK ||
+                tVal === BlockType.CANDY_CANE ||
+                tVal === BlockType.XMAS_SNOW_GLOBE ||
+                tVal === BlockType.XMAS_NUTCRACKER ||
+                tVal === BlockType.XMAS_CANDY_LANTERN ||
+                tVal === BlockType.XMAS_STAR_TOPPER ||
+                tVal === BlockType.XMAS_BELL_ORNAMENT ||
+                tVal === BlockType.BOOK_SILK_TOUCH ||
+                tVal === BlockType.BOOK_EFFICIENCY_1 ||
+                tVal === BlockType.BOOK_EFFICIENCY_3 ||
+                tVal === BlockType.BOOK_FORTUNE_1 ||
+                tVal === BlockType.BOOK_FORTUNE_2 ||
+                tVal === BlockType.SPAWN_EGG_FROZEN_ZOMBIE;
 
-            const candidateTypes: BlockType[] = isCreativeMode
-              ? Object.keys(BLOCK_NAMES)
-                  .map((k) => parseInt(k, 10) as BlockType)
-                  .filter((t) => t > 0 && t !== BlockType.BED_HEAD && t !== BlockType.XMAS_GIFT_BOX && t !== BlockType.XMAS_GIFT_GOLD)
-              : Object.keys(survivalInventory).map((k) => parseInt(k, 10) as BlockType).filter((t) => t > 0 && t !== BlockType.BED_HEAD && (survivalInventory[t] || 0) > 0);
+              const classifyItem = (tVal: BlockType): "food" | "tools" | "nature" | "building" => {
+                if (isFoodItem(tVal) || tVal === BlockType.MUSHROOM_RED || tVal === BlockType.MUSHROOM_BROWN || tVal === BlockType.BUCKET_MILK) return "food";
+                const isToolOrUtility =
+                  isUiToolBlock(tVal) ||
+                  getArmorSlotFromBlock(tVal) !== null ||
+                  isBookEnchantBlock(tVal) !== null ||
+                  tVal === BlockType.TORCH || tVal === BlockType.BED || tVal === BlockType.CRAFTING_TABLE || tVal === BlockType.FURNACE ||
+                  tVal === BlockType.CHEST || tVal === BlockType.CARTOGRAPHY_TABLE || tVal === BlockType.BUCKET_EMPTY ||
+                  tVal === BlockType.BUCKET_WATER || tVal === BlockType.BUCKET_LAVA || tVal === BlockType.FLINT_AND_STEEL ||
+                  tVal === BlockType.MAP || tVal === BlockType.LOCATOR_MAP || tVal === BlockType.DOOR || tVal === BlockType.JUKEBOX ||
+                  tVal === BlockType.STICK || tVal === BlockType.COAL || tVal === BlockType.CHARCOAL ||
+                  tVal === BlockType.RAW_IRON || tVal === BlockType.IRON_INGOT || tVal === BlockType.RAW_GOLD || tVal === BlockType.GOLD_INGOT ||
+                  tVal === BlockType.RAW_COPPER || tVal === BlockType.COPPER_INGOT || tVal === BlockType.PAPER ||
+                  tVal === BlockType.ENDER_PEARL || tVal === BlockType.ENDER_EYE || tVal === BlockType.ROTTEN_FLESH ||
+                  tVal === BlockType.XMAS_GIFT_BOX || tVal === BlockType.XMAS_GIFT_GOLD ||
+                  tVal === BlockType.FROST_SHARD || tVal === BlockType.FROST_CRYSTAL || tVal === BlockType.LEATHER ||
+                  tVal === BlockType.MUSIC_DISC_CAT || tVal === BlockType.MUSIC_DISC_CHIRP || tVal === BlockType.MUSIC_DISC_BLOCKS || tVal === BlockType.MUSIC_DISC_MELLOHI;
+                if (isToolOrUtility) return "tools";
+                const isNatureOrOre =
+                  tVal === BlockType.DIRT || tVal === BlockType.GRASS || tVal === BlockType.LEAVES || tVal === BlockType.FLOWER_RED ||
+                  tVal === BlockType.FLOWER_YELLOW || tVal === BlockType.WATER || tVal === BlockType.LAVA || tVal === BlockType.OBSIDIAN ||
+                  tVal === BlockType.COAL_ORE || tVal === BlockType.IRON_ORE || tVal === BlockType.GOLD_ORE || tVal === BlockType.COPPER_ORE ||
+                  tVal === BlockType.REDSTONE_ORE || tVal === BlockType.DIAMOND_ORE || tVal === BlockType.NETHER_QUARTZ_ORE || tVal === BlockType.SULFUR ||
+                  tVal === BlockType.REDSTONE || tVal === BlockType.SUGAR_CANE || tVal === BlockType.WHEAT || tVal === BlockType.BAMBOO ||
+                  tVal === BlockType.CHICKEN_EGG || tVal === BlockType.FROG_EGGS || tVal === BlockType.DARK_LEAVES ||
+                  tVal === BlockType.DARK_GRASS || tVal === BlockType.CHERRY_LEAVES || tVal === BlockType.SNOW || tVal === BlockType.ICE ||
+                  tVal === BlockType.PACKED_ICE || tVal === BlockType.BLUE_ICE || tVal === BlockType.FROST_ICE || tVal === BlockType.PINE_LOG || tVal === BlockType.PINE_LEAVES;
+                return isNatureOrOre ? "nature" : "building";
+              };
 
-            const categoryCounts: Record<"all" | "holiday" | "food" | "building" | "nature" | "tools", number> = {
-              all: candidateTypes.length,
-              holiday: 0,
-              food: 0,
-              building: 0,
-              nature: 0,
-              tools: 0,
-            };
-            for (const tVal of candidateTypes) {
-              if (isWinterHolidayItem(tVal)) categoryCounts.holiday++;
-              categoryCounts[classifyItem(tVal)]++;
-            }
+              const candidateTypes: BlockType[] = isCreativeMode
+                ? Object.keys(BLOCK_NAMES)
+                    .map((k) => parseInt(k, 10) as BlockType)
+                    .filter((t) => t > 0 && t !== BlockType.BED_HEAD && t !== BlockType.XMAS_GIFT_BOX && t !== BlockType.XMAS_GIFT_GOLD)
+                : Object.keys(survivalInventory).map((k) => parseInt(k, 10) as BlockType).filter((t) => t > 0 && t !== BlockType.BED_HEAD && (survivalInventory[t] || 0) > 0);
 
-            const filteredTypes = candidateTypes
-              .filter((tVal) => {
-                const blockName = BLOCK_NAMES[tVal] || "";
-                if (inventorySearch && !blockName.toLowerCase().includes(inventorySearch.toLowerCase())) return false;
-                if (inventoryCategory === "holiday") return isWinterHolidayItem(tVal);
-                const cat = classifyItem(tVal);
-                if (inventoryCategory !== "all" && inventoryCategory !== cat) return false;
-                return true;
-              })
-              .sort((a, b) => {
-                if (inventorySortMode === "name") {
-                  return (BLOCK_NAMES[a] || "").localeCompare(BLOCK_NAMES[b] || "");
-                }
-                if (inventorySortMode === "category") {
-                  const ca = classifyItem(a);
-                  const cb = classifyItem(b);
-                  return ca === cb ? (BLOCK_NAMES[a] || "").localeCompare(BLOCK_NAMES[b] || "") : ca.localeCompare(cb);
-                }
-                if (inventorySortMode === "quantity") {
-                  return (survivalInventory[b] || 0) - (survivalInventory[a] || 0);
-                }
-                return 0;
-              });
+              const categoryCounts: Record<"all" | "holiday" | "food" | "building" | "nature" | "tools", number> = {
+                all: candidateTypes.length,
+                holiday: 0,
+                food: 0,
+                building: 0,
+                nature: 0,
+                tools: 0,
+              };
+              for (const tVal of candidateTypes) {
+                if (isWinterHolidayItem(tVal)) categoryCounts.holiday++;
+                categoryCounts[classifyItem(tVal)]++;
+              }
 
-            const totalArmorDefense = getArmorDefensePoints(equippedArmor);
+              const filteredTypes = candidateTypes
+                .filter((tVal) => {
+                  const blockName = BLOCK_NAMES[tVal] || "";
+                  if (inventorySearch && !blockName.toLowerCase().includes(inventorySearch.toLowerCase())) return false;
+                  if (inventoryCategory === "holiday") return isWinterHolidayItem(tVal);
+                  const cat = classifyItem(tVal);
+                  if (inventoryCategory !== "all" && inventoryCategory !== cat) return false;
+                  return true;
+                })
+                .sort((a, b) => {
+                  if (inventorySortMode === "name") {
+                    return (BLOCK_NAMES[a] || "").localeCompare(BLOCK_NAMES[b] || "");
+                  }
+                  if (inventorySortMode === "category") {
+                    const ca = classifyItem(a);
+                    const cb = classifyItem(b);
+                    return ca === cb ? (BLOCK_NAMES[a] || "").localeCompare(BLOCK_NAMES[b] || "") : ca.localeCompare(cb);
+                  }
+                  if (inventorySortMode === "quantity") {
+                    return (survivalInventory[b] || 0) - (survivalInventory[a] || 0);
+                  }
+                  return 0;
+                });
 
-            return (
-              <div className="w-full max-w-4xl flex flex-col">
-                {/* Equipped Armor & Ice Skates Strip */}
-                <div className="bg-zinc-900/75 border border-sky-400/25 rounded-2xl p-3 mb-4 flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-2">
-                    <i className="fas fa-shield-halved text-sky-400 text-sm" />
-                    <div>
-                      <p className="text-xs font-black text-white uppercase tracking-wide">
-                        {lang === "es" ? "Armadura y Patines" : "Armor & Ice Skates"}
-                      </p>
-                      <p className="text-[10px] font-mono text-sky-300">
-                        {lang === "es" ? `Defensa total: ${totalArmorDefense} pts` : `Total defense: ${totalArmorDefense} pts`}
-                      </p>
+              const totalArmorDefense = getArmorDefensePoints(equippedArmor);
+              const activeInspectItem: BlockType | null =
+                selectedInventoryItem && (isCreativeMode || (survivalInventory[selectedInventoryItem] || 0) > 0)
+                  ? selectedInventoryItem
+                  : filteredTypes.includes(currentBlock)
+                    ? currentBlock
+                    : filteredTypes[0] ?? null;
+
+              const inspectCount = activeInspectItem !== null ? (isCreativeMode ? 64 : (survivalInventory[activeInspectItem] || 0)) : 0;
+              const inspectFood = activeInspectItem !== null ? FOOD_STATS[activeInspectItem] : null;
+              const inspectEdible = Boolean(inspectFood) || activeInspectItem === BlockType.MUSHROOM_RED || activeInspectItem === BlockType.MUSHROOM_BROWN;
+              const inspectArmorSlot = activeInspectItem !== null ? getArmorSlotFromBlock(activeInspectItem) : null;
+              const inspectArmorEquipped = inspectArmorSlot !== null && equippedArmor[inspectArmorSlot] === activeInspectItem;
+              const inspectIsGift = !isCreativeMode && (activeInspectItem === BlockType.XMAS_GIFT_BOX || activeInspectItem === BlockType.XMAS_GIFT_GOLD);
+              const inspectEnchants = activeInspectItem !== null ? normalizeEnchantmentsList(toolEnchantments[activeInspectItem]) : [];
+
+              return (
+                <div className="flex-1 min-h-0 overflow-y-auto pr-1 flex flex-col gap-3.5">
+                  {/* Equipped Armor & Skates Bar */}
+                  <div className="voxel-card rounded-2xl p-3 flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5">
+                      <div className="w-9 h-9 rounded-xl bg-sky-500/20 border border-sky-400/40 flex items-center justify-center text-sky-300">
+                        <i className="fas fa-shield-halved text-base" />
+                      </div>
+                      <div>
+                        <p className="text-xs font-black uppercase text-white tracking-wider">
+                          {lang === "es" ? "Armadura y Patines Equipados" : "Equipped Armor & Skates"}
+                        </p>
+                        <p className="text-[10px] font-mono text-sky-300">
+                          {lang === "es" ? `Defensa activa: ${totalArmorDefense} pts` : `Active defense: ${totalArmorDefense} pts`}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      {([
+                        { slot: "helmet", label: lang === "es" ? "Casco" : "Helm", icon: "fa-helmet-safety" },
+                        { slot: "chestplate", label: lang === "es" ? "Peto" : "Chest", icon: "fa-shirt" },
+                        { slot: "leggings", label: lang === "es" ? "Grebas" : "Legs", icon: "fa-socks" },
+                        { slot: "boots", label: lang === "es" ? "Botas/Patines" : "Boots/Skates", icon: "fa-shoe-prints" },
+                      ] as const).map((entry) => {
+                        const eqType = equippedArmor[entry.slot];
+                        return (
+                          <button
+                            key={entry.slot}
+                            type="button"
+                            onClick={() => {
+                              if (eqType) handleToggleArmorEquip(eqType);
+                            }}
+                            title={eqType ? `${BLOCK_NAMES[eqType]} (Click para desequipar)` : entry.label}
+                            className={`min-h-[42px] px-2.5 py-1.5 rounded-xl border flex items-center gap-2 text-[10px] font-bold transition cursor-pointer ${
+                              eqType
+                                ? "bg-sky-950/70 border-sky-400/60 text-white hover:bg-rose-950/50 shadow"
+                                : "bg-zinc-950/70 border-white/10 text-zinc-500 hover:border-white/20"
+                            }`}
+                          >
+                            {eqType ? (
+                              <ItemVisualBadge type={eqType} className="w-6 h-6 shrink-0" />
+                            ) : (
+                              <i className={`fas ${entry.icon} text-xs opacity-60`} />
+                            )}
+                            <span className="max-w-[85px] truncate">{eqType ? BLOCK_NAMES[eqType] : entry.label}</span>
+                          </button>
+                        );
+                      })}
                     </div>
                   </div>
-                  <div className="flex items-center gap-2 flex-wrap">
-                    {([
-                      { slot: "helmet", label: lang === "es" ? "Casco" : "Helm", icon: "fa-helmet-safety" },
-                      { slot: "chestplate", label: lang === "es" ? "Peto" : "Chest", icon: "fa-shirt" },
-                      { slot: "leggings", label: lang === "es" ? "Grebas" : "Legs", icon: "fa-socks" },
-                      { slot: "boots", label: lang === "es" ? "Botas/Patines" : "Boots/Skates", icon: "fa-shoe-prints" },
-                    ] as const).map((entry) => {
-                      const eqType = equippedArmor[entry.slot];
-                      return (
-                        <button
-                          key={entry.slot}
-                          type="button"
-                          onClick={() => {
-                            if (eqType) handleToggleArmorEquip(eqType);
-                          }}
-                          title={eqType ? `${BLOCK_NAMES[eqType]} (Click para quitar)` : entry.label}
-                          className={`min-h-[42px] px-2.5 py-1.5 rounded-xl border flex items-center gap-2 text-[10px] font-bold transition ${
-                            eqType
-                              ? "bg-sky-950/60 border-sky-400/60 text-white cursor-pointer hover:bg-rose-950/50"
-                              : "bg-zinc-950/70 border-white/10 text-zinc-500 cursor-default"
-                          }`}
-                        >
-                          {eqType ? (
-                            <ItemVisualBadge type={eqType} className="w-6 h-6" />
-                          ) : (
-                            <i className={`fas ${entry.icon} text-xs opacity-60`} />
-                          )}
-                          <span className="max-w-[82px] truncate">{eqType ? BLOCK_NAMES[eqType] : entry.label}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
 
-                {/* Category Tabs, Sort & Search */}
-                <div className="flex flex-col gap-2 mb-4 w-full">
-                  <div className="flex gap-2 w-full">
-                    <div className="relative flex-1">
-                      <i className="fas fa-search absolute left-3.5 top-3 text-zinc-500 text-xs" />
-                      <input
-                        type="text"
-                        placeholder={lang === "es" ? "Buscar en mochila (ej. manzana, hielo, patines, pico)..." : "Search backpack..."}
-                        value={inventorySearch}
-                        onChange={(e) => setInventorySearch(e.target.value)}
-                        className="w-full bg-zinc-900 border border-white/10 rounded-xl pl-9 pr-8 py-2.5 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-emerald-500"
-                      />
-                      {inventorySearch && (
-                        <button
-                          type="button"
-                          onClick={() => setInventorySearch("")}
-                          className="absolute right-3 top-2.5 text-zinc-400 hover:text-white text-xs"
-                        >
-                          <i className="fas fa-times" />
-                        </button>
-                      )}
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const order: Array<"default" | "name" | "category" | "quantity"> = ["default", "name", "category", "quantity"];
-                        setInventorySortMode((prev) => order[(order.indexOf(prev) + 1) % order.length]);
-                      }}
-                      className="min-h-[38px] px-3 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-white/15 text-xs font-bold text-emerald-300 whitespace-nowrap flex items-center gap-1.5 cursor-pointer shrink-0"
-                    >
-                      <i className="fas fa-sort text-xs" />
-                      <span>
-                        {inventorySortMode === "name"
-                          ? (lang === "es" ? "A-Z" : "A-Z")
-                          : inventorySortMode === "category"
-                            ? (lang === "es" ? "Tipo" : "Type")
-                            : inventorySortMode === "quantity"
-                              ? (lang === "es" ? "Cant." : "Qty")
-                              : (lang === "es" ? "Orden" : "Sort")}
-                      </span>
-                    </button>
-                  </div>
-
-                  <div className="flex gap-1.5 overflow-x-auto pb-1 scrollbar-none w-full">
-                    {[
-                      { id: "all" as const, label: lang === "es" ? "Todos" : "All" },
-                      { id: "holiday" as const, label: lang === "es" ? "❄️ Navidad / Helado" : "❄️ Holiday / Frost" },
-                      { id: "food" as const, label: lang === "es" ? "Comida" : "Food" },
-                      { id: "building" as const, label: lang === "es" ? "Bloques" : "Blocks" },
-                      { id: "nature" as const, label: lang === "es" ? "Recursos" : "Resources" },
-                      { id: "tools" as const, label: lang === "es" ? "Útiles y Herramientas" : "Tools & Utility" },
-                    ].map((cat) => (
-                      <button
-                        key={cat.id}
-                        type="button"
-                        onClick={() => setInventoryCategory(cat.id as any)}
-                        className={`px-3.5 py-2 min-h-[38px] rounded-xl text-xs font-bold whitespace-nowrap transition border cursor-pointer flex items-center gap-1.5 ${
-                          inventoryCategory === cat.id
-                            ? "bg-emerald-600/40 border-emerald-400 text-white shadow-md"
-                            : "bg-zinc-900 border-white/10 text-zinc-400 hover:text-white hover:bg-zinc-800"
-                        }`}
-                      >
-                        <span>{cat.label}</span>
-                        <span className="text-[10px] font-mono bg-black/45 px-1.5 py-0.5 rounded-md opacity-85">
-                          {categoryCounts[cat.id]}
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {filteredTypes.length === 0 ? (
-                  <div className="bg-zinc-900/60 border border-white/10 rounded-3xl p-8 text-center flex flex-col items-center gap-3 my-4">
-                    <i className="fas fa-box-open text-4xl text-zinc-600" />
-                    <p className="text-sm font-bold text-zinc-200">
-                      {candidateTypes.length === 0
-                        ? "Tu mochila está vacía"
-                        : "Ningún objeto coincide con ese filtro"}
-                    </p>
-                    <p className="text-xs text-zinc-400 max-w-md">
-                      {candidateTypes.length === 0
-                        ? "Tala árboles, pica piedra o minerales, recolecta manzanas/trigo o caza animales para llenar tu mochila con objetos y comida."
-                        : "Prueba cambiar la categoría o limpiar la búsqueda."}
-                    </p>
-                  </div>
-                ) : (
-                  <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-5 gap-2.5 sm:gap-3.5 pb-10">
-                    {filteredTypes.map((tVal) => {
-                      const blockName = BLOCK_NAMES[tVal] || "";
-                      const isSelected = currentBlock === tVal;
-                      const blockCount = isCreativeMode ? 64 : (survivalInventory[tVal] || 0);
-                      const foodStats = FOOD_STATS[tVal];
-                      const edible = Boolean(foodStats) || tVal === BlockType.MUSHROOM_RED || tVal === BlockType.MUSHROOM_BROWN;
-                      const armorSlot = getArmorSlotFromBlock(tVal);
-                      const isArmorEquipped = armorSlot !== null && equippedArmor[armorSlot] === tVal;
-                      const isGiftItem = !isCreativeMode && (tVal === BlockType.XMAS_GIFT_BOX || tVal === BlockType.XMAS_GIFT_GOLD);
-                      const hasEnchants = (toolEnchantments[tVal]?.length || 0) > 0;
-
-                      return (
-                        <div
-                          key={tVal}
-                          className={`rounded-2xl border-2 p-2.5 flex flex-col items-center justify-between transition-all text-center relative group ${
-                            isSelected
-                              ? "border-emerald-400 bg-emerald-950/40 shadow-lg shadow-emerald-500/20"
-                              : isArmorEquipped
-                              ? "border-sky-400 bg-sky-950/30"
-                              : "bg-zinc-900/85 border-zinc-700/60 hover:border-zinc-500"
-                          }`}
-                        >
+                  {/* Search, Sort and Filter Bar */}
+                  <div className="flex flex-col gap-2 w-full">
+                    <div className="flex gap-2 w-full">
+                      <div className="relative flex-1">
+                        <i className="fas fa-search absolute left-3.5 top-3 text-zinc-500 text-xs" />
+                        <input
+                          type="text"
+                          placeholder={lang === "es" ? "Buscar objeto (madera, manzana, pico, armadura, hielo)..." : "Search backpack..."}
+                          value={inventorySearch}
+                          onChange={(e) => setInventorySearch(e.target.value)}
+                          className="w-full bg-zinc-950 border border-white/15 focus:border-emerald-400 rounded-xl pl-9 pr-8 py-2.5 text-xs text-white placeholder-zinc-500 focus:outline-none"
+                        />
+                        {inventorySearch && (
                           <button
                             type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              resumeAudio();
-                              setCurrentBlock(tVal);
-                              setIsInventoryOpen(false);
-                              setIsCraftingTableActive(false);
-                            }}
-                            className="w-full flex flex-col items-center gap-1.5 cursor-pointer"
+                            onClick={() => setInventorySearch("")}
+                            className="absolute right-3 top-2.5 text-zinc-400 hover:text-white text-xs"
                           >
-                            <div className="w-12 h-12 flex-shrink-0 transition group-hover:scale-105">
-                              <ItemVisualBadge type={tVal} className="w-full h-full" />
-                            </div>
-                            <span className="text-[11px] text-zinc-200 font-bold truncate w-full">
-                              {blockName}
-                            </span>
-                            {foodStats && (
-                              <span className="text-[10px] text-amber-300 font-mono">
-                                +{foodStats.hunger}🍗{foodStats.heal > 0 ? ` +${foodStats.heal}❤️` : ""}
-                              </span>
-                            )}
+                            <i className="fas fa-times" />
                           </button>
-
-                          {armorSlot && (
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                resumeAudio();
-                                handleToggleArmorEquip(tVal);
-                              }}
-                              className={`mt-1.5 w-full min-h-[34px] py-1 px-2 rounded-xl text-white text-[11px] font-bold uppercase flex items-center justify-center gap-1 cursor-pointer active:scale-95 ${
-                                isArmorEquipped ? "bg-rose-600 hover:bg-rose-500" : "bg-sky-600 hover:bg-sky-500"
-                              }`}
-                            >
-                              <i className="fas fa-shield-halved text-[10px]" />
-                              <span>{isArmorEquipped ? (lang === "es" ? "Quitar" : "Unequip") : (lang === "es" ? "Equipar" : "Equip")}</span>
-                            </button>
-                          )}
-
-                          {isGiftItem && (
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                resumeAudio();
-                                handleOpenMysteryGift(tVal === BlockType.XMAS_GIFT_GOLD ? "inventory_gold" : "inventory_box");
-                              }}
-                              className="mt-1.5 w-full min-h-[34px] py-1 px-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-bold uppercase flex items-center justify-center gap-1 cursor-pointer active:scale-95"
-                            >
-                              <span>🎁 {lang === "es" ? "Abrir" : "Open"}</span>
-                            </button>
-                          )}
-
-                          {edible && (
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                resumeAudio();
-                                handleEatFoodItem(tVal);
-                              }}
-                              className="mt-1.5 w-full min-h-[34px] py-1 px-2 rounded-xl bg-orange-600 hover:bg-orange-500 text-white text-[11px] font-bold uppercase flex items-center justify-center gap-1 cursor-pointer active:scale-95"
-                            >
-                              <i className="fas fa-utensils text-[10px]" />
-                              <span>Comer</span>
-                            </button>
-                          )}
-
-                          {isUsableUtilityItem(tVal) && (
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                handleUseUtilityItem(tVal);
-                              }}
-                              className="mt-1.5 w-full min-h-[34px] py-1 px-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-[11px] font-bold uppercase flex items-center justify-center gap-1 cursor-pointer active:scale-95"
-                            >
-                              <i className={`fas ${getUsableUtilityMeta(tVal)?.icon || "fa-wand-magic-sparkles"} text-[10px]`} />
-                              <span>{lang === "es" ? "Usar" : "Use"}</span>
-                            </button>
-                          )}
-
-                          {hasEnchants && (
-                            <span className="absolute top-2 left-2 font-mono font-bold text-[10px] px-1.5 py-0.5 rounded-md bg-purple-950/95 text-purple-300 border border-purple-400/50">
-                              ✨
-                            </span>
-                          )}
-
-                          {!isCreativeMode && (
-                            <span className="absolute top-2 right-2 font-mono font-bold text-[10px] px-1.5 py-0.5 rounded-md bg-zinc-950/95 text-emerald-400 border border-emerald-500/30 tabular-nums">
-                              {blockCount}
-                            </span>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            );
-          })()}
-
-          {/* Tab 2: Real 2x2 / 3x3 Crafting Grid + Recipe Book */}
-          {inventoryTab === "crafting" && (() => {
-            const gridSize: 2 | 3 = isCraftingTableActive ? 3 : 2;
-            const gridIndices = gridSize === 2 ? [0, 1, 3, 4] : [0, 1, 2, 3, 4, 5, 6, 7, 8];
-            const denseGrid = gridIndices.map((idx) => craftGrid[idx]);
-            const gridMatch = matchCraftingGrid(denseGrid, gridSize);
-            const hasAnyInGrid = gridIndices.some((idx) => craftGrid[idx] !== null);
-
-            const materialTypes: BlockType[] = isCreativeMode
-              ? Array.from(new Set(CRAFTING_RECIPES.flatMap((r) => r.ingredients.map((i) => i.type))))
-              : Object.keys(survivalInventory).map(Number).filter((k) => k > 0 && (survivalInventory[k] || 0) > 0);
-
-            const filteredRecipes = CRAFTING_RECIPES.filter((recipe) => {
-              if (craftingCategory !== "all" && recipe.category !== craftingCategory) return false;
-              if (craftingSearch && !recipe.name.toLowerCase().includes(craftingSearch.toLowerCase())) return false;
-              if (craftOnlyAvailable && !isCreativeMode) {
-                if (recipe.requiresCraftingTable && !isCraftingTableActive) return false;
-                const poolCheck: Record<number, number> = { ...survivalInventory };
-                for (const item of craftGrid) {
-                  if (item !== null) poolCheck[item] = (poolCheck[item] || 0) + 1;
-                }
-                const ok = recipe.ingredients.every((ing) => {
-                  if (ing.type === BlockType.WOOD) {
-                    return ((poolCheck[BlockType.WOOD] || 0) + (poolCheck[BlockType.CHERRY_WOOD] || 0)) >= ing.count;
-                  }
-                  return (poolCheck[ing.type] || 0) >= ing.count;
-                });
-                if (!ok) return false;
-              }
-              return true;
-            });
-
-            const previewRecipe = CRAFTING_RECIPES.find((r) => r.id === selectedRecipeId) || CRAFTING_RECIPES[0];
-
-            return (
-              <div className="w-full max-w-4xl flex flex-col gap-4 pb-12">
-                {/* Interactive Crafting Workbench (2x2 or 3x3) + Recipe Book Toggle */}
-                <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-                  {/* Left: 2x2 / 3x3 Crafting Grid & Backpack Picker */}
-                  <div className={`${showRecipeBook ? "lg:col-span-6" : "lg:col-span-12"} bg-zinc-900/75 border border-white/10 rounded-3xl p-4 flex flex-col gap-4`}>
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-2.5">
-                      <div>
-                        <h3 className="text-sm font-bold text-white uppercase tracking-wide">
-                          {gridSize === 3 ? "Cuadrícula 3x3 (Mesa de Crafteo)" : "Cuadrícula 2x2 (Inventario)"}
-                        </h3>
-                        <p className="text-[11px] text-zinc-400">
-                          Selecciona un material abajo y toca las casillas, o toca una receta del Libro.
-                        </p>
+                        )}
                       </div>
                       <button
                         type="button"
-                        onClick={() => setShowRecipeBook((p) => !p)}
-                        className={`px-3 py-2 min-h-[38px] rounded-xl text-xs font-bold border flex items-center gap-1.5 cursor-pointer ${
-                          showRecipeBook
-                            ? "bg-emerald-600/30 border-emerald-400 text-emerald-200"
-                            : "bg-zinc-800 border-white/10 text-zinc-300"
-                        }`}
+                        onClick={() => {
+                          const order: Array<"default" | "name" | "category" | "quantity"> = ["default", "name", "category", "quantity"];
+                          setInventorySortMode((prev) => order[(order.indexOf(prev) + 1) % order.length]);
+                        }}
+                        className="voxel-btn min-h-[42px] px-3.5 py-2 text-xs font-black uppercase text-emerald-300 flex items-center gap-1.5 shrink-0"
                       >
-                        <i className="fas fa-book-open" />
-                        <span>Libro de Recetas</span>
+                        <i className="fas fa-sort text-xs" />
+                        <span>
+                          {inventorySortMode === "name"
+                            ? "A-Z"
+                            : inventorySortMode === "category"
+                              ? (lang === "es" ? "Categoría" : "Category")
+                              : inventorySortMode === "quantity"
+                                ? (lang === "es" ? "Cantidad" : "Quantity")
+                                : (lang === "es" ? "Orden" : "Default")}
+                        </span>
                       </button>
                     </div>
 
-                    {/* Grid + Arrow + Result */}
-                    <div className="flex flex-col sm:flex-row items-center justify-center gap-4 py-2">
-                      <div className={`grid ${gridSize === 3 ? "grid-cols-3" : "grid-cols-2"} gap-2 p-3 bg-zinc-950/80 border border-white/10 rounded-2xl`}>
-                        {gridIndices.map((slotIdx) => {
-                          const cellItem = craftGrid[slotIdx];
-                          return (
-                            <button
-                              key={slotIdx}
-                              type="button"
-                              onClick={() => handlePlaceInCraftGrid(slotIdx)}
-                              className={`w-14 h-14 sm:w-16 sm:h-16 rounded-xl border-2 flex items-center justify-center relative transition active:scale-95 cursor-pointer ${
-                                cellItem !== null
-                                  ? "bg-zinc-800 border-emerald-400/70"
-                                  : "bg-zinc-900/80 border-zinc-700/70 hover:border-zinc-500"
-                              }`}
-                              title={cellItem !== null ? `${BLOCK_NAMES[cellItem]} (Toca para devolver)` : "Toca para colocar material"}
-                            >
-                              {cellItem !== null ? (
-                                <ItemVisualBadge type={cellItem} className="w-10 h-10" />
-                              ) : (
-                                <span className="text-zinc-700 text-lg">+</span>
-                              )}
-                            </button>
-                          );
-                        })}
-                      </div>
-
-                      <div className="flex flex-col items-center gap-1">
-                        <i className="fas fa-arrow-right text-emerald-400 text-xl hidden sm:block" />
-                        <i className="fas fa-arrow-down text-emerald-400 text-xl sm:hidden" />
-                      </div>
-
-                      {/* Output Slot */}
-                      <div className="flex flex-col items-center gap-2">
+                    <div className="flex gap-1.5 overflow-x-auto pb-1 scrollbar-none w-full">
+                      {[
+                        { id: "all" as const, label: lang === "es" ? "Todos" : "All" },
+                        { id: "holiday" as const, label: lang === "es" ? "❄️ Navidad 2026" : "❄️ Holiday 2026" },
+                        { id: "food" as const, label: lang === "es" ? "Comida" : "Food" },
+                        { id: "building" as const, label: lang === "es" ? "Bloques" : "Blocks" },
+                        { id: "nature" as const, label: lang === "es" ? "Recursos" : "Resources" },
+                        { id: "tools" as const, label: lang === "es" ? "Útiles" : "Tools" },
+                      ].map((cat) => (
                         <button
+                          key={cat.id}
                           type="button"
-                          disabled={!gridMatch}
-                          onClick={() => handleCraftFromGrid(false)}
-                          className={`w-20 h-20 rounded-2xl border-2 flex items-center justify-center relative transition ${
-                            gridMatch
-                              ? "border-emerald-400 bg-emerald-950/40 shadow-lg shadow-emerald-500/20 active:scale-95 cursor-pointer"
-                              : "border-zinc-800 bg-zinc-950/70 cursor-not-allowed"
+                          onClick={() => setInventoryCategory(cat.id as any)}
+                          className={`px-3 py-1.5 min-h-[36px] rounded-xl text-xs font-bold whitespace-nowrap transition border cursor-pointer flex items-center gap-1.5 ${
+                            inventoryCategory === cat.id
+                              ? "bg-emerald-500/30 border-emerald-400 text-white shadow"
+                              : "bg-zinc-900 border-white/10 text-zinc-400 hover:text-white"
                           }`}
                         >
-                          {gridMatch ? (
-                            <>
-                              <ItemVisualBadge type={gridMatch.result} className="w-14 h-14" />
-                              <span className="absolute -bottom-1 -right-1 bg-black/95 border border-emerald-400/50 px-1.5 py-0.5 rounded-md text-xs text-emerald-300 font-mono font-bold tabular-nums">
-                                x{gridMatch.resultCount}
-                              </span>
-                            </>
-                          ) : (
-                            <i className="fas fa-hammer text-zinc-700 text-2xl" />
-                          )}
+                          <span>{cat.label}</span>
+                          <span className="text-[10px] font-mono bg-black/45 px-1.5 py-0.5 rounded-md opacity-85">
+                            {categoryCounts[cat.id]}
+                          </span>
                         </button>
-                        <span className="text-xs font-bold text-center text-zinc-200 max-w-[140px] truncate">
-                          {gridMatch ? gridMatch.name : "Sin resultado"}
-                        </span>
-                      </div>
+                      ))}
                     </div>
+                  </div>
 
-                    {/* Grid Actions */}
-                    <div className="flex flex-wrap gap-2">
-                      <button
-                        type="button"
-                        disabled={!gridMatch}
-                        onClick={() => handleCraftFromGrid(false)}
-                        className={`flex-1 min-h-[44px] py-2 px-3 rounded-xl font-bold text-xs uppercase transition ${
-                          gridMatch
-                            ? "bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer active:scale-95"
-                            : "bg-zinc-800 text-zinc-500 cursor-not-allowed"
-                        }`}
-                      >
-                        Fabricar
-                      </button>
-                      <button
-                        type="button"
-                        disabled={!gridMatch}
-                        onClick={() => handleCraftFromGrid(true)}
-                        className={`flex-1 min-h-[44px] py-2 px-3 rounded-xl font-bold text-xs uppercase transition ${
-                          gridMatch
-                            ? "bg-amber-500 hover:bg-amber-400 text-zinc-950 cursor-pointer active:scale-95"
-                            : "bg-zinc-800 text-zinc-500 cursor-not-allowed"
-                        }`}
-                      >
-                        Fabricar y Equipar
-                      </button>
-                      <button
-                        type="button"
-                        disabled={!hasAnyInGrid}
-                        onClick={returnCraftGridToInventory}
-                        className={`min-h-[44px] py-2 px-3 rounded-xl font-bold text-xs uppercase transition border ${
-                          hasAnyInGrid
-                            ? "bg-zinc-800 hover:bg-zinc-700 border-white/10 text-zinc-200 cursor-pointer"
-                            : "bg-zinc-900 border-zinc-800 text-zinc-600 cursor-not-allowed"
-                        }`}
-                      >
-                        Limpiar
-                      </button>
-                    </div>
-
-                    {/* Owned Materials Picker Strip */}
-                    <div className="border-t border-white/10 pt-3">
-                      <span className="text-[11px] font-bold text-zinc-300 uppercase block mb-2">
-                        {isCreativeMode ? "Materiales disponibles (Creativo)" : "Tus Materiales (Toca uno para poner en casillas)"}
-                      </span>
-                      {materialTypes.length === 0 ? (
-                        <p className="text-xs text-zinc-500 py-2">
-                          No tienes materiales todavía. Recolecta madera, piedra o minerales en el mundo.
-                        </p>
+                  {/* 2-Pane: Grid + Selected Item Inspector */}
+                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start pb-6">
+                    {/* Left: Uniform Grid (8 cols) */}
+                    <div className="lg:col-span-8 flex flex-col gap-2">
+                      {filteredTypes.length === 0 ? (
+                        <div className="voxel-card rounded-3xl p-8 text-center flex flex-col items-center gap-3 my-4">
+                          <i className="fas fa-box-open text-4xl text-zinc-600" />
+                          <p className="text-sm font-bold text-zinc-200">
+                            {candidateTypes.length === 0
+                              ? (lang === "es" ? "Tu mochila está vacía" : "Your backpack is empty")
+                              : (lang === "es" ? "Ningún objeto coincide con ese filtro" : "No items match your filter")}
+                          </p>
+                          <p className="text-xs text-zinc-400 max-w-md">
+                            {candidateTypes.length === 0
+                              ? (lang === "es"
+                                  ? "Tala árboles, pica piedra o minerales, recolecta manzanas/trigo o caza animales para llenar tu mochila."
+                                  : "Chop trees, mine stone/ores, harvest crops or hunt animals to fill your backpack.")
+                              : (lang === "es" ? "Prueba cambiar la categoría o limpiar la búsqueda." : "Try clearing your search or switching categories.")}
+                          </p>
+                        </div>
                       ) : (
-                        <div className="flex flex-wrap gap-1.5 max-h-36 overflow-y-auto pr-1">
-                          {materialTypes.map((matType) => {
-                            const qty = isCreativeMode ? 64 : (survivalInventory[matType] || 0);
-                            const isPicked = selectedCraftItem === matType;
+                        <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 gap-2.5">
+                          {filteredTypes.map((tVal) => {
+                            const blockName = BLOCK_NAMES[tVal] || "";
+                            const isCurrentHeld = currentBlock === tVal;
+                            const isInspected = activeInspectItem === tVal;
+                            const blockCount = isCreativeMode ? 64 : (survivalInventory[tVal] || 0);
+                            const foodStats = FOOD_STATS[tVal];
+                            const armorSlot = getArmorSlotFromBlock(tVal);
+                            const isArmorEquipped = armorSlot !== null && equippedArmor[armorSlot] === tVal;
+                            const hasEnchants = (toolEnchantments[tVal]?.length || 0) > 0;
+
                             return (
                               <button
-                                key={matType}
+                                key={tVal}
                                 type="button"
-                                onClick={() => setSelectedCraftItem(matType)}
-                                className={`px-2 py-1.5 min-h-[40px] rounded-xl border flex items-center gap-1.5 transition cursor-pointer ${
-                                  isPicked
-                                    ? "bg-emerald-600/35 border-emerald-400 text-white"
-                                    : "bg-zinc-950 border-white/10 text-zinc-300 hover:border-white/30"
+                                onClick={() => {
+                                  resumeAudio();
+                                  setSelectedInventoryItem(tVal);
+                                }}
+                                onDoubleClick={() => {
+                                  resumeAudio();
+                                  setCurrentBlock(tVal);
+                                  setIsInventoryOpen(false);
+                                  setIsCraftingTableActive(false);
+                                }}
+                                className={`voxel-card rounded-2xl p-2.5 flex flex-col items-center justify-between text-center relative group min-h-[96px] cursor-pointer transition ${
+                                  isInspected
+                                    ? "voxel-card-selected ring-2 ring-emerald-400"
+                                    : isCurrentHeld
+                                      ? "border-emerald-400/80 bg-emerald-950/30"
+                                      : isArmorEquipped
+                                        ? "border-sky-400/80 bg-sky-950/25"
+                                        : "hover:border-zinc-500"
                                 }`}
-                                title={BLOCK_NAMES[matType]}
                               >
-                                <ItemVisualBadge type={matType} className="w-6 h-6 shrink-0" />
-                                <span className="text-[11px] font-bold max-w-[90px] truncate">{BLOCK_NAMES[matType]}</span>
+                                <div className="w-12 h-12 flex items-center justify-center transition-transform group-hover:scale-105">
+                                  <ItemVisualBadge type={tVal} className="w-full h-full" />
+                                </div>
+                                <span className="text-[11px] text-zinc-200 font-bold truncate w-full mt-1">
+                                  {blockName}
+                                </span>
+                                {foodStats && (
+                                  <span className="text-[9.5px] text-amber-300 font-mono">
+                                    +{foodStats.hunger}🍗
+                                  </span>
+                                )}
+
+                                {hasEnchants && (
+                                  <span className="absolute top-1.5 left-1.5 text-[9px] px-1 rounded bg-purple-900 text-purple-200 border border-purple-400/50">
+                                    ✨
+                                  </span>
+                                )}
+
                                 {!isCreativeMode && (
-                                  <span className="text-[10px] font-mono text-emerald-300 tabular-nums">{qty}</span>
+                                  <span className="absolute top-1.5 right-1.5 font-mono font-bold text-[9px] px-1 rounded bg-black/90 text-emerald-300 border border-emerald-500/30 tabular-nums">
+                                    {blockCount}
+                                  </span>
                                 )}
                               </button>
                             );
@@ -22979,334 +24562,655 @@ const App: React.FC = () => {
                         </div>
                       )}
                     </div>
-                  </div>
 
-                  {/* Right: Interactive Recipe Book */}
-                  {showRecipeBook && (
-                    <div className="lg:col-span-6 bg-zinc-900/75 border border-emerald-500/25 rounded-3xl p-4 flex flex-col gap-3">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <h3 className="text-sm font-bold text-emerald-300 uppercase tracking-wide flex items-center gap-1.5">
-                          <i className="fas fa-book" />
-                          <span>Libro de Recetas</span>
-                        </h3>
-                        <button
-                          type="button"
-                          onClick={() => setCraftOnlyAvailable((p) => !p)}
-                          className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold border cursor-pointer ${
-                            craftOnlyAvailable
-                              ? "bg-emerald-600 border-emerald-400 text-white"
-                              : "bg-zinc-950 border-white/10 text-zinc-400 hover:text-white"
-                          }`}
-                        >
-                          {craftOnlyAvailable ? "Solo fabricables" : "Ver todas"}
-                        </button>
-                      </div>
+                    {/* Right: Selected Item Inspector Panel (4 cols) */}
+                    <div className="lg:col-span-4 sticky top-2 flex flex-col gap-3">
+                      {activeInspectItem !== null ? (
+                        <div className="voxel-card rounded-3xl p-4 flex flex-col gap-3.5 border-2 border-emerald-400/50 shadow-xl">
+                          <div className="flex items-center gap-3">
+                            <div className="w-16 h-16 rounded-2xl voxel-inset flex items-center justify-center p-2 shrink-0">
+                              <ItemVisualBadge type={activeInspectItem} className="w-full h-full" />
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <span className="text-[9.5px] font-mono uppercase font-bold text-emerald-400">
+                                {isCreativeMode ? "Catálogo Creativo" : "Objeto Seleccionado"}
+                              </span>
+                              <h3 className="text-base font-black text-white uppercase tracking-tight truncate leading-snug">
+                                {BLOCK_NAMES[activeInspectItem] || "Objeto"}
+                              </h3>
+                              <p className="text-[11px] font-mono text-zinc-300 mt-0.5">
+                                {isCreativeMode
+                                  ? "64 (Infinito)"
+                                  : `${inspectCount.toLocaleString()} ${lang === "es" ? "en mochila" : "in bag"}`}
+                              </p>
+                            </div>
+                          </div>
 
-                      <div className="relative w-full">
-                        <i className="fas fa-search absolute left-3 top-2.5 text-zinc-500 text-xs" />
-                        <input
-                          type="text"
-                          placeholder="Buscar receta (pico, pan, cofre, horno, antorcha)..."
-                          value={craftingSearch}
-                          onChange={(e) => setCraftingSearch(e.target.value)}
-                          className="w-full bg-zinc-950 border border-white/10 rounded-xl pl-8 pr-8 py-2 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-emerald-500"
-                        />
-                        {craftingSearch && (
-                          <button
-                            type="button"
-                            onClick={() => setCraftingSearch("")}
-                            className="absolute right-3 top-2 text-zinc-400 hover:text-white text-xs"
-                          >
-                            <i className="fas fa-times" />
-                          </button>
-                        )}
-                      </div>
+                          {/* Stats details */}
+                          <div className="voxel-inset rounded-xl p-2.5 flex flex-col gap-1.5 text-xs font-mono">
+                            {inspectFood && (
+                              <div className="flex justify-between items-center text-amber-300">
+                                <span>{lang === "es" ? "Nutrición:" : "Nutrition:"}</span>
+                                <span className="font-bold">+{inspectFood.hunger} Hambre · +{inspectFood.heal} Salud</span>
+                              </div>
+                            )}
+                            {inspectArmorSlot && (
+                              <div className="flex justify-between items-center text-sky-300">
+                                <span>{lang === "es" ? "Ranura:" : "Slot:"}</span>
+                                <span className="font-bold uppercase">{inspectArmorSlot}</span>
+                              </div>
+                            )}
+                            {inspectEnchants.length > 0 && (
+                              <div className="flex flex-col gap-0.5 border-t border-white/10 pt-1 text-purple-300">
+                                <span className="text-[10px] uppercase font-bold">{lang === "es" ? "Encantamientos:" : "Enchantments:"}</span>
+                                <div className="flex flex-wrap gap-1">
+                                  {inspectEnchants.map((eid) => (
+                                    <span key={eid} className="px-1.5 py-0.2 rounded bg-purple-950 text-[10px] border border-purple-400/40">
+                                      ✨ {lang === "es" ? ENCHANTMENTS_META[eid].nameEs : ENCHANTMENTS_META[eid].nameEn}
+                                    </span>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+                            <div className="flex justify-between text-zinc-400 text-[10px]">
+                              <span>ID:</span>
+                              <span className="text-zinc-200">{activeInspectItem}</span>
+                            </div>
+                          </div>
 
-                      <div className="flex gap-1.5 overflow-x-auto pb-1 scrollbar-none">
-                        {[
-                          { id: "all", label: "Todas" },
-                          { id: "tools", label: "Herramientas" },
-                          { id: "food", label: "Comida" },
-                          { id: "utility", label: "Utilidad" },
-                          { id: "building", label: "Construcción" },
-                        ].map((cat) => (
-                          <button
-                            key={cat.id}
-                            type="button"
-                            onClick={() => setCraftingCategory(cat.id as any)}
-                            className={`px-3 py-1.5 rounded-xl text-[11px] font-bold whitespace-nowrap transition border cursor-pointer ${
-                              craftingCategory === cat.id
-                                ? "bg-emerald-600/40 border-emerald-400 text-white"
-                                : "bg-zinc-950 border-white/10 text-zinc-400 hover:text-white"
-                            }`}
-                          >
-                            {cat.label}
-                          </button>
-                        ))}
-                      </div>
+                          {/* Inspector Action Buttons */}
+                          <div className="flex flex-col gap-2 pt-1">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                resumeAudio();
+                                setCurrentBlock(activeInspectItem);
+                                setIsInventoryOpen(false);
+                                setIsCraftingTableActive(false);
+                                setHudToast(`✋ ${lang === "es" ? "Equipado:" : "Equipped:"} ${BLOCK_NAMES[activeInspectItem]}`);
+                                setTimeout(() => setHudToast(null), 1800);
+                              }}
+                              className="voxel-btn-primary min-h-[44px] py-2.5 px-4 text-xs font-black uppercase tracking-wider flex items-center justify-center gap-2"
+                            >
+                              <i className="fas fa-hand-holding text-xs" />
+                              <span>{lang === "es" ? "Equipar en Mano y Cerrar" : "Equip in Hand & Close"}</span>
+                            </button>
 
-                      {/* Recipe List */}
-                      <div className="flex flex-col gap-2 max-h-[260px] overflow-y-auto pr-1">
-                        {filteredRecipes.length === 0 ? (
-                          <p className="text-xs text-zinc-400 text-center py-6">
-                            No hay recetas disponibles con ese filtro.
-                          </p>
-                        ) : (
-                          filteredRecipes.map((recipe) => {
-                            const isLockedByTable = recipe.requiresCraftingTable && !isCraftingTableActive;
-                            const isSelected = selectedRecipeId === recipe.id;
-                            const poolCheck: Record<number, number> = { ...survivalInventory };
-                            for (const item of craftGrid) {
-                              if (item !== null) poolCheck[item] = (poolCheck[item] || 0) + 1;
-                            }
-                            const hasAllMats = isCreativeMode || recipe.ingredients.every((ing) => {
-                              if (ing.type === BlockType.WOOD) {
-                                return ((poolCheck[BlockType.WOOD] || 0) + (poolCheck[BlockType.CHERRY_WOOD] || 0)) >= ing.count;
-                              }
-                              return (poolCheck[ing.type] || 0) >= ing.count;
-                            });
-
-                            return (
+                            {inspectArmorSlot && (
                               <button
-                                key={recipe.id}
                                 type="button"
-                                onClick={() => handleAutoFillRecipeIntoGrid(recipe)}
-                                className={`w-full p-2.5 rounded-2xl border text-left flex items-center justify-between gap-2 transition cursor-pointer ${
-                                  isSelected
-                                    ? "border-emerald-400 bg-emerald-950/30"
-                                    : "border-zinc-800 bg-zinc-950/70 hover:border-zinc-600"
+                                onClick={() => {
+                                  resumeAudio();
+                                  handleToggleArmorEquip(activeInspectItem);
+                                }}
+                                className={`min-h-[44px] py-2.5 px-4 rounded-xl text-xs font-black uppercase tracking-wider flex items-center justify-center gap-2 transition cursor-pointer border ${
+                                  inspectArmorEquipped
+                                    ? "bg-rose-600 hover:bg-rose-500 border-rose-300 text-white"
+                                    : "voxel-btn-sky text-white"
                                 }`}
                               >
-                                <div className="flex items-center gap-2.5 min-w-0">
-                                  <ItemVisualBadge type={recipe.result} className="w-8 h-8 shrink-0" />
-                                  <div className="min-w-0">
-                                    <p className="text-xs font-bold text-white truncate">
-                                      {recipe.name} <span className="text-emerald-300 font-mono">x{recipe.resultCount}</span>
-                                    </p>
-                                    <p className="text-[10px] text-zinc-400 truncate">
-                                      {recipe.requiresCraftingTable ? "3x3 Mesa" : "2x2 Mano"} ·{" "}
-                                      {recipe.ingredients.map((i) => `${i.count} ${BLOCK_NAMES[i.type]}`).join(", ")}
-                                    </p>
-                                  </div>
-                                </div>
-                                <span
-                                  className={`text-[10px] font-bold px-2 py-1 rounded-lg shrink-0 ${
-                                    isLockedByTable
-                                      ? "bg-zinc-800 text-zinc-400"
-                                      : hasAllMats
-                                        ? "bg-emerald-500/20 text-emerald-300"
-                                        : "bg-zinc-900 text-zinc-500"
-                                  }`}
-                                >
-                                  {isLockedByTable ? "3x3" : hasAllMats ? "Colocar" : "Falta"}
-                                </span>
+                                <i className="fas fa-shield-halved text-xs" />
+                                <span>{inspectArmorEquipped ? (lang === "es" ? "Quitar Armadura" : "Unequip Armor") : (lang === "es" ? "Equipar Armadura" : "Equip Armor")}</span>
                               </button>
-                            );
-                          })
-                        )}
-                      </div>
+                            )}
 
-                      {/* Selected Recipe Pattern Visual Guide */}
-                      {previewRecipe && (
-                        <div className="bg-zinc-950/80 border border-white/10 rounded-2xl p-3 flex items-center justify-between gap-3">
-                          <div className="min-w-0">
-                            <p className="text-xs font-bold text-white truncate">{previewRecipe.name}</p>
-                            <p className="text-[11px] text-zinc-400">
-                              {previewRecipe.requiresCraftingTable ? "Requiere Mesa de Crafteo (3x3)" : "Se fabrica en mano (2x2) o mesa"}
-                            </p>
+                            {inspectEdible && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  resumeAudio();
+                                  handleEatFoodItem(activeInspectItem);
+                                }}
+                                className="voxel-btn-amber min-h-[44px] py-2.5 px-4 text-xs font-black uppercase tracking-wider flex items-center justify-center gap-2"
+                              >
+                                <i className="fas fa-utensils text-xs" />
+                                <span>{lang === "es" ? "Comer Alimento" : "Eat Food"}</span>
+                              </button>
+                            )}
+
+                            {inspectIsGift && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  resumeAudio();
+                                  handleOpenMysteryGift(activeInspectItem === BlockType.XMAS_GIFT_GOLD ? "inventory_gold" : "inventory_box");
+                                }}
+                                className="voxel-btn-danger min-h-[44px] py-2.5 px-4 text-xs font-black uppercase tracking-wider flex items-center justify-center gap-2"
+                              >
+                                <span>🎁 {lang === "es" ? "Abrir Regalo" : "Open Gift"}</span>
+                              </button>
+                            )}
+
+                            {isUsableUtilityItem(activeInspectItem) && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  handleUseUtilityItem(activeInspectItem);
+                                }}
+                                className="voxel-btn-cyan min-h-[44px] py-2.5 px-4 text-xs font-black uppercase tracking-wider flex items-center justify-center gap-2"
+                              >
+                                <i className={`fas ${getUsableUtilityMeta(activeInspectItem)?.icon || "fa-wand-magic-sparkles"} text-xs`} />
+                                <span>{lang === "es" ? "Usar Objeto" : "Use Item"}</span>
+                              </button>
+                            )}
                           </div>
-                          {previewRecipe.pattern ? (
-                            <div className={`grid ${previewRecipe.requiresCraftingTable ? "grid-cols-3" : "grid-cols-2"} gap-1 shrink-0 bg-zinc-900 p-1.5 rounded-xl border border-white/10`}>
-                              {Array.from({ length: previewRecipe.requiresCraftingTable ? 9 : 4 }).map((_, i) => {
-                                const cols = previewRecipe.requiresCraftingTable ? 3 : 2;
-                                const r = Math.floor(i / cols);
-                                const c = i % cols;
-                                const cell = previewRecipe.pattern?.[r]?.[c] ?? null;
-                                return (
-                                  <div key={i} className="w-6 h-6 rounded bg-zinc-950 border border-white/5 flex items-center justify-center">
-                                    {cell !== null && <ItemVisualBadge type={cell} className="w-5 h-5" />}
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          ) : (
-                            <div className="flex items-center gap-1 shrink-0">
-                              {previewRecipe.ingredients.map((ing, idx) => (
-                                <ItemVisualBadge key={idx} type={ing.type} className="w-6 h-6" />
-                              ))}
-                            </div>
-                          )}
+                        </div>
+                      ) : (
+                        <div className="voxel-card rounded-3xl p-6 text-center text-zinc-400 text-xs flex flex-col items-center justify-center min-h-[220px]">
+                          <i className="fas fa-hand-pointer text-2xl text-zinc-600 mb-2" />
+                          <span>{lang === "es" ? "Toca un objeto para ver sus detalles y equiparlo" : "Tap an item to inspect and equip"}</span>
                         </div>
                       )}
                     </div>
-                  )}
-                </div>
-              </div>
-            );
-          })()}
-
-          {/* Tab 3: Strictly 5 Allowed Tool Enchantments */}
-          {inventoryTab === "enchantments" && (() => {
-            const allEnchantable = Object.keys(BLOCK_NAMES)
-              .map((k) => parseInt(k, 10) as BlockType)
-              .filter((t) => isEnchantableTool(t));
-            const availableTools = isCreativeMode
-              ? allEnchantable
-              : allEnchantable.filter((t) => (survivalInventory[t] || 0) > 0);
-            const activeTool =
-              enchantTargetTool && availableTools.includes(enchantTargetTool)
-                ? enchantTargetTool
-                : isEnchantableTool(currentBlock) && availableTools.includes(currentBlock)
-                ? currentBlock
-                : availableTools[0] ?? null;
-            const activeEnchants = activeTool !== null ? normalizeEnchantmentsList(toolEnchantments[activeTool]) : [];
-
-            return (
-              <div className="w-full max-w-4xl flex flex-col gap-4 pb-12">
-                <div className="bg-zinc-900/80 border border-purple-400/30 rounded-3xl p-4 flex flex-col gap-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div>
-                      <h3 className="text-sm font-black text-white uppercase tracking-wide flex items-center gap-2">
-                        <i className="fas fa-wand-magic-sparkles text-purple-400" />
-                        <span>{lang === "es" ? "Mesa de Encantamientos" : "Enchanting Table"}</span>
-                      </h3>
-                      <p className="text-[11px] text-zinc-400 mt-0.5">
-                        {lang === "es"
-                          ? "Aplica los 5 encantamientos disponibles con Libros Encantados o Monedas de Caramelo (Toque de Seda y Fortuna son incompatibles)."
-                          : "Apply any of the 5 enchantments using Enchanted Books or Candy Coins (Silk Touch & Fortune are incompatible)."}
-                      </p>
-                    </div>
-                    <span className="px-3 py-1 rounded-xl bg-rose-950/70 border border-rose-400/30 text-rose-200 font-mono text-xs font-black">
-                      🍬 {candyCoins.toLocaleString()}
-                    </span>
                   </div>
+                </div>
+              );
+            })()}
 
-                  {/* Tool Selector */}
-                  <div>
-                    <p className="text-[10px] font-bold text-zinc-400 uppercase tracking-wider mb-2">
-                      {lang === "es" ? "1. Selecciona una herramienta:" : "1. Choose a tool:"}
-                    </p>
-                    {availableTools.length === 0 ? (
-                      <div className="bg-zinc-950/70 border border-white/10 rounded-2xl p-4 text-xs text-zinc-400">
-                        {lang === "es"
-                          ? "Necesitas un Pico, Hacha o Pala en tu mochila para encantar."
-                          : "Craft or collect a Pickaxe, Axe, or Shovel to enchant."}
+            {/* Tab 2: Crafting (2x2 / 3x3) + Recipe Book */}
+            {inventoryTab === "crafting" && (() => {
+              const gridSize: 2 | 3 = isCraftingTableActive ? 3 : 2;
+              const gridIndices = gridSize === 2 ? [0, 1, 3, 4] : [0, 1, 2, 3, 4, 5, 6, 7, 8];
+              const denseGrid = gridIndices.map((idx) => craftGrid[idx]);
+              const gridMatch = matchCraftingGrid(denseGrid, gridSize);
+              const hasAnyInGrid = gridIndices.some((idx) => craftGrid[idx] !== null);
+
+              const materialTypes: BlockType[] = isCreativeMode
+                ? Array.from(new Set(CRAFTING_RECIPES.flatMap((r) => r.ingredients.map((i) => i.type))))
+                : Object.keys(survivalInventory).map(Number).filter((k) => k > 0 && (survivalInventory[k] || 0) > 0);
+
+              const filteredRecipes = CRAFTING_RECIPES.filter((recipe) => {
+                if (craftingCategory !== "all" && recipe.category !== craftingCategory) return false;
+                if (craftingSearch && !recipe.name.toLowerCase().includes(craftingSearch.toLowerCase())) return false;
+                if (craftOnlyAvailable && !isCreativeMode) {
+                  if (recipe.requiresCraftingTable && !isCraftingTableActive) return false;
+                  const poolCheck: Record<number, number> = { ...survivalInventory };
+                  for (const item of craftGrid) {
+                    if (item !== null) poolCheck[item] = (poolCheck[item] || 0) + 1;
+                  }
+                  const ok = recipe.ingredients.every((ing) => {
+                    if (ing.type === BlockType.WOOD) {
+                      return ((poolCheck[BlockType.WOOD] || 0) + (poolCheck[BlockType.CHERRY_WOOD] || 0)) >= ing.count;
+                    }
+                    return (poolCheck[ing.type] || 0) >= ing.count;
+                  });
+                  if (!ok) return false;
+                }
+                return true;
+              });
+
+              const previewRecipe = CRAFTING_RECIPES.find((r) => r.id === selectedRecipeId) || CRAFTING_RECIPES[0];
+
+              return (
+                <div className="flex-1 min-h-0 overflow-y-auto pr-1 flex flex-col gap-4 pb-6">
+                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+                    {/* Left: Workbench grid & Materials */}
+                    <div className={`${showRecipeBook ? "lg:col-span-6" : "lg:col-span-12"} voxel-card rounded-3xl p-4 flex flex-col gap-4`}>
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-2.5">
+                        <div>
+                          <h3 className="text-sm font-black text-white uppercase tracking-wide">
+                            {gridSize === 3 ? "Cuadrícula 3x3 (Mesa de Crafteo)" : "Cuadrícula 2x2 (Inventario)"}
+                          </h3>
+                          <p className="text-[11px] text-zinc-400">
+                            Toca un material abajo y selecciona casillas, o escoge una receta del libro.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setShowRecipeBook((p) => !p)}
+                          className={`voxel-btn min-h-[38px] px-3 py-1.5 text-xs font-bold flex items-center gap-1.5 ${
+                            showRecipeBook ? "bg-emerald-600/35 border-emerald-400 text-white" : ""
+                          }`}
+                        >
+                          <i className="fas fa-book-open" />
+                          <span>Libro de Recetas</span>
+                        </button>
                       </div>
-                    ) : (
-                      <div className="flex gap-2 overflow-x-auto pb-1">
-                        {availableTools.map((tVal) => {
-                          const enchs = normalizeEnchantmentsList(toolEnchantments[tVal]);
-                          const selected = activeTool === tVal;
-                          return (
+
+                      {/* Grid + Result Slot */}
+                      <div className="flex flex-col sm:flex-row items-center justify-center gap-4 py-2">
+                        <div className={`grid ${gridSize === 3 ? "grid-cols-3" : "grid-cols-2"} gap-2.5 p-3 voxel-inset rounded-2xl`}>
+                          {gridIndices.map((slotIdx) => {
+                            const cellItem = craftGrid[slotIdx];
+                            return (
+                              <button
+                                key={slotIdx}
+                                type="button"
+                                onClick={() => handlePlaceInCraftGrid(slotIdx)}
+                                className={`w-14 h-14 sm:w-16 sm:h-16 rounded-xl border-2 flex items-center justify-center relative transition active:scale-95 cursor-pointer ${
+                                  cellItem !== null
+                                    ? "bg-zinc-800 border-emerald-400 shadow"
+                                    : "bg-zinc-950/80 border-zinc-700 hover:border-zinc-500"
+                                }`}
+                                title={cellItem !== null ? `${BLOCK_NAMES[cellItem]} (Toca para devolver)` : "Toca para colocar material"}
+                              >
+                                {cellItem !== null ? (
+                                  <ItemVisualBadge type={cellItem} className="w-10 h-10" />
+                                ) : (
+                                  <span className="text-zinc-600 text-lg font-bold">+</span>
+                                )}
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        <div className="flex flex-col items-center gap-1">
+                          <i className="fas fa-arrow-right text-emerald-400 text-xl hidden sm:block" />
+                          <i className="fas fa-arrow-down text-emerald-400 text-xl sm:hidden" />
+                        </div>
+
+                        {/* Result */}
+                        <div className="flex flex-col items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={!gridMatch}
+                            onClick={() => handleCraftFromGrid(false)}
+                            className={`w-20 h-20 rounded-2xl border-2 flex items-center justify-center relative transition ${
+                              gridMatch
+                                ? "border-emerald-400 bg-emerald-950/40 shadow-lg shadow-emerald-500/20 active:scale-95 cursor-pointer"
+                                : "border-zinc-800 bg-zinc-950/70 cursor-not-allowed"
+                            }`}
+                          >
+                            {gridMatch ? (
+                              <>
+                                <ItemVisualBadge type={gridMatch.result} className="w-14 h-14" />
+                                <span className="absolute -bottom-1 -right-1 bg-black/95 border border-emerald-400/50 px-1.5 py-0.5 rounded-md text-xs text-emerald-300 font-mono font-bold tabular-nums">
+                                  x{gridMatch.resultCount}
+                                </span>
+                              </>
+                            ) : (
+                              <i className="fas fa-hammer text-zinc-700 text-2xl" />
+                            )}
+                          </button>
+                          <span className="text-xs font-black text-center text-zinc-200 max-w-[140px] truncate">
+                            {gridMatch ? gridMatch.name : "Sin resultado"}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Action buttons */}
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          disabled={!gridMatch}
+                          onClick={() => handleCraftFromGrid(false)}
+                          className="voxel-btn-primary flex-1 min-h-[44px] py-2 px-3 text-xs font-black uppercase tracking-wider disabled:opacity-40 disabled:cursor-not-allowed"
+                        >
+                          Fabricar
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!gridMatch}
+                          onClick={() => handleCraftFromGrid(true)}
+                          className="voxel-btn-amber flex-1 min-h-[44px] py-2 px-3 text-xs font-black uppercase tracking-wider disabled:opacity-40 disabled:cursor-not-allowed"
+                        >
+                          Fabricar y Equipar
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!hasAnyInGrid}
+                          onClick={returnCraftGridToInventory}
+                          className="voxel-btn min-h-[44px] py-2 px-3 text-xs font-black uppercase tracking-wider disabled:opacity-40 disabled:cursor-not-allowed"
+                        >
+                          Limpiar
+                        </button>
+                      </div>
+
+                      {/* Materials strip */}
+                      <div className="border-t border-white/10 pt-3">
+                        <span className="text-[11px] font-bold text-zinc-300 uppercase block mb-2">
+                          {isCreativeMode ? "Materiales disponibles (Creativo)" : "Tus Materiales (Toca uno para colocarlo)"}
+                        </span>
+                        {materialTypes.length === 0 ? (
+                          <p className="text-xs text-zinc-500 py-2">
+                            No tienes materiales todavía. Recolecta madera, piedra o minerales en el mundo.
+                          </p>
+                        ) : (
+                          <div className="flex flex-wrap gap-1.5 max-h-36 overflow-y-auto pr-1">
+                            {materialTypes.map((matType) => {
+                              const qty = isCreativeMode ? 64 : (survivalInventory[matType] || 0);
+                              const isPicked = selectedCraftItem === matType;
+                              return (
+                                <button
+                                  key={matType}
+                                  type="button"
+                                  onClick={() => setSelectedCraftItem(matType)}
+                                  className={`px-2.5 py-1.5 min-h-[40px] rounded-xl border flex items-center gap-2 transition cursor-pointer ${
+                                    isPicked
+                                      ? "bg-emerald-600/35 border-emerald-400 text-white shadow"
+                                      : "bg-zinc-950 border-white/10 text-zinc-300 hover:border-white/30"
+                                  }`}
+                                  title={BLOCK_NAMES[matType]}
+                                >
+                                  <ItemVisualBadge type={matType} className="w-6 h-6 shrink-0" />
+                                  <span className="text-[11px] font-bold max-w-[95px] truncate">{BLOCK_NAMES[matType]}</span>
+                                  {!isCreativeMode && (
+                                    <span className="text-[10px] font-mono text-emerald-300 tabular-nums">{qty}</span>
+                                  )}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Right: Recipe Book */}
+                    {showRecipeBook && (
+                      <div className="lg:col-span-6 voxel-card rounded-3xl p-4 flex flex-col gap-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-2">
+                          <h3 className="text-sm font-black text-emerald-300 uppercase tracking-wide flex items-center gap-1.5">
+                            <i className="fas fa-book" />
+                            <span>Libro de Recetas ({filteredRecipes.length})</span>
+                          </h3>
+                          <button
+                            type="button"
+                            onClick={() => setCraftOnlyAvailable((p) => !p)}
+                            className={`voxel-btn min-h-[34px] px-2.5 py-1 text-[11px] font-bold uppercase ${
+                              craftOnlyAvailable ? "bg-emerald-600/35 border-emerald-400 text-white" : ""
+                            }`}
+                          >
+                            {craftOnlyAvailable ? "Solo Fabricables ✓" : "Ver Todas"}
+                          </button>
+                        </div>
+
+                        <div className="relative w-full">
+                          <i className="fas fa-search absolute left-3 top-2.5 text-zinc-500 text-xs" />
+                          <input
+                            type="text"
+                            placeholder="Buscar receta (pico, horno, antorcha, pan)..."
+                            value={craftingSearch}
+                            onChange={(e) => setCraftingSearch(e.target.value)}
+                            className="w-full bg-zinc-950 border border-white/15 focus:border-emerald-400 rounded-xl pl-8 pr-8 py-2 text-xs text-white placeholder-zinc-500 focus:outline-none font-mono"
+                          />
+                          {craftingSearch && (
                             <button
-                              key={tVal}
                               type="button"
-                              onClick={() => setEnchantTargetTool(tVal)}
-                              className={`shrink-0 p-2 rounded-2xl border-2 flex items-center gap-2 transition cursor-pointer ${
-                                selected
-                                  ? "border-purple-400 bg-purple-950/40 text-white"
-                                  : "border-white/10 bg-zinc-950/70 text-zinc-300 hover:border-white/25"
+                              onClick={() => setCraftingSearch("")}
+                              className="absolute right-3 top-2 text-zinc-400 hover:text-white text-xs"
+                            >
+                              <i className="fas fa-times" />
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="flex gap-1.5 overflow-x-auto pb-1 scrollbar-none">
+                          {[
+                            { id: "all", label: "Todas" },
+                            { id: "tools", label: "Herramientas" },
+                            { id: "food", label: "Comida" },
+                            { id: "utility", label: "Utilidad" },
+                            { id: "building", label: "Construcción" },
+                          ].map((cat) => (
+                            <button
+                              key={cat.id}
+                              type="button"
+                              onClick={() => setCraftingCategory(cat.id as any)}
+                              className={`px-3 py-1.5 rounded-xl text-[11px] font-bold whitespace-nowrap border cursor-pointer ${
+                                craftingCategory === cat.id
+                                  ? "bg-emerald-500/30 border-emerald-400 text-white shadow"
+                                  : "bg-zinc-950 border-white/10 text-zinc-400 hover:text-white"
                               }`}
                             >
-                              <ItemVisualBadge type={tVal} className="w-8 h-8" />
-                              <div className="text-left">
-                                <p className="text-xs font-bold leading-tight">{BLOCK_NAMES[tVal]}</p>
-                                <p className="text-[10px] font-mono text-purple-300">
-                                  {enchs.length > 0 ? `✨ ${enchs.length} ench.` : (lang === "es" ? "Sin encantar" : "Unenchanted")}
-                                </p>
-                              </div>
+                              {cat.label}
                             </button>
+                          ))}
+                        </div>
+
+                        {/* Recipe list */}
+                        <div className="flex flex-col gap-2 max-h-[260px] overflow-y-auto pr-1">
+                          {filteredRecipes.length === 0 ? (
+                            <p className="text-xs text-zinc-400 text-center py-6">
+                              No hay recetas disponibles con ese filtro.
+                            </p>
+                          ) : (
+                            filteredRecipes.map((recipe) => {
+                              const isLockedByTable = recipe.requiresCraftingTable && !isCraftingTableActive;
+                              const isSelected = selectedRecipeId === recipe.id;
+                              const poolCheck: Record<number, number> = { ...survivalInventory };
+                              for (const item of craftGrid) {
+                                if (item !== null) poolCheck[item] = (poolCheck[item] || 0) + 1;
+                              }
+                              const hasAllMats = isCreativeMode || recipe.ingredients.every((ing) => {
+                                if (ing.type === BlockType.WOOD) {
+                                  return ((poolCheck[BlockType.WOOD] || 0) + (poolCheck[BlockType.CHERRY_WOOD] || 0)) >= ing.count;
+                                }
+                                return (poolCheck[ing.type] || 0) >= ing.count;
+                              });
+
+                              return (
+                                <button
+                                  key={recipe.id}
+                                  type="button"
+                                  onClick={() => handleAutoFillRecipeIntoGrid(recipe)}
+                                  className={`w-full p-2.5 rounded-2xl border text-left flex items-center justify-between gap-2 transition cursor-pointer ${
+                                    isSelected
+                                      ? "border-emerald-400 bg-emerald-950/40 shadow"
+                                      : "border-white/10 bg-zinc-950/70 hover:border-white/30"
+                                  }`}
+                                >
+                                  <div className="flex items-center gap-2.5 min-w-0">
+                                    <ItemVisualBadge type={recipe.result} className="w-8 h-8 shrink-0" />
+                                    <div className="min-w-0">
+                                      <p className="text-xs font-bold text-white truncate">
+                                        {recipe.name} <span className="text-emerald-300 font-mono">x{recipe.resultCount}</span>
+                                      </p>
+                                      <p className="text-[10px] text-zinc-400 truncate">
+                                        {recipe.requiresCraftingTable ? "3x3 Mesa" : "2x2 Mano"} ·{" "}
+                                        {recipe.ingredients.map((i) => `${i.count} ${BLOCK_NAMES[i.type]}`).join(", ")}
+                                      </p>
+                                    </div>
+                                  </div>
+                                  <span
+                                    className={`text-[10px] font-bold px-2 py-1 rounded-lg shrink-0 ${
+                                      isLockedByTable
+                                        ? "bg-zinc-800 text-zinc-400"
+                                        : hasAllMats
+                                          ? "bg-emerald-500/20 text-emerald-300 border border-emerald-400/30"
+                                          : "bg-zinc-900 text-zinc-500"
+                                    }`}
+                                  >
+                                    {isLockedByTable ? "3x3" : hasAllMats ? "Colocar" : "Falta"}
+                                  </span>
+                                </button>
+                              );
+                            })
+                          )}
+                        </div>
+
+                        {previewRecipe && (
+                          <div className="voxel-inset rounded-2xl p-3 flex items-center justify-between gap-3">
+                            <div className="min-w-0">
+                              <p className="text-xs font-black text-white truncate">{previewRecipe.name}</p>
+                              <p className="text-[11px] text-zinc-400">
+                                {previewRecipe.requiresCraftingTable ? "Requiere Mesa 3x3" : "Se fabrica en mano (2x2) o mesa"}
+                              </p>
+                            </div>
+                            {previewRecipe.pattern ? (
+                              <div className={`grid ${previewRecipe.requiresCraftingTable ? "grid-cols-3" : "grid-cols-2"} gap-1 shrink-0 bg-zinc-900 p-1.5 rounded-xl border border-white/10`}>
+                                {Array.from({ length: previewRecipe.requiresCraftingTable ? 9 : 4 }).map((_, i) => {
+                                  const cols = previewRecipe.requiresCraftingTable ? 3 : 2;
+                                  const r = Math.floor(i / cols);
+                                  const c = i % cols;
+                                  const cell = previewRecipe.pattern?.[r]?.[c] ?? null;
+                                  return (
+                                    <div key={i} className="w-6 h-6 rounded bg-zinc-950 border border-white/5 flex items-center justify-center">
+                                      {cell !== null && <ItemVisualBadge type={cell} className="w-5 h-5" />}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            ) : (
+                              <div className="flex items-center gap-1 shrink-0">
+                                {previewRecipe.ingredients.map((ing, idx) => (
+                                  <ItemVisualBadge key={idx} type={ing.type} className="w-6 h-6" />
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })()}
+
+            {/* Tab 3: Enchantments */}
+            {inventoryTab === "enchantments" && (() => {
+              const allEnchantable = Object.keys(BLOCK_NAMES)
+                .map((k) => parseInt(k, 10) as BlockType)
+                .filter((t) => isEnchantableTool(t));
+              const availableTools = isCreativeMode
+                ? allEnchantable
+                : allEnchantable.filter((t) => (survivalInventory[t] || 0) > 0);
+              const activeTool =
+                enchantTargetTool && availableTools.includes(enchantTargetTool)
+                  ? enchantTargetTool
+                  : isEnchantableTool(currentBlock) && availableTools.includes(currentBlock)
+                  ? currentBlock
+                  : availableTools[0] ?? null;
+              const activeEnchants = activeTool !== null ? normalizeEnchantmentsList(toolEnchantments[activeTool]) : [];
+
+              return (
+                <div className="flex-1 min-h-0 overflow-y-auto pr-1 flex flex-col gap-4 pb-6">
+                  <div className="voxel-card rounded-3xl p-4 flex flex-col gap-3.5 border-2 border-purple-500/40">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-2.5">
+                      <div>
+                        <h3 className="text-sm font-black text-white uppercase tracking-wide flex items-center gap-2">
+                          <i className="fas fa-wand-magic-sparkles text-purple-400" />
+                          <span>{lang === "es" ? "Mesa de Encantamientos" : "Enchanting Table"}</span>
+                        </h3>
+                        <p className="text-[11px] text-zinc-400 mt-0.5">
+                          {lang === "es"
+                            ? "Aplica los 5 encantamientos oficiales con Libros Encantados o Monedas de Caramelo."
+                            : "Apply any of the 5 official enchantments using Enchanted Books or Candy Coins."}
+                        </p>
+                      </div>
+                      <span className="px-3 py-1.5 rounded-xl bg-rose-950/70 border border-rose-400/40 text-rose-200 font-mono text-xs font-black">
+                        🍬 {candyCoins.toLocaleString()} Coins
+                      </span>
+                    </div>
+
+                    {/* Tool Selector */}
+                    <div>
+                      <p className="text-[10px] font-bold text-zinc-400 uppercase tracking-wider mb-2">
+                        {lang === "es" ? "1. Selecciona la herramienta a encantar:" : "1. Choose a tool to enchant:"}
+                      </p>
+                      {availableTools.length === 0 ? (
+                        <div className="voxel-inset rounded-2xl p-4 text-xs text-zinc-400">
+                          {lang === "es"
+                            ? "Necesitas un Pico, Hacha o Pala en tu mochila para encantar."
+                            : "Craft or collect a Pickaxe, Axe, or Shovel to enchant."}
+                        </div>
+                      ) : (
+                        <div className="flex gap-2 overflow-x-auto pb-1">
+                          {availableTools.map((tVal) => {
+                            const enchs = normalizeEnchantmentsList(toolEnchantments[tVal]);
+                            const selected = activeTool === tVal;
+                            return (
+                              <button
+                                key={tVal}
+                                type="button"
+                                onClick={() => setEnchantTargetTool(tVal)}
+                                className={`voxel-card shrink-0 p-2.5 rounded-2xl flex items-center gap-2.5 transition cursor-pointer ${
+                                  selected
+                                    ? "border-purple-400 bg-purple-950/50 text-white shadow"
+                                    : "border-white/10 hover:border-white/25 text-zinc-300"
+                                }`}
+                              >
+                                <ItemVisualBadge type={tVal} className="w-8 h-8 shrink-0" />
+                                <div className="text-left min-w-0">
+                                  <p className="text-xs font-bold leading-tight truncate">{BLOCK_NAMES[tVal]}</p>
+                                  <p className="text-[10px] font-mono text-purple-300">
+                                    {enchs.length > 0 ? `✨ ${enchs.length} ench.` : (lang === "es" ? "Sin encantar" : "Unenchanted")}
+                                  </p>
+                                </div>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* 5 Enchantments Grid */}
+                    {activeTool !== null && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 mt-1">
+                        {ALLOWED_ENCHANTMENTS.map((enchId) => {
+                          const meta = ENCHANTMENTS_META[enchId];
+                          const check = canApplyEnchantment(activeEnchants, enchId);
+                          const bookCount = survivalInventory[meta.bookBlockType] || 0;
+                          const coinCost = 20 * meta.costLapisOrCoins;
+                          const alreadyApplied = activeEnchants.includes(enchId);
+                          const canPay = isCreativeMode || bookCount > 0 || candyCoins >= coinCost;
+
+                          return (
+                            <div
+                              key={enchId}
+                              className={`voxel-card rounded-2xl p-3.5 flex flex-col justify-between gap-2.5 ${
+                                alreadyApplied
+                                  ? "bg-purple-950/40 border-purple-400/60"
+                                  : check.ok
+                                    ? "border-white/10"
+                                    : "border-red-500/30 opacity-75"
+                              }`}
+                            >
+                              <div>
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-xs sm:text-sm font-black text-white" style={{ color: meta.badgeColor }}>
+                                    ✨ {lang === "es" ? meta.nameEs : meta.nameEn}
+                                  </span>
+                                  <span className="text-[10px] font-mono text-zinc-400">
+                                    {bookCount > 0
+                                      ? `📘 x${bookCount}`
+                                      : isCreativeMode
+                                        ? "FREE"
+                                        : `${coinCost} 🍬`}
+                                  </span>
+                                </div>
+                                <p className="text-[11px] text-zinc-400 mt-1 leading-snug">
+                                  {lang === "es" ? meta.descEs : meta.descEn}
+                                </p>
+                                {!check.ok && !alreadyApplied && (
+                                  <p className="text-[10px] text-amber-300 font-bold mt-1.5">
+                                    ⚠️ {lang === "es" ? check.reasonEs : check.reasonEn}
+                                  </p>
+                                )}
+                              </div>
+
+                              <button
+                                type="button"
+                                disabled={!check.ok || !canPay}
+                                onClick={() => {
+                                  resumeAudio();
+                                  handleApplyEnchantment(activeTool, enchId);
+                                }}
+                                className={`voxel-btn-purple min-h-[40px] w-full text-xs font-black uppercase tracking-wider flex items-center justify-center ${
+                                  alreadyApplied
+                                    ? "opacity-60 cursor-default"
+                                    : !check.ok || !canPay
+                                      ? "opacity-40 cursor-not-allowed"
+                                      : ""
+                                }`}
+                              >
+                                {alreadyApplied
+                                  ? (lang === "es" ? "Aplicado ✓" : "Applied ✓")
+                                  : !check.ok
+                                    ? (lang === "es" ? "Incompatible" : "Incompatible")
+                                    : bookCount > 0
+                                      ? (lang === "es" ? "Usar Libro" : "Use Book")
+                                      : (lang === "es" ? `Encantar · ${coinCost} 🍬` : `Enchant · ${coinCost} 🍬`)}
+                              </button>
+                            </div>
                           );
                         })}
                       </div>
                     )}
                   </div>
-
-                  {/* 5 Enchantments */}
-                  {activeTool !== null && (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 mt-1">
-                      {ALLOWED_ENCHANTMENTS.map((enchId) => {
-                        const meta = ENCHANTMENTS_META[enchId];
-                        const check = canApplyEnchantment(activeEnchants, enchId);
-                        const bookCount = survivalInventory[meta.bookBlockType] || 0;
-                        const coinCost = 20 * meta.costLapisOrCoins;
-                        const alreadyApplied = activeEnchants.includes(enchId);
-                        const canPay = isCreativeMode || bookCount > 0 || candyCoins >= coinCost;
-
-                        return (
-                          <div
-                            key={enchId}
-                            className={`rounded-2xl border p-3.5 flex flex-col justify-between gap-2.5 ${
-                              alreadyApplied
-                                ? "bg-purple-950/35 border-purple-400/50"
-                                : check.ok
-                                ? "bg-zinc-950/75 border-white/10"
-                                : "bg-zinc-950/50 border-red-500/30 opacity-80"
-                            }`}
-                          >
-                            <div>
-                              <div className="flex items-center justify-between gap-2">
-                                <span className="text-xs sm:text-sm font-black text-white" style={{ color: meta.badgeColor }}>
-                                  ✨ {lang === "es" ? meta.nameEs : meta.nameEn}
-                                </span>
-                                <span className="text-[10px] font-mono text-zinc-400">
-                                  {bookCount > 0
-                                    ? `📘 x${bookCount}`
-                                    : isCreativeMode
-                                    ? "FREE"
-                                    : `${coinCost} 🍬`}
-                                </span>
-                              </div>
-                              <p className="text-[11px] text-zinc-400 mt-1 leading-snug">
-                                {lang === "es" ? meta.descEs : meta.descEn}
-                              </p>
-                              {!check.ok && !alreadyApplied && (
-                                <p className="text-[10px] text-amber-300 font-bold mt-1.5">
-                                  ⚠️ {lang === "es" ? check.reasonEs : check.reasonEn}
-                                </p>
-                              )}
-                            </div>
-
-                            <button
-                              type="button"
-                              disabled={!check.ok || !canPay}
-                              onClick={() => {
-                                resumeAudio();
-                                handleApplyEnchantment(activeTool, enchId);
-                              }}
-                              className={`min-h-[38px] w-full rounded-xl text-xs font-black uppercase tracking-wider border transition ${
-                                alreadyApplied
-                                  ? "bg-purple-800/50 border-purple-400/40 text-purple-200 cursor-default"
-                                  : check.ok && canPay
-                                  ? "bg-purple-600 hover:bg-purple-500 border-purple-300/40 text-white cursor-pointer active:scale-95"
-                                  : "bg-zinc-800 border-white/10 text-zinc-500 cursor-not-allowed"
-                              }`}
-                            >
-                              {alreadyApplied
-                                ? lang === "es"
-                                  ? "Aplicado ✓"
-                                  : "Applied ✓"
-                                : !check.ok
-                                ? lang === "es"
-                                  ? "Incompatible"
-                                  : "Incompatible"
-                                : bookCount > 0
-                                ? lang === "es"
-                                  ? "Usar Libro"
-                                  : "Use Book"
-                                : lang === "es"
-                                ? `Encantar · ${coinCost} 🍬`
-                                : `Enchant · ${coinCost} 🍬`}
-                            </button>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
                 </div>
-              </div>
-            );
-          })()}
+              );
+            })()}
+          </div>
         </div>
       )}
 
@@ -23369,576 +25273,618 @@ const App: React.FC = () => {
       {/* Minecraft-style Game Pause Menu */}
       {isGameMenuOpen && (
         <div 
-          className="fixed inset-0 bg-zinc-950/88 z-[10005] flex flex-col items-center justify-start safe-area-inset p-2 sm:p-4 overflow-y-auto overscroll-contain"
+          className="fixed inset-0 bg-black/88 z-[10005] flex flex-col items-center justify-start safe-area-inset p-2 sm:p-4 overflow-y-auto overscroll-contain"
           onPointerDown={(e) => e.stopPropagation()}
           onTouchStart={(e) => e.stopPropagation()}
         >
-          {/* Menu Card Container */}
-          <div className="bg-zinc-900 border-4 border-zinc-700 p-4 sm:p-6 rounded-2xl w-full max-w-[min(28rem,calc(100vw-1rem))] max-h-[calc(100dvh-1rem)] my-auto flex flex-col gap-3 sm:gap-4 shadow-2xl relative overflow-hidden">
+          {/* Spacious Voxel Pause Panel */}
+          <div className="voxel-panel voxel-enter p-4 sm:p-6 rounded-3xl w-full max-w-[min(58rem,calc(100vw-1rem))] max-h-[calc(100dvh-1rem)] my-auto flex flex-col gap-3 sm:gap-4 shadow-2xl relative overflow-hidden text-white">
             
-            {/* Minecraft header banner */}
-            <div className="text-center shrink-0">
-              <h2 className="text-white text-2xl sm:text-3xl font-bold minecraft-font uppercase tracking-wider drop-shadow-lg flex items-center justify-center gap-2">
-                <i className="fas fa-gamepad text-emerald-400" />
-                {lang === "es" ? "Menú de Juego" : "Game Menu"}
-              </h2>
-              <div className="h-[2px] bg-zinc-800 w-full mt-2" />
-              
-              <div className="flex items-center justify-center gap-1.5 mt-2">
-                <span className="text-[9px] text-zinc-400 font-mono uppercase tracking-wider font-bold">
-                  {lang === "es" ? "Tu Rol:" : "Your Role:"}
-                </span>
-                {(() => {
-                  let badgeStyle = "bg-zinc-800 text-zinc-300 border border-zinc-700";
-                  let label = lang === "es" ? "USUARIO" : "USER";
+            {/* Voxel Header */}
+            <VoxelSubmenuHeader
+              title={lang === "es" ? "Pausa y Menú de Juego" : "Game Menu & Pause"}
+              subtitle={
+                currentWorld
+                  ? `${lang === "es" ? "Mundo:" : "World:"} ${currentWorld.name} (${currentWorld.gameMode.toUpperCase()})`
+                  : undefined
+              }
+              breadcrumb="INFDEV MOBILE — REMAKE"
+              icon="fa-gamepad"
+              onBack={() => {
+                resumeAudio();
+                playUiClickSound("confirm");
+                setIsGameMenuOpen(false);
+              }}
+              backLabel={lang === "es" ? "Volver al Juego" : "Resume Game"}
+              rightActions={
+                <div className="flex items-center gap-2">
+                  {(() => {
+                    let badgeStyle = "bg-zinc-800 text-zinc-300 border border-zinc-700";
+                    let label = lang === "es" ? "USUARIO" : "USER";
 
-                  if (userRole === "owner") {
-                    badgeStyle = "bg-gradient-to-r from-yellow-500 to-amber-500 text-white border border-yellow-400";
-                    label = lang === "es" ? "DUEÑO (OWNER)" : "OWNER";
-                  } else if (userRole === "staff") {
-                    badgeStyle = "bg-red-600 text-white border border-red-500";
-                    label = "STAFF";
-                  } else if (userRole === "mod") {
-                    badgeStyle = "bg-indigo-600 text-white border border-indigo-400";
-                    label = "MOD";
-                  }
+                    if (userRole === "owner") {
+                      badgeStyle = "bg-gradient-to-r from-yellow-500 to-amber-500 text-zinc-950 font-black border border-yellow-300";
+                      label = lang === "es" ? "DUEÑO (OWNER)" : "OWNER";
+                    } else if (userRole === "staff") {
+                      badgeStyle = "bg-red-600 text-white font-black border border-red-400";
+                      label = "STAFF";
+                    } else if (userRole === "mod") {
+                      badgeStyle = "bg-indigo-600 text-white font-black border border-indigo-400";
+                      label = "MOD";
+                    }
 
-                  return (
-                    <span className={`text-[8.5px] px-2 py-0.5 rounded font-sans font-extrabold uppercase tracking-widest ${badgeStyle}`}>
-                      {label}
-                    </span>
-                  );
-                })()}
-              </div>
-            </div>
-
-            {/* Menu Buttons Grid (Scrollable if screen is short) */}
-            <div className="flex-1 min-h-0 overflow-y-auto pr-1 flex flex-col gap-2.5 sm:gap-3">
-              
-              {/* Button: Resume Game */}
-              <button
-                onClick={() => {
-                  resumeAudio();
-                  playUiClickSound("confirm");
-                  setIsGameMenuOpen(false);
-                }}
-                className="w-full min-h-[44px] bg-emerald-500 hover:bg-emerald-400 text-white py-3 rounded-xl font-bold text-sm uppercase tracking-widest border border-emerald-400/30 shadow-md transition-all active:scale-95 flex items-center justify-center gap-2 cursor-pointer"
-              >
-                <i className="fas fa-play text-xs" />
-                {lang === "es" ? "Volver al Juego" : "Resume Game"}
-              </button>
-
-              {/* Quick Connected Actions: Chat, Configuración, Cuenta */}
-              <div className="grid grid-cols-3 gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    resumeAudio();
-                    playUiClickSound("tap");
-                    setIsGameMenuOpen(false);
-                    openChatTab("world");
-                  }}
-                  className="min-h-[42px] py-2 px-2 rounded-xl bg-sky-600 hover:bg-sky-500 border border-sky-400/30 text-white font-bold text-[10px] uppercase tracking-wider flex items-center justify-center gap-1 shadow transition active:scale-95 cursor-pointer"
-                >
-                  <i className="fas fa-comments text-yellow-200" />
-                  <span>Chat</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    resumeAudio();
-                    playUiClickSound("tap");
-                    setIsGameMenuOpen(false);
-                    setAppState("settings");
-                  }}
-                  className="min-h-[42px] py-2 px-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-white/10 text-white font-bold text-[10px] uppercase tracking-wider flex items-center justify-center gap-1 shadow transition active:scale-95 cursor-pointer"
-                >
-                  <i className="fas fa-cog text-emerald-400" />
-                  <span className="truncate">{lang === "es" ? "Ajustes" : "Settings"}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    resumeAudio();
-                    playUiClickSound("tap");
-                    setIsGameMenuOpen(false);
-                    setIsAccountModalOpen(true);
-                  }}
-                  className="min-h-[42px] py-2 px-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 border border-indigo-400/30 text-white font-bold text-[10px] uppercase tracking-wider flex items-center justify-center gap-1 shadow transition active:scale-95 cursor-pointer"
-                >
-                  <i className={googleUser ? "fab fa-google text-emerald-300" : "fas fa-user-shield"} />
-                  <span>{lang === "es" ? "Cuenta" : "Account"}</span>
-                </button>
-              </div>
-
-              {/* Button: Leaderboard / Tabla de Clasificación */}
-              <button
-                onClick={() => {
-                  resumeAudio();
-                  playUiClickSound("tap");
-                  setIsLeaderboardOpen(true);
-                }}
-                className="w-full min-h-[44px] bg-gradient-to-r from-amber-600 to-yellow-500 hover:brightness-110 text-white py-2.5 sm:py-3 rounded-xl font-bold text-xs sm:text-sm uppercase tracking-widest border border-amber-400/40 shadow-md transition-all active:scale-95 flex items-center justify-center gap-2 cursor-pointer"
-              >
-                <i className="fas fa-trophy text-yellow-200 text-xs" />
-                {lang === "es" ? "Tabla de Clasificación" : "Leaderboard"}
-              </button>
-
-              {/* Christmas 2026 Hub & Candy Shop */}
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    resumeAudio();
-                    setIsChristmasHubOpen(true);
-                  }}
-                  className="py-2.5 px-2.5 rounded-lg bg-gradient-to-r from-emerald-600 to-rose-700 hover:brightness-110 text-white font-bold text-[11px] uppercase tracking-wider border border-white/15 shadow transition active:scale-95 flex items-center justify-center gap-1.5 cursor-pointer"
-                >
-                  <span>🎄</span>
-                  <span className="truncate">{christmasActive ? (lang === "es" ? "Navidad 2026" : "Christmas 2026") : (lang === "es" ? "Colección 2026" : "2026 Archive")}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    resumeAudio();
-                    setIsCandyShopOpen(true);
-                  }}
-                  className="py-2.5 px-2.5 rounded-lg bg-gradient-to-r from-rose-600 to-amber-600 hover:brightness-110 text-white font-bold text-[11px] uppercase tracking-wider border border-white/15 shadow transition active:scale-95 flex items-center justify-center gap-1.5 cursor-pointer"
-                >
-                  <span>🍬</span>
-                  <span className="truncate">{candyCoins.toLocaleString()} Coins</span>
-                </button>
-              </div>
-
-              {/* Quick Skin Switcher & World Code / Active Players in Pause Menu */}
-              <div className="bg-zinc-950/60 border border-white/10 rounded-xl p-3 flex flex-col gap-2.5">
-                <div className="flex items-center justify-between">
-                  <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-400 flex items-center gap-1.5">
-                    <i className="fas fa-user-astronaut" />
-                    {lang === "es" ? "Personaje 3D" : "3D Character"}
-                  </span>
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        resumeAudio();
-                        handleToggleMonkeyMode();
-                      }}
-                      className={`text-[9px] font-bold px-2 py-0.5 rounded border uppercase transition cursor-pointer ${
-                        customSkin.monkeyMode
-                          ? "bg-amber-400 border-amber-200 text-zinc-950 font-black"
-                          : "bg-zinc-800 hover:bg-zinc-700 text-amber-300 border-white/10"
-                      }`}
-                    >
-                      🐒 {customSkin.monkeyMode ? "ON" : "Mono"}
-                    </button>
-                    <button
-                      onClick={() => {
-                        resumeAudio();
-                        setPerspective((prev) => prev === "first" ? "third" : prev === "third" ? "second" : "first");
-                      }}
-                      className="text-[9px] bg-zinc-800 hover:bg-zinc-700 text-sky-300 font-bold px-2 py-0.5 rounded border border-white/10 uppercase"
-                    >
-                      <i className="fas fa-video mr-1" />
-                      {perspective === "first" ? "1ª Pers." : perspective === "third" ? "3ª Pers." : "2ª Pers."}
-                    </button>
-                  </div>
-                </div>
-                <div className="flex gap-1.5 overflow-x-auto pb-0.5">
-                  {Object.values(CHARACTER_SKINS).map((skin) => {
-                    const isSkinOwned =
-                      skin.id === "dragon" ? (vipActive || mvpActive || ownedShopItems.includes("skin_dragon")) :
-                      skin.id === "angel" ? (vipActive || mvpActive || ownedShopItems.includes("skin_angel")) :
-                      skin.id === "titan" ? (vipActive || mvpActive || ownedShopItems.includes("skin_titan")) :
-                      skin.id === "poseidon" ? (vipActive || mvpActive || ownedShopItems.includes("skin_poseidon")) :
-                      skin.id === "obsidian" ? (mvpActive || ownedShopItems.includes("skin_obsidian")) :
-                      true;
-                    const active = characterSkin === skin.id;
                     return (
+                      <span className={`text-[10px] font-mono px-2.5 py-1 rounded-xl uppercase tracking-wider ${badgeStyle}`}>
+                        {label}
+                      </span>
+                    );
+                  })()}
+                </div>
+              }
+            />
+
+            {/* 2-Column Responsive Body */}
+            <div className="flex-1 min-h-0 overflow-y-auto pr-1 grid grid-cols-1 lg:grid-cols-12 gap-4">
+              
+              {/* Left Column: Primary Navigation & Actions (7 cols) */}
+              <div className="lg:col-span-7 flex flex-col gap-3">
+                <button
+                  type="button"
+                  onClick={() => {
+                    resumeAudio();
+                    playUiClickSound("confirm");
+                    setIsGameMenuOpen(false);
+                  }}
+                  className="voxel-btn-primary w-full min-h-[50px] py-3 px-4 text-sm font-black uppercase tracking-wider flex items-center justify-center gap-2.5 shadow-lg"
+                >
+                  <i className="fas fa-play text-xs" />
+                  <span>{lang === "es" ? "Reanudar Partida" : "Resume Game"}</span>
+                </button>
+
+                <div className="grid grid-cols-2 sm:grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      resumeAudio();
+                      playUiClickSound("tap");
+                      setIsGameMenuOpen(false);
+                      setIsInventoryOpen(true);
+                    }}
+                    className="voxel-btn bg-zinc-900 border-zinc-700 hover:border-emerald-400 p-3 text-left flex items-center gap-2.5"
+                  >
+                    <div className="w-8 h-8 rounded-lg bg-emerald-500/20 border border-emerald-400/40 flex items-center justify-center text-emerald-300 shrink-0">
+                      <i className="fas fa-boxes-stacked text-xs" />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-xs font-black uppercase text-white truncate">
+                        {lang === "es" ? "Inventario" : "Inventory"}
+                      </p>
+                      <p className="text-[10px] text-zinc-400 truncate">
+                        {lang === "es" ? "Mochila y Crafteo" : "Backpack & Crafting"}
+                      </p>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      resumeAudio();
+                      playUiClickSound("tap");
+                      setIsGameMenuOpen(false);
+                      setAppState("settings");
+                    }}
+                    className="voxel-btn bg-zinc-900 border-zinc-700 hover:border-emerald-400 p-3 text-left flex items-center gap-2.5"
+                  >
+                    <div className="w-8 h-8 rounded-lg bg-sky-500/20 border border-sky-400/40 flex items-center justify-center text-sky-300 shrink-0">
+                      <i className="fas fa-cog text-xs" />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-xs font-black uppercase text-white truncate">
+                        {lang === "es" ? "Ajustes" : "Settings"}
+                      </p>
+                      <p className="text-[10px] text-zinc-400 truncate">
+                        {lang === "es" ? "10 categorías" : "10 categories"}
+                      </p>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      resumeAudio();
+                      playUiClickSound("tap");
+                      setIsGameMenuOpen(false);
+                      openChatTab("world");
+                    }}
+                    className="voxel-btn bg-zinc-900 border-zinc-700 hover:border-emerald-400 p-3 text-left flex items-center gap-2.5"
+                  >
+                    <div className="w-8 h-8 rounded-lg bg-indigo-500/20 border border-indigo-400/40 flex items-center justify-center text-indigo-300 shrink-0">
+                      <i className="fas fa-comments text-xs" />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-xs font-black uppercase text-white truncate">
+                        {lang === "es" ? "Chat del Mundo" : "World Chat"}
+                      </p>
+                      <p className="text-[10px] text-zinc-400 truncate">
+                        {lang === "es" ? "Global y Amigos" : "Global & Friends"}
+                      </p>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      resumeAudio();
+                      playUiClickSound("tap");
+                      setIsFriendsOpen(true);
+                    }}
+                    className="voxel-btn bg-zinc-900 border-zinc-700 hover:border-emerald-400 p-3 text-left flex items-center gap-2.5"
+                  >
+                    <div className="w-8 h-8 rounded-lg bg-purple-500/20 border border-purple-400/40 flex items-center justify-center text-purple-300 shrink-0">
+                      <i className="fas fa-users text-xs" />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-xs font-black uppercase text-white truncate">
+                        {lang === "es" ? "Amigos" : "Friends"}
+                      </p>
+                      <p className="text-[10px] text-zinc-400 truncate">
+                        {lang === "es" ? "Multijugador P2P" : "Multiplayer P2P"}
+                      </p>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      resumeAudio();
+                      playUiClickSound("tap");
+                      setIsLeaderboardOpen(true);
+                    }}
+                    className="voxel-btn bg-zinc-900 border-zinc-700 hover:border-amber-400 p-3 text-left flex items-center gap-2.5"
+                  >
+                    <div className="w-8 h-8 rounded-lg bg-amber-500/20 border border-amber-400/40 flex items-center justify-center text-amber-300 shrink-0">
+                      <i className="fas fa-trophy text-xs" />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-xs font-black uppercase text-white truncate">
+                        {lang === "es" ? "Clasificación" : "Leaderboard"}
+                      </p>
+                      <p className="text-[10px] text-zinc-400 truncate">Top 100</p>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      resumeAudio();
+                      setAutoJumpEnabled((prev) => {
+                        const next = !prev;
+                        localStorage.setItem("minecraft_autojump", String(next));
+                        return next;
+                      });
+                    }}
+                    className={`voxel-btn p-3 text-left flex items-center gap-2.5 ${
+                      autoJumpEnabled
+                        ? "bg-sky-950/70 border-sky-400 text-sky-200"
+                        : "bg-zinc-900 border-zinc-700 text-zinc-400"
+                    }`}
+                  >
+                    <div className="w-8 h-8 rounded-lg bg-white/10 flex items-center justify-center text-xs shrink-0">
+                      <i className={`fas ${autoJumpEnabled ? "fa-circle-check text-sky-300" : "fa-circle text-zinc-500"}`} />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-xs font-black uppercase text-white truncate">
+                        {lang === "es" ? "Auto-Salto" : "Auto-Jump"}
+                      </p>
+                      <p className="text-[10px] font-mono text-sky-300 truncate">
+                        {autoJumpEnabled ? (lang === "es" ? "ACTIVADO" : "ENABLED") : (lang === "es" ? "DESACTIVADO" : "DISABLED")}
+                      </p>
+                    </div>
+                  </button>
+                </div>
+
+                {/* Unstuck & Exit Buttons */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      resumeAudio();
+                      setIsGameMenuOpen(false);
+                      setPlayerPos((prev) => ({ x: prev.x, y: 150, z: prev.z }));
+                      setHudToast(lang === "es" ? "🛟 Desatascado hacia la superficie" : "🛟 Teleported safely to surface");
+                      setTimeout(() => setHudToast(null), 2500);
+                    }}
+                    className="voxel-btn-amber min-h-[44px] py-2.5 px-4 text-xs font-black uppercase tracking-wider flex items-center justify-center gap-2"
+                  >
+                    <i className="fas fa-life-ring text-xs" />
+                    <span>{lang === "es" ? "Desatascarse" : "Unstuck (Surface)"}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      resumeAudio();
+                      setIsGameMenuOpen(false);
+                      handleSaveAndExit();
+                    }}
+                    className="voxel-btn-danger min-h-[44px] py-2.5 px-4 text-xs font-black uppercase tracking-wider flex items-center justify-center gap-2"
+                  >
+                    <i className="fas fa-sign-out-alt text-xs" />
+                    <span>{lang === "es" ? "Guardar y Salir" : "Save & Exit"}</span>
+                  </button>
+                </div>
+
+                {/* Holiday Strip */}
+                <div className="grid grid-cols-2 gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      resumeAudio();
+                      setIsChristmasHubOpen(true);
+                    }}
+                    className="voxel-btn bg-emerald-950/70 border-emerald-500/40 hover:border-emerald-300 py-2.5 px-3 flex items-center justify-center gap-2 text-xs font-black uppercase"
+                  >
+                    <span>🎄</span>
+                    <span className="truncate">{christmasActive ? (lang === "es" ? "Navidad 2026" : "Christmas 2026") : (lang === "es" ? "Colección 2026" : "2026 Archive")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      resumeAudio();
+                      setIsCandyShopOpen(true);
+                    }}
+                    className="voxel-btn bg-rose-950/70 border-rose-500/40 hover:border-rose-300 py-2.5 px-3 flex items-center justify-center gap-2 text-xs font-black uppercase"
+                  >
+                    <span>🍬</span>
+                    <span className="truncate">{candyCoins.toLocaleString()} Coins</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Right Column: 3D Studio & Session Management (5 cols) */}
+              <div className="lg:col-span-5 flex flex-col gap-3">
+                {/* 3D Skin & Perspective Card */}
+                <div className="voxel-card rounded-2xl p-3.5 flex flex-col gap-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-black uppercase tracking-wider text-emerald-300 flex items-center gap-1.5">
+                      <i className="fas fa-user-astronaut" />
+                      <span>{lang === "es" ? "Personaje 3D & Cámara" : "3D Character & Camera"}</span>
+                    </span>
+                    <div className="flex items-center gap-1.5">
                       <button
-                        key={skin.id}
+                        type="button"
                         onClick={() => {
                           resumeAudio();
-                          if (isSkinOwned) {
-                            handleSelectSkin(skin.id);
-                          } else {
-                            setIsGameMenuOpen(false);
-                            setShopCategory("skins");
-                            setSelectedProduct((`skin_${skin.id}`) as any);
-                            setPaymentMethod("indefs");
-                            setPaymentStep("form");
-                            setIsShopOpen(true);
-                          }
+                          handleToggleMonkeyMode();
                         }}
-                        className={`px-2 py-1 rounded-lg border text-[9px] font-bold shrink-0 flex items-center gap-1.5 transition active:scale-95 cursor-pointer ${
-                          active
-                            ? "bg-emerald-600/30 border-emerald-400 text-white"
-                            : isSkinOwned
-                              ? "bg-zinc-900 border-white/5 text-zinc-300 hover:text-white"
-                              : "bg-zinc-950 border-amber-500/20 text-amber-300/80 hover:border-amber-400"
+                        className={`text-[9.5px] font-bold px-2 py-1 rounded-lg border uppercase transition cursor-pointer ${
+                          customSkin.monkeyMode
+                            ? "bg-amber-400 border-amber-200 text-zinc-950 font-black shadow"
+                            : "bg-zinc-800 hover:bg-zinc-700 text-amber-300 border-white/10"
                         }`}
                       >
-                        <span className="w-2.5 h-2.5 rounded-full border border-white/30" style={{ backgroundColor: skin.id === "custom" ? customSkin.accent : skin.badgeColor }} />
-                        <span>{lang === "es" ? skin.nameEs : skin.nameEn}</span>
-                        {!isSkinOwned && <i className="fas fa-lock text-[8px] text-amber-400" />}
+                        🐒 {customSkin.monkeyMode ? "ON" : "Mono"}
                       </button>
-                    );
-                  })}
-                </div>
-
-                {currentWorld && (
-                  <div className="flex items-center justify-between gap-2 bg-zinc-900/90 border border-white/5 rounded-lg px-2.5 py-1.5">
-                    <div className="flex flex-col min-w-0">
-                      <span className="text-[8px] text-zinc-400 font-bold uppercase flex items-center gap-1.5">
-                        <span
-                          className={`w-1.5 h-1.5 rounded-full ${
-                            mpConnectionStatus === "connected"
-                              ? "bg-emerald-400"
-                              : mpConnectionStatus === "connecting" || mpConnectionStatus === "reconnecting"
-                                ? "bg-amber-400"
-                                : "bg-zinc-500"
-                          }`}
-                        />
-                        {lang === "es" ? "Código del Mundo" : "World Code"} • {activePlayers.length + 1} {lang === "es" ? "en sala" : "online"}
-                      </span>
-                      <span className="text-[10px] font-mono text-emerald-300 truncate">{currentWorld.id}</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          resumeAudio();
+                          setPerspective((prev) => (prev === "first" ? "third" : prev === "third" ? "second" : "first"));
+                        }}
+                        className="text-[9.5px] bg-zinc-800 hover:bg-zinc-700 text-sky-300 font-bold px-2.5 py-1 rounded-lg border border-white/10 uppercase"
+                      >
+                        <i className="fas fa-video mr-1" />
+                        {perspective === "first" ? "1ª P." : perspective === "third" ? "3ª P." : "2ª P."}
+                      </button>
                     </div>
-                    <button
-                      onClick={() => {
-                        navigator.clipboard?.writeText(currentWorld.id);
-                        setHudToast(lang === "es" ? "🌍 Código copiado" : "🌍 Code copied");
-                        setTimeout(() => setHudToast(null), 2000);
-                      }}
-                      className="bg-emerald-600 hover:bg-emerald-500 text-white text-[9px] font-bold px-2 py-1 rounded shrink-0 active:scale-95"
-                    >
-                      <i className="fas fa-copy mr-1" />
-                      {lang === "es" ? "Copiar" : "Copy"}
-                    </button>
                   </div>
-                )}
 
-                {activePlayers.length > 0 && (
-                  <div className="flex flex-col gap-1 max-h-24 overflow-y-auto">
-                    {activePlayers.map((p) => {
-                      const peerDot =
-                        p.connectionQuality === "good"
-                          ? "bg-emerald-400"
-                          : p.connectionQuality === "fair"
-                            ? "bg-amber-400"
-                            : "bg-rose-400";
+                  <div className="flex gap-1.5 overflow-x-auto pb-1">
+                    {Object.values(CHARACTER_SKINS).map((skin) => {
+                      const isSkinOwned =
+                        skin.id === "dragon" ? (vipActive || mvpActive || ownedShopItems.includes("skin_dragon")) :
+                        skin.id === "angel" ? (vipActive || mvpActive || ownedShopItems.includes("skin_angel")) :
+                        skin.id === "titan" ? (vipActive || mvpActive || ownedShopItems.includes("skin_titan")) :
+                        skin.id === "poseidon" ? (vipActive || mvpActive || ownedShopItems.includes("skin_poseidon")) :
+                        skin.id === "obsidian" ? (mvpActive || ownedShopItems.includes("skin_obsidian")) :
+                        true;
+                      const active = characterSkin === skin.id;
                       return (
-                        <div key={p.id} className="flex items-center justify-between bg-zinc-900/70 rounded-lg px-2 py-1 text-[10px]">
-                          <span className="text-sky-300 font-bold truncate flex items-center gap-1.5">
-                            <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${peerDot}`} />
-                            <span className="truncate">{p.name}</span>
-                            {p.animState?.monkeyMode && <span className="text-[9px]">🐒</span>}
-                          </span>
-                          <button
-                            onClick={() => {
-                              const tpPos = { x: p.pos.x + 1.5, y: p.pos.y + 0.5, z: p.pos.z + 1.5 };
-                              if (p.dimension && p.dimension !== dimension) {
-                                setDimension(p.dimension as "overworld" | "nether");
-                              }
-                            setPlayerPos(tpPos);
-                            activePlayerPosRef.current = tpPos;
-                            setIsGameMenuOpen(false);
-                            setChatMessages((m) => [...m, `🌀 Teletransportado junto a ${p.name}`]);
+                        <button
+                          key={skin.id}
+                          type="button"
+                          onClick={() => {
+                            resumeAudio();
+                            if (isSkinOwned) {
+                              handleSelectSkin(skin.id);
+                            } else {
+                              setIsGameMenuOpen(false);
+                              setShopCategory("skins");
+                              setSelectedProduct((`skin_${skin.id}`) as any);
+                              setPaymentMethod("indefs");
+                              setPaymentStep("form");
+                              setIsShopOpen(true);
+                            }
                           }}
-                          className="bg-sky-600 hover:bg-sky-500 text-white font-black text-[8px] px-2 py-0.5 rounded uppercase active:scale-95"
+                          className={`px-2.5 py-1.5 rounded-xl border text-[10px] font-bold shrink-0 flex items-center gap-1.5 transition active:scale-95 cursor-pointer ${
+                            active
+                              ? "bg-emerald-600/35 border-emerald-400 text-white shadow"
+                              : isSkinOwned
+                                ? "bg-zinc-900 border-white/10 text-zinc-300 hover:text-white"
+                                : "bg-zinc-950 border-amber-500/30 text-amber-300/80 hover:border-amber-400"
+                          }`}
                         >
-                          TP
+                          <span className="w-2.5 h-2.5 rounded-full border border-white/30" style={{ backgroundColor: skin.id === "custom" ? customSkin.accent : skin.badgeColor }} />
+                          <span>{lang === "es" ? skin.nameEs : skin.nameEn}</span>
+                          {!isSkinOwned && <i className="fas fa-lock text-[8px] text-amber-400" />}
                         </button>
-                      </div>
                       );
                     })}
                   </div>
-                )}
-              </div>
-
-              {/* Button: Friends / Amigos */}
-              <button
-                onClick={() => {
-                  resumeAudio();
-                  setIsFriendsOpen(true);
-                }}
-                className="w-full bg-purple-600 hover:bg-purple-500 text-white py-3 rounded-lg font-bold text-sm uppercase tracking-widest border border-purple-500/30 shadow-md transition-all active:scale-95 flex items-center justify-center gap-2"
-              >
-                <i className="fas fa-users text-white text-xs" />
-                {lang === "es" ? "Amigos (Multijugador)" : "Friends (Multiplayer)"}
-              </button>
-
-              {/* Button: Auto-Jump Toggle */}
-              <button
-                onClick={() => {
-                  resumeAudio();
-                  setAutoJumpEnabled(prev => {
-                    const next = !prev;
-                    localStorage.setItem("minecraft_autojump", String(next));
-                    return next;
-                  });
-                }}
-                className={`w-full py-3 rounded-lg font-bold text-sm uppercase tracking-widest border shadow-md transition-all active:scale-95 flex items-center justify-center gap-2 ${
-                  autoJumpEnabled 
-                    ? "bg-sky-600 hover:bg-sky-500 text-white border-sky-400/30" 
-                    : "bg-zinc-800 hover:bg-zinc-700 text-zinc-400 border-zinc-700"
-                }`}
-              >
-                <i className={`fas ${autoJumpEnabled ? "fa-circle-check" : "fa-circle"} text-xs`} />
-                {lang === "es" ? `Salto Automático: ${autoJumpEnabled ? "SÍ" : "NO"}` : `Auto-Jump: ${autoJumpEnabled ? "ON" : "OFF"}`}
-              </button>
-
-              {/* Button: Open Inventory/Crafting */}
-              <button
-                onClick={() => {
-                  resumeAudio();
-                  setIsGameMenuOpen(false);
-                  setIsInventoryOpen(true);
-                }}
-                className="w-full bg-zinc-800 hover:bg-zinc-700 text-white py-3 rounded-lg font-bold text-sm uppercase tracking-widest border border-white/5 transition-all active:scale-95 flex items-center justify-center gap-2"
-              >
-                <i className="fas fa-boxes-stacked text-xs text-yellow-500" />
-                {lang === "es" ? "Inventario & Crafteo" : "Inventory & Crafting"}
-              </button>
-
-              {/* Button: Unstuck / Return to Surface */}
-              <button
-                onClick={() => {
-                  resumeAudio();
-                  setIsGameMenuOpen(false);
-                  // Teleport player high up to trigger the safe spawn-guard landing check
-                  setPlayerPos(prev => ({ x: prev.x, y: 150, z: prev.z }));
-                }}
-                className="w-full bg-amber-600 hover:bg-amber-500 text-white py-3 rounded-lg font-bold text-sm uppercase tracking-widest border border-amber-500/30 shadow-md transition-all active:scale-95 flex items-center justify-center gap-2"
-              >
-                <i className="fas fa-life-ring text-xs text-zinc-100" />
-                {lang === "es" ? "Desatascarse (Ir a Superficie)" : "Unstuck (Go to Surface)"}
-              </button>
-
-              {/* Editable Biome Configuration - Visible ONLY to STAFF / MOD / lionbastias18 */}
-              {(userRole === "staff" || userRole === "mod" || googleUser?.email?.toLowerCase() === "lionbastias18@gmail.com") && (
-                <div className="bg-zinc-950/50 p-4 rounded-xl border border-white/5 flex flex-col gap-3 mt-1">
-                  <h3 className="text-emerald-400 text-xs font-bold uppercase tracking-wider flex items-center gap-2 border-b border-white/5 pb-1">
-                    <i className="fas fa-tree text-emerald-500" />
-                    {lang === "es" ? "Configurar Bioma Editable" : "Configure Editable Biome"}
-                  </h3>
-                  
-                  {/* Selector fields for Surface, Underground, Flora */}
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                    {/* Surface Selector */}
-                    <div className="flex flex-col gap-1">
-                      <label className="text-[9px] text-zinc-400 uppercase tracking-widest">
-                        {lang === "es" ? "Superficie" : "Surface"}
-                      </label>
-                      <select
-                        value={biomeConfig?.surface ?? BlockType.MOSS}
-                        onChange={async (e) => {
-                          const val = Number(e.target.value);
-                          const nextConfig = {
-                            surface: val,
-                            underground: biomeConfig?.underground ?? BlockType.DIRT,
-                            flora: biomeConfig?.flora ?? BlockType.VINES
-                          };
-                          setBiomeConfig(nextConfig);
-                          if (googleUser?.email) {
-                            try {
-                              await setDoc(doc(db, "user_roles", googleUser.email.toLowerCase()), {
-                                biomeSurface: val
-                              }, { merge: true });
-                              logUserActivity(`Configuró bloque de superficie de su bioma editable a ${BLOCK_NAMES[val] || val}`);
-                            } catch (err) {
-                              handleFirestoreError(err, OperationType.WRITE, `user_roles/${googleUser.email.toLowerCase()}`);
-                            }
-                          }
-                        }}
-                        className="bg-zinc-900 border border-zinc-700 rounded-lg text-xs text-white p-1.5 focus:outline-none focus:border-emerald-500"
-                      >
-                        {Object.entries(BLOCK_NAMES).map(([id, name]) => (
-                          <option key={id} value={id}>{name}</option>
-                        ))}
-                      </select>
-                    </div>
-
-                    {/* Underground Selector */}
-                    <div className="flex flex-col gap-1">
-                      <label className="text-[9px] text-zinc-400 uppercase tracking-widest">
-                        {lang === "es" ? "Subsuelo" : "Underground"}
-                      </label>
-                      <select
-                        value={biomeConfig?.underground ?? BlockType.DIRT}
-                        onChange={async (e) => {
-                          const val = Number(e.target.value);
-                          const nextConfig = {
-                            surface: biomeConfig?.surface ?? BlockType.MOSS,
-                            underground: val,
-                            flora: biomeConfig?.flora ?? BlockType.VINES
-                          };
-                          setBiomeConfig(nextConfig);
-                          if (googleUser?.email) {
-                            try {
-                              await setDoc(doc(db, "user_roles", googleUser.email.toLowerCase()), {
-                                biomeUnderground: val
-                              }, { merge: true });
-                              logUserActivity(`Configuró bloque de subsuelo de su bioma editable a ${BLOCK_NAMES[val] || val}`);
-                            } catch (err) {
-                              handleFirestoreError(err, OperationType.WRITE, `user_roles/${googleUser.email.toLowerCase()}`);
-                            }
-                          }
-                        }}
-                        className="bg-zinc-900 border border-zinc-700 rounded-lg text-xs text-white p-1.5 focus:outline-none focus:border-emerald-500"
-                      >
-                        {Object.entries(BLOCK_NAMES).map(([id, name]) => (
-                          <option key={id} value={id}>{name}</option>
-                        ))}
-                      </select>
-                    </div>
-
-                    {/* Flora Selector */}
-                    <div className="flex flex-col gap-1">
-                      <label className="text-[9px] text-zinc-400 uppercase tracking-widest">
-                        {lang === "es" ? "Vegetación" : "Vegetation"}
-                      </label>
-                      <select
-                        value={biomeConfig?.flora ?? BlockType.VINES}
-                        onChange={async (e) => {
-                          const val = Number(e.target.value);
-                          const nextConfig = {
-                            surface: biomeConfig?.surface ?? BlockType.MOSS,
-                            underground: biomeConfig?.underground ?? BlockType.DIRT,
-                            flora: val
-                          };
-                          setBiomeConfig(nextConfig);
-                          if (googleUser?.email) {
-                            try {
-                              await setDoc(doc(db, "user_roles", googleUser.email.toLowerCase()), {
-                                biomeFlora: val
-                              }, { merge: true });
-                              logUserActivity(`Configuró vegetación de su bioma editable a ${BLOCK_NAMES[val] || val}`);
-                            } catch (err) {
-                              handleFirestoreError(err, OperationType.WRITE, `user_roles/${googleUser.email.toLowerCase()}`);
-                            }
-                          }
-                        }}
-                        className="bg-zinc-900 border border-zinc-700 rounded-lg text-xs text-white p-1.5 focus:outline-none focus:border-emerald-500"
-                      >
-                        {Object.entries(BLOCK_NAMES).map(([id, name]) => (
-                          <option key={id} value={id}>{name}</option>
-                        ))}
-                      </select>
-                    </div>
-                  </div>
                 </div>
-              )}
 
-              {/* ADMIN ROLE & EMAIL LOG PANEL - Visible ONLY to lionbastias18@gmail.com */}
-              {googleUser?.email?.toLowerCase() === "lionbastias18@gmail.com" && (
-                <div className="bg-zinc-950/60 p-4 rounded-xl border border-red-500/20 flex flex-col gap-3 mt-1">
-                  <h3 className="text-red-400 text-xs font-bold uppercase tracking-wider flex items-center justify-between border-b border-white/5 pb-1">
-                    <span className="flex items-center gap-2">
-                      <i className="fas fa-shield-halved text-red-500" />
-                      ADMIN: {lang === "es" ? "Gestión y Alertas" : "RBAC & Monitoring"}
-                    </span>
-                    <span className="text-[8px] bg-red-500/20 text-red-300 px-1.5 py-0.5 rounded uppercase font-mono tracking-tighter">
-                      Staff Real-time
-                    </span>
-                  </h3>
-
-                  {/* Role Assignment Form */}
-                  <div className="flex flex-col gap-2 bg-zinc-900/40 p-2.5 rounded-lg border border-white/5">
-                    <span className="text-[8.5px] text-zinc-400 font-bold uppercase tracking-wider font-mono">
-                      {lang === "es" ? "Asignar Rol a Usuario:" : "Assign User Role:"}
-                    </span>
-                    <div className="flex gap-1.5">
-                      <input 
-                        id="role_assign_email"
-                        type="email"
-                        placeholder="usuario@gmail.com"
-                        className="flex-1 bg-zinc-950 border border-zinc-800 text-xs rounded px-2 py-1 focus:outline-none focus:border-red-500 text-white"
-                      />
-                      <select 
-                        id="role_assign_select"
-                        className="bg-zinc-950 border border-zinc-800 text-xs rounded text-white p-1 focus:outline-none focus:border-red-500"
-                      >
-                        <option value="user">Usuario</option>
-                        <option value="mod">Mod</option>
-                        <option value="staff">Staff</option>
-                      </select>
-                      <button 
+                {/* World Code & Live Players Card */}
+                {currentWorld && (
+                  <div className="voxel-card rounded-2xl p-3.5 flex flex-col gap-2.5">
+                    <div className="flex items-center justify-between gap-2 bg-zinc-950/80 border border-white/10 rounded-xl px-3 py-2">
+                      <div className="flex flex-col min-w-0">
+                        <span className="text-[9px] text-zinc-400 font-bold uppercase flex items-center gap-1.5">
+                          <span
+                            className={`w-2 h-2 rounded-full ${
+                              mpConnectionStatus === "connected"
+                                ? "bg-emerald-400"
+                                : mpConnectionStatus === "connecting" || mpConnectionStatus === "reconnecting"
+                                  ? "bg-amber-400"
+                                  : "bg-zinc-500"
+                            }`}
+                          />
+                          <span>{lang === "es" ? "Código del Mundo" : "World Code"}</span>
+                          <span>• {activePlayers.length + 1} {lang === "es" ? "en línea" : "online"}</span>
+                        </span>
+                        <span className="text-xs font-mono font-black text-emerald-300 truncate">{currentWorld.id}</span>
+                      </div>
+                      <button
                         type="button"
-                        onClick={async () => {
-                          const emailInput = document.getElementById("role_assign_email") as HTMLInputElement;
-                          const roleSelect = document.getElementById("role_assign_select") as HTMLSelectElement;
-                          const targetEmail = (emailInput?.value || "").toLowerCase().trim();
-                          const targetRole = roleSelect?.value || "user";
-                          if (!targetEmail) return;
-
-                          try {
-                            await setDoc(doc(db, "user_roles", targetEmail), {
-                              email: targetEmail,
-                              role: targetRole
-                            }, { merge: true });
-                            alert(`¡Rol de ${targetEmail} actualizado a ${targetRole}!`);
-                            if (emailInput) emailInput.value = "";
-                            logUserActivity(`Actualizó rol del usuario ${targetEmail} a ${targetRole}`);
-                          } catch (err) {
-                            console.error("Error setting user role:", err);
-                            handleFirestoreError(err, OperationType.WRITE, `user_roles/${targetEmail}`);
-                          }
+                        onClick={() => {
+                          navigator.clipboard?.writeText(currentWorld.id);
+                          setHudToast(lang === "es" ? "🌍 Código copiado" : "🌍 Code copied");
+                          setTimeout(() => setHudToast(null), 2000);
                         }}
-                        className="bg-red-600 hover:bg-red-500 text-white font-bold text-[10px] px-2.5 py-1 rounded transition active:scale-95"
+                        className="voxel-btn-primary min-h-[36px] px-3 py-1 text-[10px] font-bold uppercase shrink-0 flex items-center gap-1"
                       >
-                        OK
+                        <i className="fas fa-copy" />
+                        <span>{lang === "es" ? "Copiar" : "Copy"}</span>
                       </button>
                     </div>
-                  </div>
 
-                  {/* Real-time users activities list */}
-                  <div className="flex flex-col gap-1.5">
-                    <span className="text-[8.5px] text-red-400 font-bold uppercase tracking-wider font-mono flex items-center justify-between">
-                      <span>🔔 Registro de Actividad (Staff Gmail Feed):</span>
-                      <span className="text-zinc-500">({activityLogs.length} logs)</span>
-                    </span>
-
-                    <div className="bg-zinc-950 border border-zinc-800/80 rounded-lg p-2 max-h-[140px] overflow-y-auto flex flex-col gap-1 font-mono text-[9px] scrollbar-thin">
-                      {activityLogs.length === 0 ? (
-                        <p className="text-zinc-600 italic text-center py-4">
-                          No hay acciones registradas aún.
-                        </p>
-                      ) : (
-                        activityLogs.map((log) => {
-                          const dateText = new Date(log.timestamp).toLocaleTimeString();
+                    {activePlayers.length > 0 && (
+                      <div className="flex flex-col gap-1.5 max-h-32 overflow-y-auto pr-1">
+                        {activePlayers.map((p) => {
+                          const peerDot =
+                            p.connectionQuality === "good"
+                              ? "bg-emerald-400"
+                              : p.connectionQuality === "fair"
+                                ? "bg-amber-400"
+                                : "bg-rose-400";
                           return (
-                            <div key={log.id} className="border-b border-white/5 pb-1 flex flex-col text-left">
-                              <div className="flex justify-between text-[8px] text-zinc-400 font-bold">
-                                <span className="text-red-400">{log.playerName} ({log.playerEmail})</span>
-                                <span>{dateText}</span>
-                              </div>
-                              <p className="text-zinc-200 mt-0.5">{log.action}</p>
-                              <div className="text-[7.5px] text-emerald-400/80 flex items-center gap-1 mt-0.5 font-semibold">
-                                <i className="fas fa-envelope text-[8px]" />
-                                Notificación Gmail enviada a lionbastias18@gmail.com ✓
-                              </div>
+                            <div key={p.id} className="flex items-center justify-between bg-zinc-950/70 border border-white/5 rounded-xl px-2.5 py-1.5 text-xs">
+                              <span className="text-sky-300 font-bold truncate flex items-center gap-1.5">
+                                <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${peerDot}`} />
+                                <span className="truncate">{p.name}</span>
+                                {p.animState?.monkeyMode && <span className="text-[10px]">🐒</span>}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const tpPos = { x: p.pos.x + 1.5, y: p.pos.y + 0.5, z: p.pos.z + 1.5 };
+                                  if (p.dimension && p.dimension !== dimension) {
+                                    setDimension(p.dimension as "overworld" | "nether");
+                                  }
+                                  setPlayerPos(tpPos);
+                                  activePlayerPosRef.current = tpPos;
+                                  setIsGameMenuOpen(false);
+                                  setChatMessages((m) => [...m, `🌀 Teletransportado junto a ${p.name}`]);
+                                }}
+                                className="voxel-btn-sky min-h-[30px] px-2.5 py-0.5 text-[9px] font-black uppercase shrink-0"
+                              >
+                                TP
+                              </button>
                             </div>
                           );
-                        })
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Staff / Mod Biome Config */}
+                {(userRole === "staff" || userRole === "mod" || googleUser?.email?.toLowerCase() === "lionbastias18@gmail.com") && (
+                  <div className="voxel-card rounded-2xl p-3.5 flex flex-col gap-2.5">
+                    <span className="text-xs font-black uppercase tracking-wider text-emerald-400 flex items-center gap-1.5">
+                      <i className="fas fa-tree text-emerald-400" />
+                      <span>{lang === "es" ? "Bioma Editable (Staff)" : "Editable Biome (Staff)"}</span>
+                    </span>
+                    <div className="grid grid-cols-3 gap-2">
+                      <div className="flex flex-col gap-1">
+                        <label className="text-[9px] text-zinc-400 uppercase font-bold">{lang === "es" ? "Superficie" : "Surface"}</label>
+                        <select
+                          value={biomeConfig?.surface ?? BlockType.MOSS}
+                          onChange={async (e) => {
+                            const val = Number(e.target.value);
+                            const nextConfig = {
+                              surface: val,
+                              underground: biomeConfig?.underground ?? BlockType.DIRT,
+                              flora: biomeConfig?.flora ?? BlockType.VINES,
+                            };
+                            setBiomeConfig(nextConfig);
+                            if (googleUser?.email) {
+                              try {
+                                await setDoc(doc(db, "user_roles", googleUser.email.toLowerCase()), {
+                                  biomeSurface: val,
+                                }, { merge: true });
+                                logUserActivity(`Configuró bloque de superficie de su bioma editable a ${BLOCK_NAMES[val] || val}`);
+                              } catch (err) {
+                                handleFirestoreError(err, OperationType.WRITE, `user_roles/${googleUser.email.toLowerCase()}`);
+                              }
+                            }
+                          }}
+                          className="bg-zinc-950 border border-white/15 rounded-lg text-xs text-white p-1.5 focus:outline-none"
+                        >
+                          {Object.entries(BLOCK_NAMES).map(([id, name]) => (
+                            <option key={id} value={id}>{name}</option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="flex flex-col gap-1">
+                        <label className="text-[9px] text-zinc-400 uppercase font-bold">{lang === "es" ? "Subsuelo" : "Underground"}</label>
+                        <select
+                          value={biomeConfig?.underground ?? BlockType.DIRT}
+                          onChange={async (e) => {
+                            const val = Number(e.target.value);
+                            const nextConfig = {
+                              surface: biomeConfig?.surface ?? BlockType.MOSS,
+                              underground: val,
+                              flora: biomeConfig?.flora ?? BlockType.VINES,
+                            };
+                            setBiomeConfig(nextConfig);
+                            if (googleUser?.email) {
+                              try {
+                                await setDoc(doc(db, "user_roles", googleUser.email.toLowerCase()), {
+                                  biomeUnderground: val,
+                                }, { merge: true });
+                                logUserActivity(`Configuró bloque de subsuelo de su bioma editable a ${BLOCK_NAMES[val] || val}`);
+                              } catch (err) {
+                                handleFirestoreError(err, OperationType.WRITE, `user_roles/${googleUser.email.toLowerCase()}`);
+                              }
+                            }
+                          }}
+                          className="bg-zinc-950 border border-white/15 rounded-lg text-xs text-white p-1.5 focus:outline-none"
+                        >
+                          {Object.entries(BLOCK_NAMES).map(([id, name]) => (
+                            <option key={id} value={id}>{name}</option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="flex flex-col gap-1">
+                        <label className="text-[9px] text-zinc-400 uppercase font-bold">{lang === "es" ? "Flora" : "Flora"}</label>
+                        <select
+                          value={biomeConfig?.flora ?? BlockType.VINES}
+                          onChange={async (e) => {
+                            const val = Number(e.target.value);
+                            const nextConfig = {
+                              surface: biomeConfig?.surface ?? BlockType.MOSS,
+                              underground: biomeConfig?.underground ?? BlockType.DIRT,
+                              flora: val,
+                            };
+                            setBiomeConfig(nextConfig);
+                            if (googleUser?.email) {
+                              try {
+                                await setDoc(doc(db, "user_roles", googleUser.email.toLowerCase()), {
+                                  biomeFlora: val,
+                                }, { merge: true });
+                                logUserActivity(`Configuró vegetación de su bioma editable a ${BLOCK_NAMES[val] || val}`);
+                              } catch (err) {
+                                handleFirestoreError(err, OperationType.WRITE, `user_roles/${googleUser.email.toLowerCase()}`);
+                              }
+                            }
+                          }}
+                          className="bg-zinc-950 border border-white/15 rounded-lg text-xs text-white p-1.5 focus:outline-none"
+                        >
+                          {Object.entries(BLOCK_NAMES).map(([id, name]) => (
+                            <option key={id} value={id}>{name}</option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Owner RBAC Panel (strictly for lionbastias18@gmail.com) */}
+                {googleUser?.email?.toLowerCase() === "lionbastias18@gmail.com" && (
+                  <div className="voxel-card border-red-500/40 rounded-2xl p-3.5 flex flex-col gap-2.5">
+                    <span className="text-xs font-black uppercase tracking-wider text-red-400 flex items-center justify-between">
+                      <span className="flex items-center gap-1.5">
+                        <i className="fas fa-shield-halved text-red-500" />
+                        <span>ADMIN: {lang === "es" ? "Gestión y Alertas" : "RBAC & Monitoring"}</span>
+                      </span>
+                      <span className="text-[8px] bg-red-500/20 text-red-300 px-1.5 py-0.5 rounded uppercase font-mono">
+                        Staff Live
+                      </span>
+                    </span>
+
+                    <div className="flex flex-col gap-1.5 bg-zinc-950/70 p-2.5 rounded-xl border border-white/5">
+                      <span className="text-[9px] text-zinc-400 font-bold uppercase font-mono">
+                        {lang === "es" ? "Asignar Rol a Usuario:" : "Assign User Role:"}
+                      </span>
+                      <div className="flex gap-1.5">
+                        <input
+                          id="role_assign_email"
+                          type="email"
+                          placeholder="usuario@gmail.com"
+                          className="flex-1 bg-zinc-900 border border-white/15 text-xs rounded-lg px-2.5 py-1.5 focus:outline-none focus:border-red-500 text-white font-mono"
+                        />
+                        <select
+                          id="role_assign_select"
+                          className="bg-zinc-900 border border-white/15 text-xs rounded-lg text-white p-1.5 focus:outline-none focus:border-red-500 font-bold"
+                        >
+                          <option value="user">Usuario</option>
+                          <option value="mod">Mod</option>
+                          <option value="staff">Staff</option>
+                        </select>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const emailInput = document.getElementById("role_assign_email") as HTMLInputElement;
+                            const roleSelect = document.getElementById("role_assign_select") as HTMLSelectElement;
+                            const targetEmail = (emailInput?.value || "").toLowerCase().trim();
+                            const targetRole = roleSelect?.value || "user";
+                            if (!targetEmail) return;
+
+                            try {
+                              await setDoc(doc(db, "user_roles", targetEmail), {
+                                email: targetEmail,
+                                role: targetRole,
+                              }, { merge: true });
+                              setHudToast(
+                                lang === "es"
+                                  ? `¡Rol de ${targetEmail} actualizado a ${targetRole.toUpperCase()}!`
+                                  : `Role of ${targetEmail} updated to ${targetRole.toUpperCase()}!`
+                              );
+                              setTimeout(() => setHudToast(null), 3200);
+                              if (emailInput) emailInput.value = "";
+                              logUserActivity(`Actualizó rol del usuario ${targetEmail} a ${targetRole}`);
+                            } catch (err) {
+                              console.error("Error setting user role:", err);
+                              handleFirestoreError(err, OperationType.WRITE, `user_roles/${targetEmail}`);
+                            }
+                          }}
+                          className="voxel-btn-danger min-h-[36px] px-3 py-1 text-[10px] font-black uppercase shrink-0"
+                        >
+                          OK
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-col gap-1 max-h-24 overflow-y-auto pr-1 font-mono text-[9px]">
+                      {activityLogs.length === 0 ? (
+                        <p className="text-zinc-600 italic text-center py-2">Sin acciones registradas aún.</p>
+                      ) : (
+                        activityLogs.slice(0, 8).map((log) => (
+                          <div key={log.id} className="border-b border-white/5 pb-1 flex flex-col text-left">
+                            <div className="flex justify-between text-[8px] text-zinc-400 font-bold">
+                              <span className="text-red-400">{log.playerName} ({log.playerEmail})</span>
+                              <span>{new Date(log.timestamp).toLocaleTimeString()}</span>
+                            </div>
+                            <p className="text-zinc-200">{log.action}</p>
+                          </div>
+                        ))
                       )}
                     </div>
                   </div>
-                </div>
-              )}
-
-              {/* Exit Game Button */}
-              <button
-                onClick={() => {
-                  resumeAudio();
-                  setIsGameMenuOpen(false);
-                  handleSaveAndExit();
-                }}
-                className="w-full bg-red-600/80 hover:bg-red-500 text-white py-3 rounded-lg font-bold text-sm uppercase tracking-widest border border-red-500/30 transition-all active:scale-95 flex items-center justify-center gap-2 mt-2"
-              >
-                <i className="fas fa-sign-out-alt text-xs" />
-                {lang === "es" ? "Guardar y Salir" : "Save and Exit"}
-              </button>
-              
+                )}
+              </div>
             </div>
           </div>
         </div>
@@ -24084,6 +26030,38 @@ const App: React.FC = () => {
         onSendGeminiMessage={handleSendGeminiChatMessage}
         geminiAgentEnabled={geminiAgentConfig.enabled}
         onToggleGeminiAgent={() => setGeminiAgentConfig((prev) => ({ ...prev, enabled: !prev.enabled }))}
+      />
+      <AddonsHubModal
+        isOpen={isAddonsHubOpen}
+        onClose={() => setIsAddonsHubOpen(false)}
+        lang={lang === "en" ? "en" : "es"}
+        indefCoins={indefCoins}
+        isOwnerGiftAccount={googleUser?.email?.toLowerCase() === "lionbastias18@gmail.com"}
+        installedAddons={installedAddons}
+        customAddons={customAddons}
+        activeWorldAddons={currentWorld?.activeAddons || []}
+        activeWorldName={currentWorld?.name || null}
+        onInstallOrBuyAddon={handleInstallOrBuyAddon}
+        onUninstallAddon={handleUninstallAddon}
+        onToggleGlobalAddon={handleToggleGlobalAddon}
+        onToggleWorldAddon={currentWorld ? handleToggleWorldAddon : undefined}
+        onImportCustomManifest={handleImportCustomAddon}
+        onOpenIndefTopup={() => {
+          setIsAddonsHubOpen(false);
+          setShopCategory("indefs");
+          setIsShopOpen(true);
+        }}
+      />
+      <DataRecoveryModal
+        isOpen={isRecoveryModalOpen}
+        onClose={() => setIsRecoveryModalOpen(false)}
+        lang={lang === "en" ? "en" : "es"}
+        worlds={worlds}
+        onWorldsUpdated={(next) => {
+          setWorlds(next);
+          saveWorlds(next);
+        }}
+        onExportFullRecoveryBundle={handleExportFullRecoveryBundle}
       />
     </div>
   );
