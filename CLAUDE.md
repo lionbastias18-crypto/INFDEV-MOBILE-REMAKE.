@@ -12,6 +12,7 @@ This file provides guidance to Claude Code (claude.ai/code) and MCP clients work
 - `npm run build` — Builds the frontend bundle into `dist/` (`vite build`).
 - `npm run start` — Runs the production Express server (`NODE_ENV=production tsx server.ts`).
 - `npm run lint` — Runs TypeScript type-checking (`tsc --noEmit`).
+- `npm test` — Runs the INFDEV MCP automated test suite (`tsx --test tests/*.test.ts`).
 - `npm run mcp` — Runs the stdio Model Context Protocol server (`tsx mcp-server.ts`).
 - `npm run android:sync` — Builds web assets and syncs Capacitor Android (`vite build && npx cap sync`).
 
@@ -23,13 +24,15 @@ This file provides guidance to Claude Code (claude.ai/code) and MCP clients work
 - `components/GeminiAutonomousAgent.tsx` — Autonomous in-world AI player powered by `/api/gemini/agent-step`.
 - `types.ts` & `constants.tsx` — `BlockType` enum, `EntityType`, colors, names, food stats, spawn eggs, and block drop tables.
 - `textures.ts` — Procedural pixel-art block textures and material cache.
-- `server.ts` — Express server providing Vite middleware / static serving, Gemini API proxy (`/api/gemini/*`), Glama verification (`/.well-known/glama.json`), and Streamable HTTP MCP endpoint (`/mcp`).
-- `mcp-server.ts` & `services/mcpCore.ts` — MCP JSON-RPC 2.0 server (stdio and HTTP) exposing project metadata, block catalog search, game commands, and Gemini status tools.
+- `server.ts` — Express server providing Vite middleware / static serving, Gemini API proxy (`/api/gemini/*`), Glama verification (`/.well-known/glama.json`), OAuth 2.0 + PKCE + DCR (`/oauth/*`), Streamable HTTP MCP (`/mcp`), and legacy HTTP+SSE MCP (`/sse`, `/messages`).
+- `mcp-server.ts` — Stdio MCP server delegating to `services/mcp/protocolServer.ts`.
+- `services/mcp/*` — Modular INFDEV MCP v3 engine (`protocolServer.ts`, `sessionManager.ts`, `toolRegistry.ts`, `auditAndConfirm.ts`, `oauthProvider.ts`, `externalIntegrations.ts`, `builtinTools.ts`, `legacyAdapter.ts`, `extensibility.ts`).
+- `MCP_CHATGPT_GUIDE.md` — Full documentation for ChatGPT connector setup, OAuth, tools, security, Render deployment, and INFDEV REMAKE extensibility.
 
 ## MCP, Gemini Security & Render Deployment
 
-- **Remote HTTP MCP Endpoint**: `POST /mcp` (discovery/SSE on `GET /mcp`). Protected by dual-mode authentication: standard OAuth 2.0 / Auth0 RS256 Bearer JWT (for Gemini & modern MCP clients) or static `MCP_AUTH_TOKEN` (for Claude Desktop / CLI). Exposes RFC 9728 discovery at `/.well-known/oauth-protected-resource` and OpenID discovery at `/.well-known/openid-configuration`.
-- **Local Stdio MCP Server**: `npx tsx mcp-server.ts` (configured in `.mcp.json`). When `MCP_AUTH_TOKEN` is set, local stdio forwards `Authorization: Bearer $MCP_AUTH_TOKEN` to `http://127.0.0.1:3000/api/mcp-bridge/*`.
+- **Remote HTTP & SSE MCP Endpoints**: `GET`/`POST`/`DELETE /mcp` (Streamable HTTP + SSE) and `/sse` + `/messages` (legacy SSE compatibility). Supports MCP protocol versions `2025-06-18`, `2025-03-26`, and `2024-11-05`. Protected by Auth0 RS256 Bearer JWT, self-hosted OAuth 2.0 + PKCE `S256` + RFC 7591 Dynamic Client Registration (ideal for ChatGPT), or static `MCP_AUTH_TOKEN`. Exposes RFC 9728 discovery at `/.well-known/oauth-protected-resource` and RFC 8414 metadata at `/.well-known/oauth-authorization-server`.
+- **Local Stdio MCP Server**: `npx tsx mcp-server.ts` (configured in `.mcp.json`).
 - **Secure Web Game <-> Server Pairing**:
   1. Client obtains an in-memory ephemeral game session token via `POST /api/game-session` (same-origin verified, rate-limited).
   2. Entering a world pairs via `POST /api/mcp-bridge/pair`, receiving a server-generated `clientId`, a single-use 30s `sseTicket`, and a per-session `bridgeToken`.
@@ -41,12 +44,14 @@ This file provides guidance to Claude Code (claude.ai/code) and MCP clients work
 
 ## Environment Variables
 
-- `MCP_AUTH_TOKEN` (optional if Auth0 configured, recommended for Claude Desktop) — Pre-shared secret token accepted via `Authorization: Bearer <token>` on `GET /mcp` and `POST /mcp`.
-- `AUTH0_DOMAIN` (optional, for Gemini OAuth 2.0) — Auth0 tenant domain (e.g. `your-tenant.us.auth0.com`) for RS256 JWT cryptographic validation via JWKS.
-- `AUTH0_AUDIENCE` (optional, for Gemini OAuth 2.0) — API audience identifier configured in Auth0.
+- `MCP_AUTH_TOKEN` (recommended) — Master secret token accepted via `Authorization: Bearer <token>` and on `/oauth/authorize`.
+- `MCP_OAUTH_SECRET` (recommended for Render) — HMAC-SHA256 signing key for self-hosted OAuth JWT tokens so tokens survive restarts.
+- `AUTH0_DOMAIN` / `AUTH0_AUDIENCE` (optional) — Auth0 tenant domain and audience for RS256 JWT cryptographic validation via JWKS.
+- `GOOGLE_CSE_API_KEY` + `GOOGLE_CSE_CX` or `SERPER_API_KEY` (optional) — Real external search provider credentials for `google_search`.
+- `MCP_HTTP_ALLOWLIST` (optional) — Comma-separated allowed external hostnames (supports `*.domain`) for `http_fetch` and `extract_web_page`.
 - `GEMINI_API_KEY` — Server-side Gemini API key (never prefixed with `VITE_`).
 - `GAME_SESSION_SECRET` (optional, auto-generated in memory or via Render `generateValue: true`) — HMAC signing secret for ephemeral browser game session tokens.
-- `MCP_PAIRING_CODE` (optional) — Extra pairing code required when pairing a browser world to the MCP bridge on public deployments.
+- `MCP_PAIRING_CODE` (optional) — Extra pairing code required when pairing a browser world to the MCP bridge on public deployments (also accepted on `/oauth/authorize` for paired user tokens).
 - `MCP_ALLOWED_EMAIL` (optional) — Verified Google/Firebase account email authorized to pair with the MCP bridge.
 - `MCP_SINGLE_SESSION_LOCK` (optional, defaults to `true` in production/`RENDER=true`) — Prevents other browser visitors from hijacking an already-paired live world session.
 - `GEMINI_MAX_RPM` (optional, default `60`) — Global per-minute Gemini API request ceiling.

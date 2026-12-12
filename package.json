@@ -9,6 +9,7 @@
     "start": "NODE_ENV=production tsx server.ts",
     "preview": "NODE_ENV=production tsx server.ts",
     "lint": "tsc --noEmit",
+    "test": "tsx --test tests/*.test.ts",
     "mcp": "tsx mcp-server.ts",
     "android:sync": "vite build && npx cap sync",
     "android:build": "vite build && npx cap sync && cd android && ./gradlew assembleDebug"

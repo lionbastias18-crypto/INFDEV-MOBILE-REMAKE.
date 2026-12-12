@@ -45,6 +45,7 @@ import { CatEasterEggs, CatEasterEggType } from "./components/CatEasterEggs";
 import { CopitoMemorialModal } from "./components/CopitoMemorialModal";
 import { AddonsHubModal } from "./components/AddonsHubModal";
 import { DataRecoveryModal } from "./components/DataRecoveryModal";
+import { GoogleSearchModal } from "./components/GoogleSearchModal";
 import { VoxelSubmenuHeader, VoxelMenuTile } from "./components/VoxelUiShell";
 import { ADDONS_CATALOG } from "./services/addonsCatalog";
 import { computeActiveAddonEffects, resolveAddonDependencies } from "./services/addonsRuntime";
@@ -2532,6 +2533,7 @@ const App: React.FC = () => {
     result: null,
   });
   const [isAccountModalOpen, setIsAccountModalOpen] = useState(false);
+  const [isGoogleSearchOpen, setIsGoogleSearchOpen] = useState(false);
   const [chatModalTab, setChatModalTab] = useState<ConnectedChatTab>("global");
   const [globalChatMessages, setGlobalChatMessages] = useState<GlobalChatMessage[]>([]);
   const [selectedFriendshipId, setSelectedFriendshipId] = useState<string | null>(null);
@@ -11022,6 +11024,7 @@ const App: React.FC = () => {
     isChristmasHubOpen,
     isCandyShopOpen,
     isAccountModalOpen,
+    isGoogleSearchOpen,
     hasCurrentWorld: Boolean(currentWorld),
     gamepadSensitivity,
     gamepadInvertY,
@@ -11048,6 +11051,7 @@ const App: React.FC = () => {
     isChristmasHubOpen,
     isCandyShopOpen,
     isAccountModalOpen,
+    isGoogleSearchOpen,
     hasCurrentWorld: Boolean(currentWorld),
     gamepadSensitivity,
     gamepadInvertY,
@@ -11132,6 +11136,7 @@ const App: React.FC = () => {
 
     const closeTopModalOrBack = (): boolean => {
       const s = gamepadLiveRef.current;
+      if (s.isGoogleSearchOpen) { setIsGoogleSearchOpen(false); return true; }
       if (s.isAccountModalOpen) { setIsAccountModalOpen(false); return true; }
       if (s.isCandyShopOpen) { setIsCandyShopOpen(false); return true; }
       if (s.isChristmasHubOpen) { setIsChristmasHubOpen(false); return true; }
@@ -11179,6 +11184,7 @@ const App: React.FC = () => {
           s.isGameMenuOpen ||
           s.isInventoryOpen ||
           s.isChatOpen ||
+          s.isGoogleSearchOpen ||
           s.isAccountModalOpen ||
           s.isFurnaceOpen ||
           s.isChestOpen ||
@@ -18344,6 +18350,23 @@ const App: React.FC = () => {
                 onClick={() => {
                   resumeAudio();
                   playUiClickSound("tap");
+                  setIsGoogleSearchOpen(true);
+                }}
+                className="voxel-btn min-h-[44px] px-3 py-1.5 flex items-center gap-2 text-sky-200 hover:text-white"
+                title={lang === "es" ? "Buscar en Google" : "Google Search"}
+              >
+                <i className="fab fa-google text-emerald-400 text-xs shrink-0" />
+                <i className="fas fa-search text-sky-300 text-xs shrink-0" />
+                <span className="text-xs font-black uppercase tracking-wider">
+                  {lang === "es" ? "Google Búsqueda" : "Google Search"}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  resumeAudio();
+                  playUiClickSound("tap");
                   setShopCategory("indefs");
                   setIsShopOpen(true);
                 }}
@@ -22987,6 +23010,30 @@ const App: React.FC = () => {
                   </div>
                 </button>
 
+                {/* Google Búsqueda */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    resumeAudio();
+                    playUiClickSound("tap");
+                    setIsGoogleSearchOpen(true);
+                    setHudUtilityDrawerOpen(false);
+                  }}
+                  className="w-full min-h-[40px] px-3 py-1.5 rounded-xl border border-sky-500/45 bg-sky-950/50 hover:bg-sky-900/65 text-sky-100 text-left flex items-center gap-2.5 transition active:scale-95"
+                >
+                  <div className="w-7 h-7 rounded-lg bg-sky-900/70 flex items-center justify-center shrink-0 border border-sky-400/50">
+                    <i className="fab fa-google text-emerald-300 text-xs" />
+                  </div>
+                  <div className="flex flex-col min-w-0">
+                    <span className="text-[11px] font-black uppercase text-white truncate">
+                      {lang === "es" ? "Google Búsqueda" : "Google Search"}
+                    </span>
+                    <span className="text-[9px] text-sky-200/80 truncate">
+                      {lang === "es" ? "Buscar en la web" : "Search the web"}
+                    </span>
+                  </div>
+                </button>
+
                 {/* Configuración */}
                 <button
                   type="button"
@@ -25996,6 +26043,10 @@ const App: React.FC = () => {
           resumeAudio();
           setIsFriendsOpen(true);
         }}
+        onOpenGoogleSearch={() => {
+          resumeAudio();
+          setIsGoogleSearchOpen(true);
+        }}
       />
       <ConnectedChatModal
         isOpen={isChatOpen}
@@ -26030,6 +26081,15 @@ const App: React.FC = () => {
         onSendGeminiMessage={handleSendGeminiChatMessage}
         geminiAgentEnabled={geminiAgentConfig.enabled}
         onToggleGeminiAgent={() => setGeminiAgentConfig((prev) => ({ ...prev, enabled: !prev.enabled }))}
+        onOpenGoogleSearch={() => {
+          resumeAudio();
+          setIsGoogleSearchOpen(true);
+        }}
+      />
+      <GoogleSearchModal
+        isOpen={isGoogleSearchOpen}
+        onClose={() => setIsGoogleSearchOpen(false)}
+        lang={lang}
       />
       <AddonsHubModal
         isOpen={isAddonsHubOpen}

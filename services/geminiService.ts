@@ -330,3 +330,75 @@ export const sendGeminiChatMessage = async (
   }
 };
 
+export interface GoogleSearchSource {
+  title: string;
+  url: string;
+  snippet?: string;
+}
+
+export interface GoogleSearchResult {
+  ok: boolean;
+  status?: number;
+  model: string;
+  query: string;
+  answer?: string;
+  sources: GoogleSearchSource[];
+  searchQueries: string[];
+  error?: string;
+}
+
+export const searchWithGoogleGrounding = async (
+  query: string,
+  lang: "es" | "en" = "es"
+): Promise<GoogleSearchResult> => {
+  const clean = query.trim();
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 18000);
+  try {
+    const response = await authorizedFetch("/api/gemini/search", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: controller.signal,
+      body: JSON.stringify({ query: clean, lang }),
+    });
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok || !body?.ok) {
+      return {
+        ok: false,
+        status: response.status,
+        model: String(body?.model || "gemini-4-hydrogen"),
+        query: clean,
+        sources: [],
+        searchQueries: [],
+        error: String(body?.error || `Error HTTP ${response.status}`),
+      };
+    }
+    return {
+      ok: true,
+      status: response.status,
+      model: String(body?.model || "gemini-4-hydrogen"),
+      query: String(body?.query || clean),
+      answer: String(body?.answer || ""),
+      sources: Array.isArray(body?.sources) ? body.sources : [],
+      searchQueries: Array.isArray(body?.searchQueries) ? body.searchQueries : [],
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      model: "gemini-4-hydrogen",
+      query: clean,
+      sources: [],
+      searchQueries: [],
+      error:
+        err?.name === "AbortError"
+          ? lang === "en"
+            ? "Search timed out."
+            : "Tiempo de espera agotado al realizar la búsqueda."
+          : err instanceof Error
+            ? err.message
+            : String(err),
+    };
+  } finally {
+    clearTimeout(timeout);
+  }
+};

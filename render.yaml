@@ -21,10 +21,20 @@ services:
         sync: false
       - key: GAME_SESSION_SECRET
         generateValue: true
+      - key: MCP_OAUTH_SECRET
+        generateValue: true
       - key: MCP_PAIRING_CODE
         sync: false
       - key: MCP_ALLOWED_EMAIL
         sync: false
+      - key: GOOGLE_CSE_API_KEY
+        sync: false
+      - key: GOOGLE_CSE_CX
+        sync: false
+      - key: SERPER_API_KEY
+        sync: false
+      - key: MCP_HTTP_ALLOWLIST
+        value: ""
       - key: GEMINI_MAX_RPM
         value: "60"
       - key: GEMINI_REQUIRE_GOOGLE_AUTH

@@ -159,15 +159,23 @@ export function hasActiveBridgeClient(): boolean {
   return activeClient !== null && !activeClient.res.writableEnded && !activeClient.res.destroyed;
 }
 
-export function getBridgeTelemetry(): BridgeTelemetry {
+export function getBridgeTelemetry(): BridgeTelemetry & {
+  paired: boolean;
+  activeClients: number;
+  worldId: string | null;
+  protocol: string;
+} {
   const connected = hasActiveBridgeClient();
   const uptimeSec = Math.floor((Date.now() - bridgeStartTime) / 1000);
   const totalCompleted = totalCommandsSuccessful + totalCommandsFailed;
   const averageLatencyMs = totalCompleted > 0 ? Math.round(totalLatencySumMs / totalCompleted) : 0;
+  const world = connected && activeClient ? activeClient.worldMeta : null;
 
   return {
     uptimeSec,
     connected,
+    paired: connected,
+    activeClients: connected ? 1 : 0,
     clientId: connected && activeClient ? activeClient.clientId : null,
     connectedAt: connected && activeClient ? activeClient.connectedAt : null,
     commandsDispatched: totalCommandsDispatched,
@@ -177,7 +185,9 @@ export function getBridgeTelemetry(): BridgeTelemetry {
     averageLatencyMs,
     recentEvents: recentBridgeEvents.slice(0, 25),
     pendingCommandsCount: pendingCommands.size,
-    world: connected && activeClient ? activeClient.worldMeta : null,
+    world,
+    worldId: world?.worldId || null,
+    protocol: "mcp/2025-06-18",
   };
 }
 
@@ -203,6 +213,8 @@ export function updateBridgeWorldMeta(
 
 export function getBridgeStatus(): {
   connected: boolean;
+  paired: boolean;
+  activeClients: number;
   disconnected: boolean;
   sseStatus: "open" | "disconnected";
   clientId: string | null;
@@ -212,12 +224,15 @@ export function getBridgeStatus(): {
   lastSuccessfulCommandAt: number | null;
   worldLoaded: boolean;
   isPlaying: boolean;
+  worldId: string | null;
   world: BridgeWorldMetadata | null;
 } {
   const connected = hasActiveBridgeClient();
   const world = connected && activeClient ? activeClient.worldMeta : null;
   return {
     connected,
+    paired: connected,
+    activeClients: connected ? 1 : 0,
     disconnected: !connected,
     sseStatus: connected ? "open" : "disconnected",
     clientId: connected && activeClient ? activeClient.clientId : null,
@@ -227,6 +242,7 @@ export function getBridgeStatus(): {
     lastSuccessfulCommandAt,
     worldLoaded: Boolean(connected && world?.worldId),
     isPlaying: Boolean(connected && world?.isPlaying),
+    worldId: world?.worldId || null,
     world,
   };
 }

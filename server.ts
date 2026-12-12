@@ -2,7 +2,27 @@ import express from "express";
 import path from "path";
 import { fileURLToPath } from "url";
 import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
-import { handleMcpRequest, MCP_PROMPTS, MCP_RESOURCES, MCP_SERVER_INFO, MCP_TOOLS } from "./services/mcpCore";
+import {
+  getPublicMcpDiscoverySummary,
+  handleMcpJsonRpc,
+  MCP_PROTOCOL_SERVER_INFO,
+} from "./services/mcp/protocolServer";
+import {
+  getAuthorizationServerMetadata,
+  handleOAuthAuthorizeGet,
+  handleOAuthAuthorizePost,
+  handleOAuthRegister,
+  handleOAuthRevoke,
+  handleOAuthToken,
+  isSelfOAuthEnabled,
+} from "./services/mcp/oauthProvider";
+import { mcpSessions } from "./services/mcp/sessionManager";
+import { mcpRegistry } from "./services/mcp/toolRegistry";
+import { executeGoogleSearch } from "./services/mcp/externalIntegrations";
+import {
+  McpAuthContext,
+  SUPPORTED_MCP_PROTOCOL_VERSIONS,
+} from "./services/mcp/types";
 import {
   consumeBridgeSseTicket,
   createBridgePairingSession,
@@ -186,10 +206,18 @@ async function startServer() {
   });
 
   app.use(express.json({ limit: "1mb" }));
+  app.use(express.urlencoded({ extended: false, limit: "64kb" }));
 
   // Render health check endpoint (no secrets exposed)
   app.get("/healthz", (_req, res) => {
-    res.status(200).json({ ok: true, status: "healthy" });
+    const summary = getPublicMcpDiscoverySummary();
+    res.status(200).json({
+      ok: true,
+      status: "healthy",
+      uptimeSec: Math.round(process.uptime()),
+      toolsCount: summary.toolsCount,
+      oauthConfigured: Boolean(isAuth0Configured() || isSelfOAuthEnabled()),
+    });
   });
 
   // Public Glama domain verification endpoint (must stay public for Glama connector verification)
@@ -201,7 +229,7 @@ async function startServer() {
     });
   });
 
-  // --- OAuth 2.0 Protected Resource Metadata (RFC 9728 for Gemini & MCP clients) ---
+  // --- OAuth 2.0 Protected Resource & Authorization Server Metadata (RFC 9728 / RFC 8414) ---
   app.options("/.well-known/oauth-protected-resource", (_req, res) => {
     res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
@@ -216,6 +244,27 @@ async function startServer() {
     return res.json(getOAuthProtectedResourceMetadata(req));
   });
 
+  app.options("/.well-known/oauth-authorization-server", (_req, res) => {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, Accept");
+    return res.status(204).end();
+  });
+
+  app.get("/.well-known/oauth-authorization-server", (req, res) => {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    const domain = getAuth0Domain();
+    if (domain) {
+      return res.redirect(307, `https://${domain}/.well-known/oauth-authorization-server`);
+    }
+    if (!isSelfOAuthEnabled()) {
+      return res.status(404).json({ error: "OAuth authorization server not configured" });
+    }
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.setHeader("Cache-Control", "public, max-age=3600");
+    return res.json(getAuthorizationServerMetadata(req));
+  });
+
   app.options("/.well-known/openid-configuration", (_req, res) => {
     res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
@@ -223,65 +272,122 @@ async function startServer() {
     return res.status(204).end();
   });
 
-  app.get("/.well-known/openid-configuration", (_req, res) => {
+  app.get("/.well-known/openid-configuration", (req, res) => {
     res.setHeader("Access-Control-Allow-Origin", "*");
     const domain = getAuth0Domain();
     if (domain) {
       return res.redirect(307, `https://${domain}/.well-known/openid-configuration`);
     }
-    return res.status(404).json({ error: "Auth0 domain not configured" });
+    if (isSelfOAuthEnabled()) {
+      return res.json(getAuthorizationServerMetadata(req));
+    }
+    return res.status(404).json({ error: "OAuth domain not configured" });
   });
 
-  // --- Remote HTTP MCP Endpoint (Protected with Dual-Mode OAuth JWT & Bearer MCP_AUTH_TOKEN) ---
+  // --- Self-Hosted OAuth 2.0 + PKCE + Dynamic Client Registration (for ChatGPT Custom Connectors) ---
+  app.post("/oauth/register", handleOAuthRegister);
+  app.get("/oauth/authorize", handleOAuthAuthorizeGet);
+  app.post("/oauth/authorize", handleOAuthAuthorizePost);
+  app.post("/oauth/token", handleOAuthToken);
+  app.post("/oauth/revoke", handleOAuthRevoke);
+
+  // --- Remote Streamable HTTP & SSE MCP Endpoint ---
   app.options("/mcp", (req, res) => {
-    applyCorsHeadersIfAllowlisted(req, res, "GET, POST, OPTIONS", "Content-Type, Authorization, Mcp-Session-Id, Accept");
-    res.setHeader("Access-Control-Expose-Headers", "WWW-Authenticate, Mcp-Session-Id");
-    res.setHeader("Allow", "GET, POST, OPTIONS");
+    applyCorsHeadersIfAllowlisted(
+      req,
+      res,
+      "GET, POST, DELETE, OPTIONS",
+      "Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version, Accept, Last-Event-ID"
+    );
+    res.setHeader("Access-Control-Expose-Headers", "WWW-Authenticate, Mcp-Session-Id, MCP-Protocol-Version");
+    res.setHeader("Allow", "GET, POST, DELETE, OPTIONS");
     return res.status(204).end();
   });
 
   app.get("/mcp", async (req, res) => {
-    applyCorsHeadersIfAllowlisted(req, res, "GET, POST, OPTIONS", "Content-Type, Authorization, Mcp-Session-Id, Accept");
-    res.setHeader("Access-Control-Expose-Headers", "WWW-Authenticate, Mcp-Session-Id");
+    applyCorsHeadersIfAllowlisted(
+      req,
+      res,
+      "GET, POST, DELETE, OPTIONS",
+      "Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version, Accept, Last-Event-ID"
+    );
+    res.setHeader("Access-Control-Expose-Headers", "WWW-Authenticate, Mcp-Session-Id, MCP-Protocol-Version");
     if (!(await requireMcpAuth(req, res, { isPost: false }))) return;
 
+    const authCtx = (req as any).mcpAuthContext as McpAuthContext;
+    const requestedSessionId = typeof req.headers["mcp-session-id"] === "string"
+      ? req.headers["mcp-session-id"].trim()
+      : "";
     const accept = String(req.headers.accept || "");
+
     if (accept.includes("text/event-stream")) {
-      res.setHeader("Content-Type", "text/event-stream");
-      res.setHeader("Cache-Control", "no-cache, no-transform");
-      res.setHeader("Connection", "keep-alive");
-      res.setHeader("X-Accel-Buffering", "no");
-      res.write(`event: endpoint\ndata: /mcp\n\n`);
-      const keepAlive = setInterval(() => {
-        if (res.writableEnded || res.destroyed) return;
-        try {
-          res.write(`: keep-alive\n\n`);
-        } catch {}
-      }, 15000);
-      req.on("close", () => clearInterval(keepAlive));
+      let sid = requestedSessionId;
+      if (sid) {
+        const owned = mcpSessions.getOwnedSession(sid, authCtx);
+        if (owned.forbidden) {
+          return res.status(403).json({ ok: false, error: "Forbidden: MCP session belongs to another caller." });
+        }
+        if (!owned.session) {
+          return res.status(404).json({ ok: false, error: "MCP session not found or expired." });
+        }
+      } else {
+        const created = mcpSessions.createSession({
+          transport: "streamable-http",
+          auth: authCtx,
+        });
+        sid = created.sessionId;
+      }
+
+      const detach = mcpSessions.attachSseStream(sid, res, `/mcp`);
+      req.on("close", detach);
       return;
     }
 
+    const summary = getPublicMcpDiscoverySummary();
     const authInfo = isAuth0Configured()
       ? { type: "oauth2_bearer", provider: "auth0", domain: getAuth0Domain(), metadata: "/.well-known/oauth-protected-resource" }
-      : { type: "bearer_pre_shared" };
+      : isSelfOAuthEnabled()
+        ? { type: "oauth2_pkce_or_bearer", provider: "self_oauth", metadata: "/.well-known/oauth-protected-resource" }
+        : { type: "bearer_pre_shared" };
 
     return res.json({
-      protocol: "mcp",
+      ...summary,
       transport: "streamable-http",
-      serverInfo: MCP_SERVER_INFO,
+      serverInfo: MCP_PROTOCOL_SERVER_INFO,
       auth: authInfo,
-      tools: MCP_TOOLS.map((t) => t.name),
-      resources: MCP_RESOURCES.map((r) => r.uri),
-      prompts: MCP_PROMPTS.map((p) => p.name),
+      tools: mcpRegistry.listTools({ auth: authCtx }).map((t) => t.name),
+      resources: mcpRegistry.listResources().map((r) => r.uri),
+      resourceTemplates: mcpRegistry.listResourceTemplates().map((rt) => rt.uriTemplate),
+      prompts: mcpRegistry.listPrompts().map((p) => p.name),
     });
   });
 
   app.post("/mcp", async (req, res) => {
-    applyCorsHeadersIfAllowlisted(req, res, "GET, POST, OPTIONS", "Content-Type, Authorization, Mcp-Session-Id, Accept");
-    res.setHeader("Access-Control-Expose-Headers", "WWW-Authenticate, Mcp-Session-Id");
+    applyCorsHeadersIfAllowlisted(
+      req,
+      res,
+      "GET, POST, DELETE, OPTIONS",
+      "Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version, Accept, Last-Event-ID"
+    );
+    res.setHeader("Access-Control-Expose-Headers", "WWW-Authenticate, Mcp-Session-Id, MCP-Protocol-Version");
+
     const payload = req.body;
     if (!(await requireMcpAuth(req, res, { isPost: true, jsonRpcId: payload?.id ?? null }))) return;
+    const authCtx = (req as any).mcpAuthContext as McpAuthContext;
+
+    const protoHeader = typeof req.headers["mcp-protocol-version"] === "string"
+      ? req.headers["mcp-protocol-version"].trim()
+      : "";
+    if (protoHeader && !(SUPPORTED_MCP_PROTOCOL_VERSIONS as readonly string[]).includes(protoHeader)) {
+      return res.status(400).json({
+        jsonrpc: "2.0",
+        id: payload?.id ?? null,
+        error: {
+          code: -32600,
+          message: `Unsupported MCP-Protocol-Version "${protoHeader}". Supported: ${SUPPORTED_MCP_PROTOCOL_VERSIONS.join(", ")}`,
+        },
+      });
+    }
 
     if (!payload || typeof payload !== "object") {
       return res.status(400).json({
@@ -290,6 +396,35 @@ async function startServer() {
         error: { code: -32600, message: "Invalid JSON-RPC request body" },
       });
     }
+
+    const headerSessionId = typeof req.headers["mcp-session-id"] === "string"
+      ? req.headers["mcp-session-id"].trim()
+      : "";
+    const firstMethod = Array.isArray(payload) ? payload[0]?.method : payload.method;
+
+    let resolvedHeaderSessionProtocol = protoHeader || "";
+    if (headerSessionId && firstMethod !== "initialize") {
+      const owned = mcpSessions.getOwnedSession(headerSessionId, authCtx);
+      if (owned.forbidden) {
+        return res.status(403).json({
+          jsonrpc: "2.0",
+          id: payload?.id ?? null,
+          error: { code: -32001, message: "Forbidden: session belongs to a different authenticated subject" },
+        });
+      }
+      if (!owned.session) {
+        return res.status(404).json({
+          jsonrpc: "2.0",
+          id: payload?.id ?? null,
+          error: { code: -32001, message: "Session not found or expired" },
+        });
+      }
+      resolvedHeaderSessionProtocol = owned.session.protocolVersion;
+    }
+
+    const wantsEventStream = String(req.headers.accept || "").includes("text/event-stream") &&
+      !Array.isArray(payload) &&
+      payload?.method === "tools/call";
 
     try {
       if (Array.isArray(payload)) {
@@ -300,15 +435,62 @@ async function startServer() {
             error: { code: -32600, message: "Batch request must contain between 1 and 25 items" },
           });
         }
-        const responses = (await Promise.all(payload.map((item) => handleMcpRequest(item)))).filter(
-          (item): item is NonNullable<typeof item> => item !== null
-        );
+        let resolvedSid = headerSessionId || undefined;
+        let resolvedProto: string | undefined;
+        const responses = [];
+        for (const item of payload) {
+          const outcome = await handleMcpJsonRpc(item, {
+            sessionId: resolvedSid,
+            transport: "streamable-http",
+            auth: authCtx,
+          });
+          if (outcome.sessionId) resolvedSid = outcome.sessionId;
+          if (outcome.protocolVersion) resolvedProto = outcome.protocolVersion;
+          if (outcome.response) responses.push(outcome.response);
+        }
+        if (resolvedSid) res.setHeader("Mcp-Session-Id", resolvedSid);
+        if (resolvedProto) res.setHeader("MCP-Protocol-Version", resolvedProto);
         if (responses.length === 0) return res.status(202).end();
         return res.json(responses);
       }
-      const response = await handleMcpRequest(payload);
-      if (!response) return res.status(202).end();
-      return res.json(response);
+
+      if (wantsEventStream) {
+        res.setHeader("Content-Type", "text/event-stream");
+        res.setHeader("Cache-Control", "no-cache, no-transform");
+        res.setHeader("Connection", "keep-alive");
+        res.setHeader("X-Accel-Buffering", "no");
+        if (headerSessionId) res.setHeader("Mcp-Session-Id", headerSessionId);
+        if (resolvedHeaderSessionProtocol) res.setHeader("MCP-Protocol-Version", resolvedHeaderSessionProtocol);
+
+        const outcome = await handleMcpJsonRpc(payload, {
+          sessionId: headerSessionId || undefined,
+          transport: "streamable-http",
+          auth: authCtx,
+          onNotification: (notification) => {
+            if (!res.writableEnded && !res.destroyed) {
+              res.write(`event: message\ndata: ${JSON.stringify(notification)}\n\n`);
+            }
+          },
+        });
+        if (!res.headersSent) {
+          if (outcome.sessionId) res.setHeader("Mcp-Session-Id", outcome.sessionId);
+          if (outcome.protocolVersion) res.setHeader("MCP-Protocol-Version", outcome.protocolVersion);
+        }
+        if (outcome.response && !res.writableEnded) {
+          res.write(`event: message\ndata: ${JSON.stringify(outcome.response)}\n\n`);
+        }
+        return res.end();
+      }
+
+      const outcome = await handleMcpJsonRpc(payload, {
+        sessionId: headerSessionId || undefined,
+        transport: "streamable-http",
+        auth: authCtx,
+      });
+      if (outcome.sessionId) res.setHeader("Mcp-Session-Id", outcome.sessionId);
+      if (outcome.protocolVersion) res.setHeader("MCP-Protocol-Version", outcome.protocolVersion);
+      if (!outcome.response) return res.status(202).end();
+      return res.json(outcome.response);
     } catch (error) {
       const msg = error instanceof Error ? error.message : "Internal MCP error";
       return res.status(500).json({
@@ -317,6 +499,79 @@ async function startServer() {
         error: { code: -32603, message: msg },
       });
     }
+  });
+
+  app.delete("/mcp", async (req, res) => {
+    applyCorsHeadersIfAllowlisted(
+      req,
+      res,
+      "GET, POST, DELETE, OPTIONS",
+      "Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version, Accept"
+    );
+    if (!(await requireMcpAuth(req, res, { isPost: false }))) return;
+    const authCtx = (req as any).mcpAuthContext as McpAuthContext;
+    const sid = typeof req.headers["mcp-session-id"] === "string" ? req.headers["mcp-session-id"].trim() : "";
+    if (!sid) {
+      return res.status(400).json({ ok: false, error: "Mcp-Session-Id header is required for DELETE /mcp" });
+    }
+    const owned = mcpSessions.getOwnedSession(sid, authCtx);
+    if (owned.forbidden) {
+      return res.status(403).json({ ok: false, error: "Forbidden: session belongs to another caller" });
+    }
+    if (!owned.session) {
+      return res.status(404).json({ ok: false, error: "Session not found or already closed" });
+    }
+    mcpSessions.terminateSession(sid, "client_delete");
+    return res.status(204).end();
+  });
+
+  // --- Legacy HTTP+SSE Transport Compatibility Routes (/sse + /messages) ---
+  app.get("/sse", async (req, res) => {
+    applyCorsHeadersIfAllowlisted(req, res, "GET, OPTIONS", "Content-Type, Authorization, Accept");
+    if (!(await requireMcpAuth(req, res, { isPost: false }))) return;
+    const authCtx = (req as any).mcpAuthContext as McpAuthContext;
+    const session = mcpSessions.createSession({
+      transport: "sse",
+      auth: authCtx,
+    });
+    const detach = mcpSessions.attachSseStream(
+      session.sessionId,
+      res,
+      `/messages?sessionId=${encodeURIComponent(session.sessionId)}`
+    );
+    req.on("close", detach);
+  });
+
+  app.post("/messages", async (req, res) => {
+    applyCorsHeadersIfAllowlisted(req, res, "POST, OPTIONS", "Content-Type, Authorization");
+    const payload = req.body;
+    if (!(await requireMcpAuth(req, res, { isPost: true, jsonRpcId: payload?.id ?? null }))) return;
+    const authCtx = (req as any).mcpAuthContext as McpAuthContext;
+    const sid = typeof req.query.sessionId === "string"
+      ? req.query.sessionId.trim()
+      : typeof req.headers["mcp-session-id"] === "string"
+        ? req.headers["mcp-session-id"].trim()
+        : "";
+    if (!sid) {
+      return res.status(400).json({ ok: false, error: "Missing sessionId query parameter" });
+    }
+    const owned = mcpSessions.getOwnedSession(sid, authCtx);
+    if (owned.forbidden) {
+      return res.status(403).json({ ok: false, error: "Forbidden session" });
+    }
+    if (!owned.session) {
+      return res.status(404).json({ ok: false, error: "SSE session not found or expired" });
+    }
+
+    const outcome = await handleMcpJsonRpc(payload, {
+      sessionId: sid,
+      transport: "sse",
+      auth: authCtx,
+    });
+    if (outcome.response) {
+      mcpSessions.sendNotification(sid, outcome.response as any);
+    }
+    return res.status(202).json({ accepted: true });
   });
 
   // --- Ephemeral Game Session Minting (no server secrets shipped in browser JS) ---
@@ -514,7 +769,12 @@ async function startServer() {
     if (!isMcpOrLoopback && !hasGameSession) {
       return res.status(401).json({ ok: false, error: "Unauthorized" });
     }
-    return res.json(getBridgeTelemetry());
+    const summary = getPublicMcpDiscoverySummary();
+    return res.json({
+      ...getBridgeTelemetry(),
+      toolsCount: summary.toolsCount,
+      oauthConfigured: Boolean(isAuth0Configured() || isSelfOAuthEnabled()),
+    });
   });
 
   // Dynamic world metadata update without dropping the SSE connection
@@ -918,6 +1178,116 @@ async function startServer() {
         console.error("[/api/gemini/chat]", mapped.status, mapped.message);
       }
       return res.status(mapped.status).json({ error: mapped.message });
+    }
+  });
+
+  app.post("/api/gemini/search", async (req, res) => {
+    const allowed = await authorizeGeminiRequest(req, res, {
+      namespace: "gemini-search",
+      sessionMaxPerMin: 20,
+      ipMaxPerMin: 40,
+      consumeGlobalQuota: true,
+    });
+    if (!allowed) return;
+
+    const cleanQuery = String(req.body?.query || "").trim().slice(0, 300);
+    const lang = req.body?.lang === "en" ? "en" : "es";
+    if (cleanQuery.length < 2) {
+      return res.status(400).json({ ok: false, error: lang === "en" ? "Enter at least 2 characters to search." : "Escribe al menos 2 caracteres para buscar." });
+    }
+
+    const ai = createGeminiClient();
+    if (!ai) {
+      // Optional fallback if Google CSE / Serper keys are configured without GEMINI_API_KEY
+      const extRes = await executeGoogleSearch({
+        query: cleanQuery,
+        num: 6,
+        language: lang,
+      });
+      if (extRes.ok && extRes.data) {
+        const items = Array.isArray((extRes.data as any).results) ? (extRes.data as any).results : [];
+        return res.json({
+          ok: true,
+          model: String((extRes.data as any).provider || "google_search"),
+          query: cleanQuery,
+          answer: extRes.summaryText || `Resultados para "${cleanQuery}"`,
+          sources: items.map((item: any) => ({
+            title: String(item?.title || item?.url || "Resultado"),
+            url: String(item?.url || ""),
+            snippet: item?.snippet ? String(item.snippet) : undefined,
+          })).filter((s: any) => /^https?:\/\//i.test(s.url)),
+          searchQueries: [cleanQuery],
+        });
+      }
+      return res.status(503).json({
+        ok: false,
+        error:
+          lang === "en"
+            ? "Google Search requires GEMINI_API_KEY (or GOOGLE_CSE_API_KEY / SERPER_API_KEY) configured on the server."
+            : "Google Búsqueda requiere GEMINI_API_KEY (o GOOGLE_CSE_API_KEY / SERPER_API_KEY) configurada en el servidor (Settings > Secrets).",
+      });
+    }
+
+    try {
+      const responseLanguage = lang === "en" ? "English" : "Spanish";
+      const response = await ai.models.generateContent({
+        model: ACTIVE_GEMINI_FLASH_MODEL,
+        contents: cleanQuery,
+        config: {
+          systemInstruction:
+            `Provide a clear, accurate, concise answer in ${responseLanguage} grounded in Google Search results. ` +
+            `Do not invent URLs or facts; summarize key points clearly in 2-5 sentences or short bullets.`,
+          tools: [{ googleSearch: {} }],
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          maxOutputTokens: 650,
+        },
+      });
+
+      const answer = (response.text || "").trim();
+      const candidate: any = response.candidates?.[0];
+      const groundingMeta = candidate?.groundingMetadata;
+      const rawChunks = Array.isArray(groundingMeta?.groundingChunks)
+        ? groundingMeta.groundingChunks
+        : [];
+
+      const seenUrls = new Set<string>();
+      const sources: Array<{ title: string; url: string }> = [];
+      for (const chunk of rawChunks) {
+        const uri = typeof chunk?.web?.uri === "string" ? chunk.web.uri.trim() : "";
+        if (!uri || !/^https?:\/\//i.test(uri) || seenUrls.has(uri)) continue;
+        seenUrls.add(uri);
+        const title = typeof chunk?.web?.title === "string" && chunk.web.title.trim()
+          ? chunk.web.title.trim()
+          : uri;
+        sources.push({ title, url: uri });
+        if (sources.length >= 10) break;
+      }
+
+      const searchQueries = Array.isArray(groundingMeta?.webSearchQueries)
+        ? groundingMeta.webSearchQueries.filter((q: unknown): q is string => typeof q === "string" && q.trim().length > 0).slice(0, 6)
+        : [cleanQuery];
+
+      if (!answer && sources.length === 0) {
+        return res.status(502).json({
+          ok: false,
+          error: lang === "en" ? "No search results returned." : "No se obtuvieron resultados de búsqueda.",
+        });
+      }
+
+      return res.json({
+        ok: true,
+        model: ACTIVE_GEMINI_FLASH_MODEL,
+        query: cleanQuery,
+        answer: answer || (lang === "en" ? "Found related sources below." : "Se encontraron las siguientes fuentes relacionadas."),
+        sources,
+        searchQueries,
+      });
+    } catch (error) {
+      const mapped = classifyGeminiError(error);
+      if (mapped.status >= 500 && mapped.status !== 503) {
+        console.error("[/api/gemini/search]", mapped.status, mapped.message);
+      }
+      return res.status(mapped.status).json({ ok: false, error: mapped.message });
     }
   });
 

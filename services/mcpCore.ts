@@ -38,8 +38,9 @@ export interface JsonRpcResponse {
 }
 
 export const MCP_SERVER_INFO = {
-  name: "remix-alpha-mobile-mcp",
-  version: "2.7.0",
+  name: "infdev-mcp",
+  title: "INFDEV MCP Server",
+  version: "3.0.0",
 };
 
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-03-26", "2024-11-05"];
@@ -65,7 +66,7 @@ function readJsonSafe(relPath: string): Record<string, any> | null {
   }
 }
 
-function getAllBlocksCatalog() {
+export function getAllBlocksCatalog() {
   const entries: Array<{
     id: number;
     key: string;

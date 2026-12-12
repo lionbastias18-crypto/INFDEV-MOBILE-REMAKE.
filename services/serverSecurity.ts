@@ -3,6 +3,9 @@ import type { Request, Response } from "express";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
+import { mcpAudit } from "./mcp/auditAndConfirm";
+import { isSelfOAuthEnabled, verifySelfOAuthAccessToken } from "./mcp/oauthProvider";
+import type { McpAuthContext, ToolScope } from "./mcp/types";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -491,20 +494,95 @@ export async function verifyAuth0JwtToken(token: string): Promise<VerifiedAuth0U
 export function getOAuthProtectedResourceMetadata(req: Request): Record<string, any> {
   const domain = getAuth0Domain();
   const rawAudience = getAuth0Audience();
-  const proto = (req.headers["x-forwarded-proto"] as string) || req.protocol || "https";
-  const host = (req.headers["x-forwarded-host"] as string) || req.headers.host || "localhost:3000";
+  const proto = String((req.headers["x-forwarded-proto"] as string) || req.protocol || "https")
+    .split(",")[0]
+    .trim();
+  const host = String((req.headers["x-forwarded-host"] as string) || req.headers.host || "localhost:3000")
+    .split(",")[0]
+    .trim();
   const baseUrl = `${proto}://${host}`;
   const resourceUri = rawAudience || `${baseUrl}/mcp`;
+  const authServers = domain
+    ? [`https://${domain}/`]
+    : isSelfOAuthEnabled()
+      ? [baseUrl]
+      : [];
 
   return {
     resource: resourceUri,
-    authorization_servers: domain ? [`https://${domain}/`] : [],
-    scopes_supported: ["mcp:read", "mcp:write", "game:command"],
+    authorization_servers: authServers,
+    scopes_supported: ["mcp:read", "mcp:write", "mcp:external", "mcp:admin", "game:command"],
     bearer_methods_supported: ["header"],
     resource_documentation: `${baseUrl}/mcp`,
-    resource_name: "Remix Alpha Mobile MCP Server",
+    resource_name: "INFDEV MCP Server",
     supported_encodings: ["application/json", "text/event-stream"],
   };
+}
+
+const ALL_MCP_SCOPES: ToolScope[] = [
+  "mcp:read",
+  "mcp:write",
+  "mcp:external",
+  "mcp:admin",
+  "game:command",
+];
+
+function parseAuth0Scopes(scopeStr?: string): Set<ToolScope> {
+  if (!scopeStr || !scopeStr.trim()) {
+    return new Set<ToolScope>(["mcp:read", "mcp:write", "mcp:external", "game:command"]);
+  }
+  const allowed = new Set<ToolScope>();
+  for (const s of scopeStr.trim().split(/\s+/)) {
+    if ((ALL_MCP_SCOPES as string[]).includes(s)) {
+      allowed.add(s as ToolScope);
+    }
+  }
+  return allowed.size > 0 ? allowed : new Set<ToolScope>(["mcp:read"]);
+}
+
+export async function resolveMcpAuthContext(req: Request): Promise<McpAuthContext | null> {
+  const configuredToken = getMcpAuthToken();
+  const auth0Domain = getAuth0Domain();
+  const provided = extractBearerToken(req);
+
+  if (configuredToken && provided && timingSafeEqualStrings(provided, configuredToken)) {
+    return {
+      authenticated: true,
+      authMethod: "bearer_token",
+      subject: "token_owner",
+      scopes: new Set<ToolScope>(ALL_MCP_SCOPES),
+    };
+  }
+
+  if (auth0Domain && provided) {
+    const verifiedUser = await verifyAuth0JwtToken(provided);
+    if (verifiedUser) {
+      (req as any).auth0User = verifiedUser;
+      return {
+        authenticated: true,
+        authMethod: "auth0_jwt",
+        subject: verifiedUser.sub || verifiedUser.email || "auth0_user",
+        email: verifiedUser.email,
+        clientId: verifiedUser.clientId,
+        scopes: parseAuth0Scopes(verifiedUser.scope),
+      };
+    }
+  }
+
+  if (provided && isSelfOAuthEnabled()) {
+    const selfUser = verifySelfOAuthAccessToken(provided);
+    if (selfUser) {
+      return {
+        authenticated: true,
+        authMethod: "oauth_jwt",
+        subject: selfUser.sub,
+        clientId: selfUser.clientId,
+        scopes: selfUser.scopes,
+      };
+    }
+  }
+
+  return null;
 }
 
 export async function requireMcpAuth(
@@ -514,10 +592,11 @@ export async function requireMcpAuth(
 ): Promise<boolean> {
   const configuredToken = getMcpAuthToken();
   const auth0Domain = getAuth0Domain();
+  const pairingCode = getMcpPairingCode();
   const ip = getClientIp(req);
 
-  // If neither static token nor Auth0 domain is configured, server is not ready for MCP auth
-  if (!configuredToken && !auth0Domain) {
+  // If no auth mechanism is configured, fail closed
+  if (!configuredToken && !auth0Domain && !pairingCode) {
     if (options.isPost) {
       res.status(503).json({
         jsonrpc: "2.0",
@@ -536,35 +615,36 @@ export async function requireMcpAuth(
     return false;
   }
 
-  const provided = extractBearerToken(req);
-
-  // Vía 1: Pre-shared Static Token (Claude Desktop / CLI / Direct scripts)
-  if (configuredToken && provided && timingSafeEqualStrings(provided, configuredToken)) {
+  const authCtx = await resolveMcpAuthContext(req);
+  if (authCtx) {
+    (req as any).mcpAuthContext = authCtx;
     return true;
-  }
-
-  // Vía 2: Standard OAuth 2.0 / Auth0 JWT (Gemini & OAuth clients)
-  if (auth0Domain && provided) {
-    const verifiedUser = await verifyAuth0JwtToken(provided);
-    if (verifiedUser) {
-      (req as any).auth0User = verifiedUser;
-      return true;
-    }
   }
 
   // Failed authentication
   const rl = checkRateLimit("mcp-auth-fail", ip, 30, 60_000);
+  mcpAudit.recordAudit({
+    sessionId: String(req.headers["mcp-session-id"] || "unauthenticated"),
+    subject: ip,
+    authMethod: "none",
+    eventType: rl.allowed ? "auth_failed" : "rate_limited",
+    target: req.path,
+    ok: false,
+    detail: rl.allowed ? "Invalid or missing MCP Bearer credential" : "Auth failure rate limit exceeded",
+  });
+
   if (!rl.allowed) {
     res.setHeader("Retry-After", String(rl.retryAfterSec));
     res.status(429).json({ ok: false, error: "Too many failed authentication attempts." });
     return false;
   }
 
-  const authChallenge = auth0Domain
-    ? `Bearer realm="AlphaMobile-MCP", error="invalid_token", error_description="Valid Bearer token or Auth0 OAuth JWT required", resource_metadata="/.well-known/oauth-protected-resource"`
-    : `Bearer realm="AlphaMobile-MCP", error="invalid_token", error_description="Valid Bearer MCP_AUTH_TOKEN required"`;
+  const hasOAuth = Boolean(auth0Domain || isSelfOAuthEnabled());
+  const authChallenge = hasOAuth
+    ? `Bearer realm="INFDEV-MCP", error="invalid_token", error_description="Valid Bearer token or OAuth 2.0 JWT required", resource_metadata="/.well-known/oauth-protected-resource"`
+    : `Bearer realm="INFDEV-MCP", error="invalid_token", error_description="Valid Bearer MCP_AUTH_TOKEN required"`;
   res.setHeader("WWW-Authenticate", authChallenge);
-  res.setHeader("Access-Control-Expose-Headers", "WWW-Authenticate, Mcp-Session-Id");
+  res.setHeader("Access-Control-Expose-Headers", "WWW-Authenticate, Mcp-Session-Id, MCP-Protocol-Version");
 
   if (options.isPost) {
     res.status(401).json({
@@ -572,13 +652,13 @@ export async function requireMcpAuth(
       id: options.jsonRpcId ?? null,
       error: {
         code: -32001,
-        message: "Unauthorized: valid Bearer token or Auth0 OAuth JWT required.",
+        message: "Unauthorized: valid Bearer token or OAuth 2.0 JWT required.",
       },
     });
   } else {
     res.status(401).json({
       ok: false,
-      error: "Unauthorized: valid Bearer token or Auth0 OAuth JWT required.",
+      error: "Unauthorized: valid Bearer token or OAuth 2.0 JWT required.",
       resource_metadata: "/.well-known/oauth-protected-resource",
     });
   }
@@ -586,16 +666,9 @@ export async function requireMcpAuth(
 }
 
 export async function isAuthorizedInternalOrMcpCaller(req: Request): Promise<boolean> {
-  const configuredToken = getMcpAuthToken();
-  const provided = extractBearerToken(req);
-  if (configuredToken && provided && timingSafeEqualStrings(provided, configuredToken)) {
-    return true;
-  }
-  if (provided && getAuth0Domain()) {
-    const verified = await verifyAuth0JwtToken(provided);
-    if (verified) return true;
-  }
-  if (!configuredToken && !isProductionRuntime() && isDirectLoopbackRequest(req)) {
+  const ctx = await resolveMcpAuthContext(req);
+  if (ctx) return true;
+  if (!getMcpAuthToken() && !isProductionRuntime() && isDirectLoopbackRequest(req)) {
     return true;
   }
   return false;

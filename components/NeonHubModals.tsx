@@ -39,6 +39,7 @@ export interface AccountConnectionModalProps {
   onOpenChatTab: (tab: ConnectedChatTab) => void;
   onOpenSettings: () => void;
   onOpenFriends: () => void;
+  onOpenGoogleSearch?: () => void;
 }
 
 export const AccountConnectionModal: React.FC<AccountConnectionModalProps> = ({
@@ -68,6 +69,7 @@ export const AccountConnectionModal: React.FC<AccountConnectionModalProps> = ({
   onOpenChatTab,
   onOpenSettings,
   onOpenFriends,
+  onOpenGoogleSearch,
 }) => {
   if (!isOpen) return null;
   const isEs = lang === "es";
@@ -292,6 +294,20 @@ export const AccountConnectionModal: React.FC<AccountConnectionModalProps> = ({
                 <i className="fas fa-comments" />
                 <span>{isEs ? "Chat Gemini" : "Gemini Chat"}</span>
               </button>
+              {onOpenGoogleSearch && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    playUiClickSound("tap");
+                    onClose();
+                    onOpenGoogleSearch();
+                  }}
+                  className="min-h-[42px] py-2 px-3 rounded-xl bg-sky-700/35 hover:bg-sky-600/50 border border-sky-400/75 text-sky-100 font-bold text-xs uppercase tracking-wider flex items-center justify-center gap-1.5 transition active:scale-95 cursor-pointer"
+                >
+                  <i className="fab fa-google text-emerald-300" />
+                  <span>{isEs ? "Google Búsqueda" : "Google Search"}</span>
+                </button>
+              )}
               {activeWorldId && (
                 <button
                   type="button"
@@ -433,6 +449,7 @@ export interface ConnectedChatModalProps {
   onSendGeminiMessage: (text: string, alsoRelayToAgent: boolean) => Promise<void> | void;
   geminiAgentEnabled: boolean;
   onToggleGeminiAgent: () => void;
+  onOpenGoogleSearch?: () => void;
 }
 
 export const ConnectedChatModal: React.FC<ConnectedChatModalProps> = ({
@@ -465,6 +482,7 @@ export const ConnectedChatModal: React.FC<ConnectedChatModalProps> = ({
   onSendGeminiMessage,
   geminiAgentEnabled,
   onToggleGeminiAgent,
+  onOpenGoogleSearch,
 }) => {
   const [inputText, setInputText] = useState("");
   const [relayToAgent, setRelayToAgent] = useState(true);
@@ -730,6 +748,19 @@ export const ConnectedChatModal: React.FC<ConnectedChatModalProps> = ({
               )}
             </div>
             <div className="flex items-center gap-1.5">
+              {onOpenGoogleSearch && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    playUiClickSound("tap");
+                    onOpenGoogleSearch();
+                  }}
+                  className="px-2.5 py-1 rounded-lg text-[9.5px] font-black uppercase border bg-sky-700/35 hover:bg-sky-600/50 border-sky-400/70 text-sky-100 flex items-center gap-1.5 transition cursor-pointer"
+                >
+                  <i className="fab fa-google text-emerald-300" />
+                  <span>{isEs ? "Google Búsqueda" : "Google Search"}</span>
+                </button>
+              )}
               {inWorld && (
                 <button
                   type="button"
