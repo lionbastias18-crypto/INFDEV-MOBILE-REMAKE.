@@ -29,6 +29,7 @@ import androidx.webkit.WebViewFeature;
 import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.BridgeWebChromeClient;
 import com.getcapacitor.BridgeWebViewClient;
+import com.getcapacitor.PluginHandle;
 import java.util.Collections;
 
 public class MainActivity extends BridgeActivity {
@@ -38,6 +39,7 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        registerPlugin(InfdevWebViewerPlugin.class);
         super.onCreate(savedInstanceState);
 
         if (getWindow() != null) {
@@ -355,6 +357,17 @@ public class MainActivity extends BridgeActivity {
             );
         }
         applyImmersiveMode();
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (getBridge() != null) {
+            PluginHandle viewerHandle = getBridge().getPlugin("InfdevWebViewer");
+            if (viewerHandle != null && viewerHandle.getInstance() instanceof InfdevWebViewerPlugin) {
+                ((InfdevWebViewerPlugin) viewerHandle.getInstance()).handleTrimMemory(level);
+            }
+        }
     }
 
     @Override

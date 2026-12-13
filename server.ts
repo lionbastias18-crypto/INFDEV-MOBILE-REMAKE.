@@ -19,7 +19,6 @@ import {
 } from "./services/mcp/oauthProvider";
 import { mcpSessions } from "./services/mcp/sessionManager";
 import { mcpRegistry } from "./services/mcp/toolRegistry";
-import { executeGoogleSearch } from "./services/mcp/externalIntegrations";
 import {
   McpAuthContext,
   SUPPORTED_MCP_PROTOCOL_VERSIONS,
@@ -58,6 +57,7 @@ import {
   verifyFirebaseIdToken,
   verifyGameSessionToken,
 } from "./services/serverSecurity";
+import { fetchAndSanitizeWebPage, fetchAndValidateFavicon } from "./services/webViewerService";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1169,114 +1169,88 @@ async function startServer() {
     }
   });
 
-  app.post("/api/gemini/search", async (req, res) => {
-    const allowed = await authorizeGeminiRequest(req, res, {
-      namespace: "gemini-search",
-      sessionMaxPerMin: 20,
-      ipMaxPerMin: 40,
-      consumeGlobalQuota: true,
-    });
-    if (!allowed) return;
-
-    const cleanQuery = String(req.body?.query || "").trim().slice(0, 300);
-    const lang = req.body?.lang === "en" ? "en" : "es";
-    if (cleanQuery.length < 2) {
-      return res.status(400).json({ ok: false, error: lang === "en" ? "Enter at least 2 characters to search." : "Escribe al menos 2 caracteres para buscar." });
+  // --- SSRF-Hardened Sandboxed Web Viewer Route (for sites blocking cross-origin iframes) ---
+  app.post("/api/web-viewer", async (req, res) => {
+    const originCheck = verifyBrowserSameOrigin(req);
+    if (!originCheck.ok) {
+      return res.status(403).json({ ok: false, error: originCheck.reason || "Forbidden origin" });
     }
 
-    const ai = createGeminiClient();
-    if (!ai) {
-      // Optional fallback if Google CSE / Serper keys are configured without GEMINI_API_KEY
-      const extRes = await executeGoogleSearch({
-        query: cleanQuery,
-        num: 6,
-        language: lang,
-      });
-      if (extRes.ok && extRes.data) {
-        const items = Array.isArray((extRes.data as any).results) ? (extRes.data as any).results : [];
-        return res.json({
-          ok: true,
-          model: String((extRes.data as any).provider || "google_search"),
-          query: cleanQuery,
-          answer: extRes.summaryText || `Resultados para "${cleanQuery}"`,
-          sources: items.map((item: any) => ({
-            title: String(item?.title || item?.url || "Resultado"),
-            url: String(item?.url || ""),
-            snippet: item?.snippet ? String(item.snippet) : undefined,
-          })).filter((s: any) => /^https?:\/\//i.test(s.url)),
-          searchQueries: [cleanQuery],
-        });
-      }
-      return res.status(503).json({
+    const session = requireGameSession(req, res);
+    if (!session) return;
+
+    const ip = getClientIp(req);
+    const sessionRl = checkRateLimit("web-viewer:sess", session.sessionId, 30, 60_000);
+    if (!sessionRl.allowed) {
+      res.setHeader("Retry-After", String(sessionRl.retryAfterSec));
+      return res.status(429).json({
         ok: false,
-        error:
-          lang === "en"
-            ? "Google Search requires GEMINI_API_KEY (or GOOGLE_CSE_API_KEY / SERPER_API_KEY) configured on the server."
-            : "Google Búsqueda requiere GEMINI_API_KEY (o GOOGLE_CSE_API_KEY / SERPER_API_KEY) configurada en el servidor (Settings > Secrets).",
+        error: `Demasiadas páginas abiertas seguidas. Espera ${sessionRl.retryAfterSec}s.`,
       });
     }
 
-    try {
-      const responseLanguage = lang === "en" ? "English" : "Spanish";
-      const response = await ai.models.generateContent({
-        model: ACTIVE_GEMINI_FLASH_MODEL,
-        contents: cleanQuery,
-        config: {
-          systemInstruction:
-            `Provide a clear, accurate, concise answer in ${responseLanguage} grounded in Google Search results. ` +
-            `Do not invent URLs or facts; summarize key points clearly in 2-5 sentences or short bullets.`,
-          tools: [{ googleSearch: {} }],
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          maxOutputTokens: 650,
-        },
+    const ipRl = checkRateLimit("web-viewer:ip", ip, 60, 60_000);
+    if (!ipRl.allowed) {
+      res.setHeader("Retry-After", String(ipRl.retryAfterSec));
+      return res.status(429).json({
+        ok: false,
+        error: `Límite temporal por IP alcanzado. Espera ${ipRl.retryAfterSec}s.`,
       });
-
-      const answer = (response.text || "").trim();
-      const candidate: any = response.candidates?.[0];
-      const groundingMeta = candidate?.groundingMetadata;
-      const rawChunks = Array.isArray(groundingMeta?.groundingChunks)
-        ? groundingMeta.groundingChunks
-        : [];
-
-      const seenUrls = new Set<string>();
-      const sources: Array<{ title: string; url: string }> = [];
-      for (const chunk of rawChunks) {
-        const uri = typeof chunk?.web?.uri === "string" ? chunk.web.uri.trim() : "";
-        if (!uri || !/^https?:\/\//i.test(uri) || seenUrls.has(uri)) continue;
-        seenUrls.add(uri);
-        const title = typeof chunk?.web?.title === "string" && chunk.web.title.trim()
-          ? chunk.web.title.trim()
-          : uri;
-        sources.push({ title, url: uri });
-        if (sources.length >= 10) break;
-      }
-
-      const searchQueries = Array.isArray(groundingMeta?.webSearchQueries)
-        ? groundingMeta.webSearchQueries.filter((q: unknown): q is string => typeof q === "string" && q.trim().length > 0).slice(0, 6)
-        : [cleanQuery];
-
-      if (!answer && sources.length === 0) {
-        return res.status(502).json({
-          ok: false,
-          error: lang === "en" ? "No search results returned." : "No se obtuvieron resultados de búsqueda.",
-        });
-      }
-
-      return res.json({
-        ok: true,
-        model: ACTIVE_GEMINI_FLASH_MODEL,
-        query: cleanQuery,
-        answer: answer || (lang === "en" ? "Found related sources below." : "Se encontraron las siguientes fuentes relacionadas."),
-        sources,
-        searchQueries,
-      });
-    } catch (error) {
-      const mapped = classifyGeminiError(error);
-      if (mapped.status >= 500 && mapped.status !== 503) {
-        console.error("[/api/gemini/search]", mapped.status, mapped.message);
-      }
-      return res.status(mapped.status).json({ ok: false, error: mapped.message });
     }
+
+    const rawUrl = typeof req.body?.url === "string" ? req.body.url.trim() : "";
+    if (!rawUrl) {
+      return res.status(400).json({ ok: false, error: "Debes indicar una URL válida." });
+    }
+
+    const result = await fetchAndSanitizeWebPage(rawUrl);
+    if (!result.ok || "error" in result) {
+      return res.status("statusCode" in result ? result.statusCode : 502).json({
+        ok: false,
+        error: "error" in result ? result.error : "No se pudo cargar la página web.",
+        ...("finalUrl" in result && result.finalUrl ? { finalUrl: result.finalUrl } : {}),
+        ...("blockedBySiteProtection" in result && result.blockedBySiteProtection
+          ? { blockedBySiteProtection: true }
+          : {}),
+      });
+    }
+
+    return res.json(result);
+  });
+
+  app.post("/api/web-viewer/favicon", async (req, res) => {
+    const originCheck = verifyBrowserSameOrigin(req);
+    if (!originCheck.ok) {
+      return res.status(403).json({ ok: false, error: originCheck.reason || "Forbidden origin" });
+    }
+
+    const session = requireGameSession(req, res);
+    if (!session) return;
+
+    const ip = getClientIp(req);
+    const sessionRl = checkRateLimit("web-viewer-fav:sess", session.sessionId, 60, 60_000);
+    if (!sessionRl.allowed) {
+      return res.status(429).json({ ok: false, error: "Rate limit exceeded" });
+    }
+    const ipRl = checkRateLimit("web-viewer-fav:ip", ip, 120, 60_000);
+    if (!ipRl.allowed) {
+      return res.status(429).json({ ok: false, error: "Rate limit exceeded" });
+    }
+
+    const rawUrl = typeof req.body?.url === "string" ? req.body.url.trim() : "";
+    if (!rawUrl) {
+      return res.status(400).json({ ok: false, error: "Missing favicon URL." });
+    }
+
+    const favResult = await fetchAndValidateFavicon(rawUrl);
+    if (!favResult.ok || "error" in favResult) {
+      return res.status("statusCode" in favResult ? favResult.statusCode : 404).json({
+        ok: false,
+        error: "error" in favResult ? favResult.error : "Favicon unavailable",
+      });
+    }
+
+    return res.json(favResult);
   });
 
   if (process.env.NODE_ENV !== "production") {
