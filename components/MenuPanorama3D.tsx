@@ -1010,7 +1010,7 @@ export const MenuPanorama3D: React.FC<MenuPanorama3DProps> = ({
       heldKeys.clear();
     };
 
-    window.addEventListener("pointerdown", onPointerDown);
+    container.addEventListener("pointerdown", onPointerDown);
     window.addEventListener("pointermove", onPointerMove);
     window.addEventListener("pointerup", onPointerUpOrCancel);
     window.addEventListener("pointercancel", onPointerUpOrCancel);
@@ -1163,17 +1163,17 @@ export const MenuPanorama3D: React.FC<MenuPanorama3DProps> = ({
       cancelAnimationFrame(animationFrameId);
       resizeObserver?.disconnect();
       window.removeEventListener("resize", handleResize);
-      window.removeEventListener("pointerdown", onPointerDown);
+      container?.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("pointermove", onPointerMove);
       window.removeEventListener("pointerup", onPointerUpOrCancel);
       window.removeEventListener("pointercancel", onPointerUpOrCancel);
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("blur", onWindowBlur);
-      container.removeEventListener("touchstart", onTouchStart);
-      container.removeEventListener("touchmove", onTouchMove);
-      container.removeEventListener("touchend", onTouchEndOrCancel);
-      container.removeEventListener("touchcancel", onTouchEndOrCancel);
+      container?.removeEventListener("touchstart", onTouchStart);
+      container?.removeEventListener("touchmove", onTouchMove);
+      container?.removeEventListener("touchend", onTouchEndOrCancel);
+      container?.removeEventListener("touchcancel", onTouchEndOrCancel);
 
       try {
         renderer.forceContextLoss?.();

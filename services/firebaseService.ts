@@ -6,6 +6,10 @@ import {
   signInWithPopup,
   signInWithRedirect,
   getRedirectResult,
+  signInWithEmailAndPassword,
+  createUserWithEmailAndPassword,
+  sendPasswordResetEmail,
+  updateProfile,
   indexedDBLocalPersistence,
   browserLocalPersistence,
   inMemoryPersistence,
@@ -257,12 +261,14 @@ export function isNativeCapacitorAndroid(): boolean {
   );
 }
 
-export function formatGoogleAuthError(error: unknown, lang: string = "es"): string {
+export function formatAuthError(error: unknown, lang: string = "es"): string {
+  if (!error) return "";
   const err = error as any;
-  const code = String(err?.code || "");
-  const message = String(err?.message || "");
+  const code = String(err?.code || "").toLowerCase();
+  const message = String(err?.message || "").toLowerCase();
   const host = typeof window !== "undefined" ? window.location.hostname : "localhost";
 
+  // Domain & WebView specific errors
   if (code === "auth/unauthorized-domain") {
     return lang === "es"
       ? `Dominio "${host}" no autorizado en Firebase Console -> Authentication -> Configuración -> Dominios autorizados.`
@@ -270,53 +276,128 @@ export function formatGoogleAuthError(error: unknown, lang: string = "es"): stri
   }
   if (code === "auth/disallowed-useragent" || message.includes("disallowed_useragent")) {
     return lang === "es"
-      ? "Google bloqueó el acceso dentro del WebView integrado (403 disallowed_useragent). Usa 'Iniciar Sesión' local o juega como Invitado en el APK."
-      : "Google blocked sign-in inside the embedded WebView (403 disallowed_useragent). Use local Sign In or Guest mode in the APK.";
+      ? "Google bloqueó el acceso dentro del WebView integrado (403 disallowed_useragent). Usa inicio de sesión por correo o juega como Invitado en el APK."
+      : "Google blocked sign-in inside the embedded WebView (403 disallowed_useragent). Use email sign-in or Guest mode in the APK.";
   }
+
+  // Email / Password specific errors
+  if (code === "auth/invalid-email") {
+    return lang === "es"
+      ? "El formato del correo electrónico no es válido. Ejemplo: jugador@gmail.com"
+      : "The email address format is not valid. Example: player@gmail.com";
+  }
+  if (code === "auth/user-not-found") {
+    return lang === "es"
+      ? "No existe ninguna cuenta registrada con este correo. Puedes crear una en la pestaña 'Registrarse'."
+      : "No account found with this email. You can create one in the 'Register' tab.";
+  }
+  if (code === "auth/wrong-password") {
+    return lang === "es"
+      ? "Contraseña incorrecta. Verifica mayúsculas o utiliza 'Recuperar contraseña'."
+      : "Incorrect password. Check case sensitivity or use 'Reset Password'.";
+  }
+  if (code === "auth/invalid-credential" || code === "auth/invalid-login-credentials") {
+    return lang === "es"
+      ? "Credenciales incorrectas. Comprueba tu correo y contraseña o regístrate si no tienes cuenta."
+      : "Invalid login credentials. Please check your email and password or register.";
+  }
+  if (code === "auth/email-already-in-use") {
+    return lang === "es"
+      ? "Ya existe una cuenta con este correo. Inicia sesión o recupera tu contraseña."
+      : "An account already exists with this email. Please sign in or reset password.";
+  }
+  if (code === "auth/weak-password") {
+    return lang === "es"
+      ? "La contraseña es muy corta o débil. Debe tener al menos 6 caracteres."
+      : "The password is too weak. It must be at least 6 characters.";
+  }
+  if (code === "auth/user-disabled") {
+    return lang === "es"
+      ? "Esta cuenta de usuario ha sido inhabilitada."
+      : "This user account has been disabled.";
+  }
+  if (code === "auth/too-many-requests") {
+    return lang === "es"
+      ? "Demasiados intentos fallidos. Por seguridad, espera 2 minutos o restablece tu contraseña."
+      : "Too many unsuccessful login attempts. For security, wait 2 minutes or reset password.";
+  }
+
+  // Popup & Redirect errors
   if (code === "auth/missing-initial-state" || code === "auth/no-auth-event") {
     return lang === "es"
-      ? "El navegador bloqueó el almacenamiento de sesión durante la redirección de Google. Permite cookies de terceros o abre la app en Chrome/Safari."
-      : "Browser storage was blocked during Google redirect. Enable cookies or open the app in Chrome/Safari.";
+      ? "El navegador bloqueó el almacenamiento de sesión durante la redirección. Permite cookies o abre en Chrome/Safari."
+      : "Browser storage was blocked during redirect. Enable cookies or open in Chrome/Safari.";
   }
   if (code === "auth/popup-closed-by-user" || code === "auth/cancelled-popup-request") {
     return lang === "es"
-      ? "Inicio de sesión con Google cancelado."
-      : "Google Sign-In was cancelled.";
+      ? "Inicio de sesión con Google cancelado por el usuario."
+      : "Google Sign-In was cancelled by user.";
   }
   if (code === "auth/popup-blocked") {
     return lang === "es"
-      ? "El navegador bloqueó la ventana emergente de Google. Permite las ventanas emergentes para este sitio e inténtalo de nuevo."
-      : "The browser blocked the Google popup. Allow popups for this site and try again.";
+      ? "El navegador bloqueó la ventana emergente. Permite las ventanas emergentes para este sitio e inténtalo de nuevo."
+      : "The browser blocked the popup. Allow popups for this site and try again.";
   }
   if (code === "auth/operation-not-supported-in-this-environment") {
     return lang === "es"
-      ? "Este entorno o vista previa no soporta el inicio de sesión emergente aquí. Abre el juego en una pestaña normal de Chrome/Safari."
-      : "This browser environment blocks Google popup authentication here. Open the game in a normal Chrome/Safari tab.";
+      ? "Este entorno bloquea ventanas emergentes. Utiliza inicio de sesión con correo y contraseña o juega como invitado."
+      : "This environment blocks popups. Use email/password sign-in or play as guest.";
+  }
+  if (code === "auth/timeout") {
+    return lang === "es"
+      ? "El servidor de autenticación tardó demasiado en responder. Revisa tu conexión a internet e inténtalo de nuevo."
+      : "Authentication timed out. Check your internet connection and try again.";
   }
   if (code === "auth/network-request-failed") {
     return lang === "es"
-      ? "Sin conexión a internet o fallo de red al conectar con Google."
-      : "Network error while connecting to Google. Check your internet connection.";
+      ? "Sin conexión a internet o fallo de red al conectar con Firebase. Revisa tu red."
+      : "Network error while connecting to Firebase. Check your internet connection.";
   }
   if (code === "auth/operation-not-allowed") {
     return lang === "es"
-      ? "El proveedor Google no está habilitado en Firebase Authentication."
-      : "Google sign-in provider is not enabled in Firebase Authentication.";
+      ? "Este método de inicio de sesión no está habilitado en Firebase Authentication."
+      : "This sign-in method is not enabled in Firebase Authentication.";
   }
   if (code === "auth/account-exists-with-different-credential") {
     return lang === "es"
       ? "Ya existe una cuenta con ese correo usando otro método de inicio."
       : "An account already exists with this email using a different sign-in method.";
   }
-  const detail = code || (message ? message.slice(0, 90) : "");
+
+  const detail = err?.code || (err?.message ? String(err.message).slice(0, 90) : "");
   return lang === "es"
-    ? `Error al iniciar sesión con Google${detail ? ` (${detail})` : ""}`
-    : `Google Sign-In error${detail ? ` (${detail})` : ""}`;
+    ? `Error de autenticación${detail ? ` (${detail})` : ""}`
+    : `Authentication error${detail ? ` (${detail})` : ""}`;
+}
+
+export const formatGoogleAuthError = formatAuthError;
+
+// Safe promise timeout watchdog so login/register never hangs indefinitely
+export function withAuthTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number = 22000,
+  timeoutCode: string = "auth/timeout"
+): Promise<T> {
+  let timer: any = null;
+  const timeoutPromise = new Promise<T>((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error(timeoutCode);
+      (err as any).code = timeoutCode;
+      reject(err);
+    }, timeoutMs);
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+export function getCurrentFirebaseUser(): User | null {
+  return auth.currentUser;
 }
 
 export async function checkGoogleRedirectResult(): Promise<User | null> {
   try {
-    const result = await getRedirectResult(auth);
+    const result = await withAuthTimeout(getRedirectResult(auth), 12000);
     return result?.user ?? null;
   } catch (error: any) {
     console.error("Google redirect result error:", error);
@@ -324,13 +405,13 @@ export async function checkGoogleRedirectResult(): Promise<User | null> {
   }
 }
 
-// Public API Auth
+// Public API Auth: Google Sign-In
 export async function loginWithGoogle(): Promise<User | null> {
   lastAndroidOAuthErrorCode = null;
   const nativeAndroid = isNativeCapacitorAndroid();
 
   try {
-    const result = await signInWithPopup(auth, googleProvider);
+    const result = await withAuthTimeout(signInWithPopup(auth, googleProvider), 25000);
     return result.user;
   } catch (error: any) {
     if (lastAndroidOAuthErrorCode) {
@@ -352,7 +433,75 @@ export async function loginWithGoogle(): Promise<User | null> {
   }
 }
 
-export async function logoutGoogle(): Promise<void> {
+// Public API Auth: Email + Password Sign-In
+export async function loginWithEmail(email: string, password: string): Promise<User> {
+  const cleanEmail = email.trim();
+  if (!cleanEmail) {
+    const err = new Error("auth/invalid-email");
+    (err as any).code = "auth/invalid-email";
+    throw err;
+  }
+  if (!password) {
+    const err = new Error("auth/wrong-password");
+    (err as any).code = "auth/wrong-password";
+    throw err;
+  }
+  const cred = await withAuthTimeout(
+    signInWithEmailAndPassword(auth, cleanEmail, password),
+    22000
+  );
+  return cred.user;
+}
+
+// Public API Auth: Email + Password Registration
+export async function registerWithEmail(
+  email: string,
+  password: string,
+  displayName?: string
+): Promise<User> {
+  const cleanEmail = email.trim();
+  if (!cleanEmail) {
+    const err = new Error("auth/invalid-email");
+    (err as any).code = "auth/invalid-email";
+    throw err;
+  }
+  if (!password || password.length < 6) {
+    const err = new Error("auth/weak-password");
+    (err as any).code = "auth/weak-password";
+    throw err;
+  }
+  const cleanDisplay = (displayName || "").trim();
+  const cred = await withAuthTimeout(
+    createUserWithEmailAndPassword(auth, cleanEmail, password),
+    25000
+  );
+  const user = cred.user;
+  if (cleanDisplay) {
+    try {
+      await updateProfile(user, { displayName: cleanDisplay });
+    } catch (e) {
+      console.warn("Could not set displayName on registered user:", e);
+    }
+  }
+  return user;
+}
+
+// Public API Auth: Password Recovery Email
+export async function sendPasswordReset(email: string): Promise<void> {
+  const cleanEmail = email.trim();
+  if (!cleanEmail) {
+    const err = new Error("auth/invalid-email");
+    (err as any).code = "auth/invalid-email";
+    throw err;
+  }
+  await withAuthTimeout(
+    sendPasswordResetEmail(auth, cleanEmail),
+    20000
+  );
+}
+
+// Public API Auth: Sign Out
+export async function logoutFirebase(): Promise<void> {
   try {
     await signOut(auth);
   } catch (error: any) {
@@ -360,6 +509,8 @@ export async function logoutGoogle(): Promise<void> {
     throw error;
   }
 }
+
+export const logoutGoogle = logoutFirebase;
 
 // Firestore Worlds API
 export async function saveWorldToFirestore(world: World): Promise<void> {

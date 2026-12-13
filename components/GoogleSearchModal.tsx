@@ -231,6 +231,7 @@ export const GoogleSearchModal: React.FC<GoogleSearchModalProps> = ({
   const [diagnosticCaptureEnabled, setDiagnosticCaptureEnabled] = useState(true);
   const [diagSeverityFilter, setDiagSeverityFilter] = useState<"all" | "critical" | "error" | "warn">("all");
   const [diagCategoryFilter, setDiagCategoryFilter] = useState<"all" | "js" | "network" | "dom">("all");
+  const [diagSearchQuery, setDiagSearchQuery] = useState("");
   const [copyFeedback, setCopyFeedback] = useState<string | null>(null);
 
   const [viewport, setViewport] = useState<ViewerViewportMetrics>(() =>
@@ -2108,6 +2109,18 @@ export const GoogleSearchModal: React.FC<GoogleSearchModalProps> = ({
                   if (diagCategoryFilter === "dom") {
                     return ["dom", "event", "compatibility"].includes(d.category);
                   }
+                  if (diagSearchQuery.trim()) {
+                    const q = diagSearchQuery.trim().toLowerCase();
+                    const matched =
+                      d.message.toLowerCase().includes(q) ||
+                      (d.sourceFile && d.sourceFile.toLowerCase().includes(q)) ||
+                      (d.errorType && d.errorType.toLowerCase().includes(q)) ||
+                      d.category.toLowerCase().includes(q) ||
+                      (d.engineMode && d.engineMode.toLowerCase().includes(q)) ||
+                      (d.domain && d.domain.toLowerCase().includes(q)) ||
+                      (d.stack && d.stack.toLowerCase().includes(q));
+                    if (!matched) return false;
+                  }
                   return true;
                 });
 
@@ -2311,10 +2324,66 @@ export const GoogleSearchModal: React.FC<GoogleSearchModalProps> = ({
                       <i className="fas fa-file-lines text-[10px]" />
                       <span>{isEs ? "Copiar informe completo" : "Copy full report"}</span>
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const content = formatFullDiagnosticReport(runtimeState.diagnostics, {
+                          url: displayUrl || activeWebUrl,
+                          domain: activeDomain,
+                          engineMode,
+                          engineSelectionReason,
+                          esVersion: runtimeState.esVersion,
+                          scriptsCount: runtimeState.scriptsCount,
+                          formsCount: runtimeState.formsCount,
+                          favicon: currentFavicon,
+                          captureEnabled: diagnosticCaptureEnabled,
+                          unavailableApis: runtimeState.unavailableApis,
+                          initState: runtimeState.initState,
+                        });
+                        const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
+                        const blobUrl = URL.createObjectURL(blob);
+                        const a = document.createElement("a");
+                        const domainName = (activeDomain || "web").replace(/[^a-zA-Z0-9_-]/g, "_");
+                        a.href = blobUrl;
+                        a.download = `infdev-diagnostico-${domainName}-${Date.now()}.txt`;
+                        document.body.appendChild(a);
+                        a.click();
+                        document.body.removeChild(a);
+                        setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+                        setCopyFeedback(isEs ? "¡Informe exportado!" : "Report exported!");
+                        setTimeout(() => setCopyFeedback(null), 2500);
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-emerald-700/40 hover:bg-emerald-700/60 border border-emerald-400/50 text-[10.5px] font-bold text-emerald-100 flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <i className="fas fa-file-arrow-down text-[10px]" />
+                      <span>{isEs ? "Descargar informe (.txt)" : "Export report (.txt)"}</span>
+                    </button>
                     {copyFeedback && (
                       <span className="text-[10.5px] font-mono text-emerald-300 bg-emerald-950/60 border border-emerald-400/40 px-2 py-0.5 rounded-lg">
                         ✓ {copyFeedback}
                       </span>
+                    )}
+                  </div>
+
+                  {/* Search Query Input Bar */}
+                  <div className="relative flex items-center w-full">
+                    <i className="fas fa-magnifying-glass text-zinc-500 text-[10px] absolute left-2.5 pointer-events-none" />
+                    <input
+                      type="text"
+                      placeholder={isEs ? "Buscar en errores (mensaje, archivo, código, tipo)..." : "Search diagnostics (message, file, code, type)..."}
+                      value={diagSearchQuery}
+                      onChange={(e) => setDiagSearchQuery(e.target.value)}
+                      className="w-full bg-black/60 border border-white/10 rounded-lg pl-7 pr-7 py-1 text-[10.5px] font-mono text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-sky-400"
+                    />
+                    {diagSearchQuery && (
+                      <button
+                        type="button"
+                        onClick={() => setDiagSearchQuery("")}
+                        className="absolute right-2 text-zinc-400 hover:text-white bg-transparent border-0 p-0.5 cursor-pointer text-[10px]"
+                        aria-label="Limpiar búsqueda"
+                      >
+                        <i className="fas fa-times" />
+                      </button>
                     )}
                   </div>
 

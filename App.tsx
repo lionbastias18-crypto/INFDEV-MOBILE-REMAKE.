@@ -207,8 +207,12 @@ import {
   auth,
   db,
   loginWithGoogle,
+  loginWithEmail,
+  registerWithEmail,
+  sendPasswordReset,
   checkGoogleRedirectResult,
   formatGoogleAuthError,
+  formatAuthError,
   logoutGoogle,
   saveWorldToFirestore,
   loadWorldsFromFirestore,
@@ -4077,12 +4081,19 @@ const App: React.FC = () => {
     gameState.gameMode = currentWorld?.gameMode || "survival";
   }, [currentWorld?.gameMode]);
 
-  // Login Form Inputs
+  // Login Form Inputs & Authentication State
+  const [authMode, setAuthMode] = useState<"login" | "register" | "forgot" | "local">("login");
+  const [emailInput, setEmailInput] = useState("");
+  const [passwordInput, setPasswordInput] = useState("");
+  const [confirmPasswordInput, setConfirmPasswordInput] = useState("");
+  const [showPasswordInput, setShowPasswordInput] = useState(false);
   const [usernameInput, setUsernameInput] = useState("");
   const [pinInput, setPinInput] = useState("");
   const [showPinInput, setShowPinInput] = useState(false);
   const [loginError, setLoginError] = useState("");
+  const [authSuccessMessage, setAuthSuccessMessage] = useState("");
   const [isGoogleLoginLoading, setIsGoogleLoginLoading] = useState(false);
+  const [isAuthSubmitting, setIsAuthSubmitting] = useState(false);
 
   // World Creator inputs
   const [worldNameInput, setWorldNameInput] = useState("");
@@ -6772,53 +6783,69 @@ const App: React.FC = () => {
     let mounted = true;
     checkGoogleRedirectResult().catch((err) => {
       if (!mounted) return;
-      setLoginError(formatGoogleAuthError(err, lang));
+      setLoginError(formatAuthError(err, lang));
     });
 
     const handleAndroidOAuthError = (ev: Event) => {
       if (!mounted) return;
       const code = (ev as CustomEvent<{ code?: string }>)?.detail?.code || "auth/disallowed-useragent";
       setIsGoogleLoginLoading(false);
-      setLoginError(formatGoogleAuthError({ code }, lang));
+      setIsAuthSubmitting(false);
+      setLoginError(formatAuthError({ code }, lang));
     };
     window.addEventListener("android-oauth-error", handleAndroidOAuthError);
 
-    const unsubscribe = auth.onAuthStateChanged(async (user) => {
+    const unsubscribe = auth.onAuthStateChanged((user) => {
       if (!mounted) return;
       if (user) {
         setGoogleUser(user);
         setLoginError("");
+        setAuthSuccessMessage("");
         setIsGoogleLoginLoading(false);
-        setCurrentUser(user.displayName || user.email || "Usuario de Google");
+        setIsAuthSubmitting(false);
+        const resolvedName = user.displayName || user.email?.split("@")[0] || "Jugador";
+        setCurrentUser(resolvedName);
         setActiveSession(user.uid);
-        try {
-          const [dbWorlds, idbWorlds] = await Promise.all([
-            loadWorldsFromFirestore(user.uid),
-            idbLoadWorlds(),
-          ]);
-          const localWorlds = mergeWorldsSafe(loadWorlds(), idbWorlds);
-          const mergedList = mergeWorldsSafe(localWorlds, dbWorlds);
-          setWorlds(mergedList);
-          saveWorlds(mergedList);
 
-          // Sync any local-only or dirty worlds back to Firestore safely without deleting anything
-          if (!isFirestoreWritePaused()) {
-            const dbIds = new Set(dbWorlds.map((dw) => dw.id));
-            for (const lw of mergedList) {
-              const belongsToUser =
-                (lw.creator || "").toLowerCase() === user.uid.toLowerCase() ||
-                lw.dirtyLocal;
-              if (belongsToUser && (!dbIds.has(lw.id) || lw.dirtyLocal)) {
-                saveWorldToFirestore({ ...lw, creator: user.uid, dirtyLocal: false }).catch(() => {});
+        // Transition immediately so user never suffers infinite loading spinner
+        setAppState((prev) => (prev === "login-prompt" || prev === "login" ? "menu" : prev));
+
+        // Background asynchronous cloud world synchronization (resilient to offline / quota)
+        (async () => {
+          try {
+            const [dbWorlds, idbWorlds] = await Promise.all([
+              loadWorldsFromFirestore(user.uid).catch((err) => {
+                console.warn("Background Firestore worlds sync deferred:", err);
+                return [];
+              }),
+              idbLoadWorlds().catch(() => []),
+            ]);
+            if (!mounted) return;
+            const localWorlds = mergeWorldsSafe(loadWorlds(), idbWorlds);
+            const mergedList = mergeWorldsSafe(localWorlds, dbWorlds);
+            setWorlds(mergedList);
+            saveWorlds(mergedList);
+
+            // Sync any local-only or dirty worlds back to Firestore safely without deleting anything
+            if (!isFirestoreWritePaused()) {
+              const dbIds = new Set(dbWorlds.map((dw) => dw.id));
+              for (const lw of mergedList) {
+                const belongsToUser =
+                  (lw.creator || "").toLowerCase() === user.uid.toLowerCase() ||
+                  lw.dirtyLocal;
+                if (belongsToUser && (!dbIds.has(lw.id) || lw.dirtyLocal)) {
+                  saveWorldToFirestore({ ...lw, creator: user.uid, dirtyLocal: false }).catch(() => {});
+                }
               }
             }
+          } catch (e) {
+            console.error("Non-blocking background world sync error:", e);
           }
-        } catch (e) {
-          console.error("Error loading worlds from firestore:", e);
-        }
-        setAppState((prev) => (prev === "login-prompt" || prev === "login" ? "menu" : prev));
+        })();
       } else {
         setGoogleUser(null);
+        setIsGoogleLoginLoading(false);
+        setIsAuthSubmitting(false);
       }
     });
     return () => {
@@ -6826,7 +6853,7 @@ const App: React.FC = () => {
       window.removeEventListener("android-oauth-error", handleAndroidOAuthError);
       unsubscribe();
     };
-  }, []);
+  }, [lang]);
 
   // Activity logging helper (skips cleanly if Firestore daily write quota is exhausted)
   const logUserActivity = useCallback(async (actionText: string) => {
@@ -8674,11 +8701,12 @@ const App: React.FC = () => {
     try {
       resumeAudio();
       setLoginError("");
+      setAuthSuccessMessage("");
       setIsGoogleLoginLoading(true);
       await loginWithGoogle();
     } catch (e) {
-      console.error(e);
-      setLoginError(formatGoogleAuthError(e, lang));
+      console.error("Google sign-in error:", e);
+      setLoginError(formatAuthError(e, lang));
     } finally {
       setIsGoogleLoginLoading(false);
     }
@@ -8879,17 +8907,120 @@ const App: React.FC = () => {
 
   const handleChooseSignIn = () => {
     resumeAudio();
+    setAuthMode("login");
+    setEmailInput("");
+    setPasswordInput("");
+    setConfirmPasswordInput("");
     setUsernameInput("");
     setPinInput("");
     setShowPinInput(false);
+    setShowPasswordInput(false);
     setLoginError("");
+    setAuthSuccessMessage("");
+    setIsAuthSubmitting(false);
+    setIsGoogleLoginLoading(false);
     setAppState("login");
+  };
+
+  const handleEmailLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    resumeAudio();
+    setLoginError("");
+    setAuthSuccessMessage("");
+    const cleanEmail = emailInput.trim();
+    const cleanPass = passwordInput;
+    if (!cleanEmail) {
+      setLoginError(lang === "es" ? "Por favor ingresa tu correo electrónico." : "Please enter your email.");
+      return;
+    }
+    if (!cleanPass) {
+      setLoginError(lang === "es" ? "Por favor ingresa tu contraseña." : "Please enter your password.");
+      return;
+    }
+    try {
+      setIsAuthSubmitting(true);
+      const user = await loginWithEmail(cleanEmail, cleanPass);
+      const resolved = user.displayName || user.email?.split("@")[0] || cleanEmail;
+      setCurrentUser(resolved);
+      setActiveSession(user.uid);
+      setAppState("menu");
+    } catch (err: any) {
+      console.error("Email login error:", err);
+      setLoginError(formatAuthError(err, lang));
+    } finally {
+      setIsAuthSubmitting(false);
+    }
+  };
+
+  const handleEmailRegister = async (e: React.FormEvent) => {
+    e.preventDefault();
+    resumeAudio();
+    setLoginError("");
+    setAuthSuccessMessage("");
+    const cleanEmail = emailInput.trim();
+    const cleanUser = usernameInput.trim();
+    const cleanPass = passwordInput;
+    const cleanConfirm = confirmPasswordInput;
+
+    if (!cleanEmail) {
+      setLoginError(lang === "es" ? "Por favor ingresa tu correo electrónico." : "Please enter your email.");
+      return;
+    }
+    if (!cleanPass || cleanPass.length < 6) {
+      setLoginError(lang === "es" ? "La contraseña debe tener al menos 6 caracteres." : "Password must be at least 6 characters.");
+      return;
+    }
+    if (cleanPass !== cleanConfirm) {
+      setLoginError(lang === "es" ? "Las contraseñas no coinciden." : "Passwords do not match.");
+      return;
+    }
+    try {
+      setIsAuthSubmitting(true);
+      const user = await registerWithEmail(cleanEmail, cleanPass, cleanUser || undefined);
+      const resolved = cleanUser || user.displayName || user.email?.split("@")[0] || "Jugador";
+      setCurrentUser(resolved);
+      setActiveSession(user.uid);
+      setAppState("menu");
+    } catch (err: any) {
+      console.error("Email register error:", err);
+      setLoginError(formatAuthError(err, lang));
+    } finally {
+      setIsAuthSubmitting(false);
+    }
+  };
+
+  const handleForgotPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    resumeAudio();
+    setLoginError("");
+    setAuthSuccessMessage("");
+    const cleanEmail = emailInput.trim();
+    if (!cleanEmail) {
+      setLoginError(lang === "es" ? "Ingresa tu correo para recibir el enlace de recuperación." : "Enter your email to receive the reset link.");
+      return;
+    }
+    try {
+      setIsAuthSubmitting(true);
+      await sendPasswordReset(cleanEmail);
+      setAuthSuccessMessage(
+        lang === "es"
+          ? `¡Enlace enviado a ${cleanEmail}! Revisa tu bandeja de entrada o carpeta de spam.`
+          : `Reset link sent to ${cleanEmail}! Check your inbox or spam folder.`
+      );
+    } catch (err: any) {
+      console.error("Password reset error:", err);
+      setLoginError(formatAuthError(err, lang));
+    } finally {
+      setIsAuthSubmitting(false);
+    }
   };
 
   const handleLogout = async () => {
     resumeAudio();
     setLoginError("");
+    setAuthSuccessMessage("");
     setIsGoogleLoginLoading(false);
+    setIsAuthSubmitting(false);
     if (googleUser) {
       try {
         await logoutGoogle();
@@ -8897,6 +9028,7 @@ const App: React.FC = () => {
         console.error("Error signing out:", e);
       }
     }
+    setGoogleUser(null);
     setCurrentUser(null);
     setActiveSession(null);
     setCurrentWorld(null);
@@ -11843,7 +11975,7 @@ const App: React.FC = () => {
 
   if (appState === "login") {
     return (
-      <div className="w-full h-full bg-slate-900 flex flex-col items-center justify-start sm:justify-center safe-area-inset p-4 sm:p-6 relative overflow-y-auto select-none">
+      <div className="w-full h-full bg-slate-900 flex flex-col items-center justify-start sm:justify-center safe-area-inset p-3 sm:p-6 relative overflow-y-auto select-none">
         {/* 3D Rotating Voxel Panorama */}
         <MenuPanorama3D 
           showLogo={false} 
@@ -11855,137 +11987,490 @@ const App: React.FC = () => {
 
         <div
           onPointerDown={(e) => e.stopPropagation()}
-          className={`z-10 bg-zinc-950/94 p-5 sm:p-7 rounded-3xl border border-white/20 shadow-2xl flex flex-col items-center max-w-[min(24rem,calc(100vw-1rem))] w-full my-auto transition-all duration-300 ${isCinemaMode ? "opacity-0 pointer-events-none scale-95" : "opacity-100 scale-100"}`}
+          className={`z-10 bg-zinc-950/96 p-4 sm:p-7 rounded-3xl border border-white/20 shadow-2xl flex flex-col items-center max-w-[min(26rem,calc(100vw-1rem))] w-full my-auto transition-all duration-300 ${isCinemaMode ? "opacity-0 pointer-events-none scale-95" : "opacity-100 scale-100"}`}
         >
           <img
             src="./assets/adventure-alpha-emblem.png"
             alt="Adventure Alpha Mobile"
-            className="w-16 h-16 sm:w-20 sm:h-20 object-contain mb-2 drop-shadow-lg"
+            className="w-14 h-14 sm:w-18 sm:h-18 object-contain mb-1.5 drop-shadow-lg"
             onError={(e) => { (e.currentTarget as HTMLImageElement).src = "./assets/aistudio/1796650386533_cb2a41c0.jpg"; }}
           />
-          <h2 className="text-white text-2xl sm:text-3xl font-bold minecraft-font uppercase tracking-tighter mb-3 text-center drop-shadow-lg">
-            {t.option_sign_in}
+          <h2 className="text-white text-xl sm:text-2xl font-bold minecraft-font uppercase tracking-tighter mb-2 text-center drop-shadow-lg">
+            {authMode === "login"
+              ? (lang === "es" ? "Iniciar Sesión" : "Sign In")
+              : authMode === "register"
+                ? (lang === "es" ? "Crear Cuenta" : "Create Account")
+                : authMode === "forgot"
+                  ? (lang === "es" ? "Recuperar Contraseña" : "Reset Password")
+                  : (lang === "es" ? "Perfil Local / PIN" : "Local Profile / PIN")}
           </h2>
 
-          <button
-            type="button"
-            disabled={isGoogleLoginLoading}
-            onClick={handleGoogleLogin}
-            className="w-full bg-gradient-to-b from-white via-zinc-100 to-zinc-200 hover:brightness-105 text-zinc-900 font-bold py-3.5 rounded-xl text-xs uppercase tracking-wider border-b-4 border-zinc-400 transition-all active:scale-95 text-center flex items-center justify-center gap-2 mb-4 shadow-lg cursor-pointer disabled:opacity-65 disabled:cursor-wait"
-          >
-            <i className={isGoogleLoginLoading ? "fas fa-spinner fa-spin text-zinc-700 text-sm" : "fab fa-google text-emerald-600 text-sm"} />
-            <span>{isGoogleLoginLoading ? (lang === "es" ? "Conectando..." : "Connecting...") : t.login_google}</span>
-          </button>
-
-          <div className="w-full flex items-center gap-2 mb-3">
-            <div className="h-px bg-white/10 flex-1" />
-            <span className="text-[10px] text-zinc-500 uppercase font-mono font-bold">o / or</span>
-            <div className="h-px bg-white/10 flex-1" />
+          {/* Mode Tabs */}
+          <div className="w-full grid grid-cols-4 gap-1 p-1 bg-black/60 rounded-xl mb-3 border border-white/10 text-[10px] font-mono font-bold">
+            <button
+              type="button"
+              onClick={() => {
+                setAuthMode("login");
+                setLoginError("");
+                setAuthSuccessMessage("");
+              }}
+              className={`py-1.5 rounded-lg transition-all text-center cursor-pointer ${
+                authMode === "login"
+                  ? "bg-emerald-600 text-white shadow"
+                  : "text-zinc-400 hover:text-white hover:bg-white/5"
+              }`}
+            >
+              {lang === "es" ? "Entrar" : "Login"}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setAuthMode("register");
+                setLoginError("");
+                setAuthSuccessMessage("");
+              }}
+              className={`py-1.5 rounded-lg transition-all text-center cursor-pointer ${
+                authMode === "register"
+                  ? "bg-emerald-600 text-white shadow"
+                  : "text-zinc-400 hover:text-white hover:bg-white/5"
+              }`}
+            >
+              {lang === "es" ? "Registro" : "Register"}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setAuthMode("forgot");
+                setLoginError("");
+                setAuthSuccessMessage("");
+              }}
+              className={`py-1.5 rounded-lg transition-all text-center cursor-pointer ${
+                authMode === "forgot"
+                  ? "bg-emerald-600 text-white shadow"
+                  : "text-zinc-400 hover:text-white hover:bg-white/5"
+              }`}
+            >
+              {lang === "es" ? "Recuperar" : "Forgot"}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setAuthMode("local");
+                setLoginError("");
+                setAuthSuccessMessage("");
+              }}
+              className={`py-1.5 rounded-lg transition-all text-center cursor-pointer ${
+                authMode === "local"
+                  ? "bg-emerald-600 text-white shadow"
+                  : "text-zinc-400 hover:text-white hover:bg-white/5"
+              }`}
+            >
+              {lang === "es" ? "Local" : "Local"}
+            </button>
           </div>
 
-          {profiles.length > 0 && (
-            <div className="w-full mb-3">
-              <div className="text-[9px] text-zinc-400 uppercase font-mono font-bold mb-1.5">
-                {lang === "es" ? "Perfiles guardados:" : "Saved profiles:"}
+          {/* Google Sign In Quick Button (always accessible on top except in forgot mode) */}
+          {authMode !== "forgot" && (
+            <>
+              <button
+                type="button"
+                disabled={isGoogleLoginLoading || isAuthSubmitting}
+                onClick={handleGoogleLogin}
+                className="w-full bg-gradient-to-b from-white via-zinc-100 to-zinc-200 hover:brightness-105 text-zinc-900 font-bold py-2.5 sm:py-3 rounded-xl text-xs uppercase tracking-wider border-b-4 border-zinc-400 transition-all active:scale-95 text-center flex items-center justify-center gap-2 mb-3 shadow-lg cursor-pointer disabled:opacity-65 disabled:cursor-wait"
+              >
+                <i className={isGoogleLoginLoading ? "fas fa-spinner fa-spin text-zinc-700 text-sm" : "fab fa-google text-emerald-600 text-sm"} />
+                <span>{isGoogleLoginLoading ? (lang === "es" ? "Conectando..." : "Connecting...") : t.login_google}</span>
+              </button>
+
+              <div className="w-full flex items-center gap-2 mb-2.5">
+                <div className="h-px bg-white/10 flex-1" />
+                <span className="text-[10px] text-zinc-500 uppercase font-mono font-bold">
+                  {lang === "es" ? "o con correo Firebase" : "or with Firebase account"}
+                </span>
+                <div className="h-px bg-white/10 flex-1" />
               </div>
-              <div className="flex flex-wrap gap-1.5">
-                {profiles.slice(0, 6).map((prof) => (
-                  <button
-                    key={prof.username}
-                    type="button"
-                    onClick={() => {
-                      setUsernameInput(prof.username);
-                      setLoginError("");
-                      if (!prof.pin) {
-                        setCurrentUser(prof.username);
-                        setActiveSession(prof.username);
-                        setAppState("menu");
-                      }
-                    }}
-                    className={`px-2.5 py-1 rounded-lg text-[11px] font-mono font-bold border transition cursor-pointer ${
-                      usernameInput.trim().toLowerCase() === prof.username.toLowerCase()
-                        ? "bg-emerald-500/25 border-emerald-400 text-emerald-200"
-                        : "bg-zinc-900 border-white/15 text-zinc-300 hover:border-emerald-400/50"
-                    }`}
-                  >
-                    <i className={`fas ${prof.pin ? "fa-lock" : "fa-user"} text-[9px] mr-1 opacity-70`} />
-                    {prof.username}
-                  </button>
-                ))}
-              </div>
+            </>
+          )}
+
+          {/* Feedback Banners */}
+          {loginError && (
+            <div className="w-full mb-3 bg-red-950/90 border border-red-400/50 text-red-200 px-3 py-2 rounded-xl text-xs font-mono font-bold flex items-start justify-between gap-2 shadow-lg">
+              <span className="leading-snug">
+                <i className="fas fa-circle-exclamation mr-1.5 text-red-400" />
+                {loginError}
+              </span>
+              <button
+                type="button"
+                onClick={() => setLoginError("")}
+                className="text-red-300 hover:text-white shrink-0 bg-transparent border-0 p-0.5 cursor-pointer"
+              >
+                <i className="fas fa-times" />
+              </button>
             </div>
           )}
 
-          <form onSubmit={handleLoginOrRegister} className="flex flex-col w-full gap-3.5">
-            <div className="flex flex-col gap-1.5">
-              <label className="text-emerald-400 text-[10px] font-bold uppercase tracking-wider">
-                {t.username}
-              </label>
-              <input
-                type="text"
-                autoComplete="username"
-                placeholder={t.username}
-                value={usernameInput}
-                onChange={(e) => {
-                  setUsernameInput(e.target.value);
-                  if (loginError) setLoginError("");
-                }}
-                className="w-full bg-zinc-900 border border-white/10 rounded-xl py-3 px-4 text-white text-sm focus:outline-none focus:border-emerald-400 font-bold select-text"
-              />
+          {authSuccessMessage && (
+            <div className="w-full mb-3 bg-emerald-950/90 border border-emerald-400/50 text-emerald-200 px-3 py-2 rounded-xl text-xs font-mono font-bold flex items-start justify-between gap-2 shadow-lg">
+              <span className="leading-snug">
+                <i className="fas fa-check-circle mr-1.5 text-emerald-400" />
+                {authSuccessMessage}
+              </span>
+              <button
+                type="button"
+                onClick={() => setAuthSuccessMessage("")}
+                className="text-emerald-300 hover:text-white shrink-0 bg-transparent border-0 p-0.5 cursor-pointer"
+              >
+                <i className="fas fa-times" />
+              </button>
             </div>
+          )}
 
-            <div className="flex flex-col gap-1.5">
-              <label className="text-emerald-400 text-[10px] font-bold uppercase tracking-wider">
-                {t.pin} <span className="text-[8px] text-zinc-500 font-normal">({t.optional})</span>
-              </label>
-              <div className="relative flex items-center">
+          {/* Tab 1: EMAIL / PASSWORD LOGIN */}
+          {authMode === "login" && (
+            <form onSubmit={handleEmailLogin} className="flex flex-col w-full gap-2.5">
+              <div className="flex flex-col gap-1">
+                <label className="text-emerald-400 text-[10px] font-bold uppercase tracking-wider">
+                  {lang === "es" ? "Correo Electrónico" : "Email Address"}
+                </label>
                 <input
-                  type={showPinInput ? "text" : "password"}
-                  autoComplete="current-password"
-                  placeholder="1234"
-                  value={pinInput}
+                  type="email"
+                  autoComplete="email"
+                  required
+                  placeholder="tu@correo.com"
+                  value={emailInput}
                   onChange={(e) => {
-                    setPinInput(e.target.value);
+                    setEmailInput(e.target.value);
                     if (loginError) setLoginError("");
                   }}
-                  className="w-full bg-zinc-900 border border-white/10 rounded-xl py-3 pl-4 pr-11 text-white text-sm focus:outline-none focus:border-emerald-400 tracking-widest font-bold select-text"
+                  className="w-full bg-zinc-900 border border-white/10 rounded-xl py-2.5 px-3.5 text-white text-xs sm:text-sm focus:outline-none focus:border-emerald-400 font-sans select-text"
                 />
-                <button
-                  type="button"
-                  onClick={() => setShowPinInput((v) => !v)}
-                  className="absolute right-3 text-zinc-400 hover:text-white bg-transparent border-0 p-1 cursor-pointer"
-                  aria-label={showPinInput ? "Ocultar PIN" : "Mostrar PIN"}
-                >
-                  <i className={`fas ${showPinInput ? "fa-eye-slash" : "fa-eye"} text-xs`} />
-                </button>
               </div>
-            </div>
 
-            {loginError && (
-              <div className="bg-red-950/90 border border-red-400/50 text-red-200 px-3 py-2 rounded-xl text-xs font-mono font-bold text-center">
-                <i className="fas fa-circle-exclamation mr-1 text-red-400" />
-                {loginError}
+              <div className="flex flex-col gap-1">
+                <div className="flex items-center justify-between">
+                  <label className="text-emerald-400 text-[10px] font-bold uppercase tracking-wider">
+                    {lang === "es" ? "Contraseña" : "Password"}
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuthMode("forgot");
+                      setLoginError("");
+                      setAuthSuccessMessage("");
+                    }}
+                    className="text-[9.5px] text-zinc-400 hover:text-emerald-300 bg-transparent border-0 p-0 cursor-pointer"
+                  >
+                    {lang === "es" ? "¿Olvidaste la contraseña?" : "Forgot password?"}
+                  </button>
+                </div>
+                <div className="relative flex items-center">
+                  <input
+                    type={showPasswordInput ? "text" : "password"}
+                    autoComplete="current-password"
+                    required
+                    placeholder="••••••••"
+                    value={passwordInput}
+                    onChange={(e) => {
+                      setPasswordInput(e.target.value);
+                      if (loginError) setLoginError("");
+                    }}
+                    className="w-full bg-zinc-900 border border-white/10 rounded-xl py-2.5 pl-3.5 pr-10 text-white text-xs sm:text-sm focus:outline-none focus:border-emerald-400 select-text"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPasswordInput((v) => !v)}
+                    className="absolute right-3 text-zinc-400 hover:text-white bg-transparent border-0 p-1 cursor-pointer"
+                    aria-label={showPasswordInput ? "Ocultar contraseña" : "Ver contraseña"}
+                  >
+                    <i className={`fas ${showPasswordInput ? "fa-eye-slash" : "fa-eye"} text-xs`} />
+                  </button>
+                </div>
               </div>
-            )}
 
+              <button
+                type="submit"
+                disabled={isAuthSubmitting || isGoogleLoginLoading}
+                className="bg-emerald-500 hover:bg-emerald-400 disabled:opacity-60 disabled:cursor-wait text-white font-bold py-3 rounded-xl text-center uppercase tracking-wider transition-all active:scale-95 shadow-lg shadow-emerald-500/20 mt-1 text-xs cursor-pointer flex items-center justify-center gap-2"
+              >
+                {isAuthSubmitting ? (
+                  <>
+                    <i className="fas fa-spinner fa-spin text-sm" />
+                    <span>{lang === "es" ? "Iniciando sesión..." : "Signing in..."}</span>
+                  </>
+                ) : (
+                  <>
+                    <i className="fas fa-right-to-bracket text-xs" />
+                    <span>{lang === "es" ? "Iniciar Sesión" : "Sign In"}</span>
+                  </>
+                )}
+              </button>
+            </form>
+          )}
+
+          {/* Tab 2: EMAIL / PASSWORD REGISTER */}
+          {authMode === "register" && (
+            <form onSubmit={handleEmailRegister} className="flex flex-col w-full gap-2.5">
+              <div className="flex flex-col gap-1">
+                <label className="text-emerald-400 text-[10px] font-bold uppercase tracking-wider">
+                  {lang === "es" ? "Nombre de Jugador" : "Player Name"}
+                </label>
+                <input
+                  type="text"
+                  autoComplete="username"
+                  required
+                  placeholder="Steve"
+                  value={usernameInput}
+                  onChange={(e) => {
+                    setUsernameInput(e.target.value);
+                    if (loginError) setLoginError("");
+                  }}
+                  className="w-full bg-zinc-900 border border-white/10 rounded-xl py-2.5 px-3.5 text-white text-xs sm:text-sm focus:outline-none focus:border-emerald-400 font-sans select-text"
+                />
+              </div>
+
+              <div className="flex flex-col gap-1">
+                <label className="text-emerald-400 text-[10px] font-bold uppercase tracking-wider">
+                  {lang === "es" ? "Correo Electrónico" : "Email Address"}
+                </label>
+                <input
+                  type="email"
+                  autoComplete="email"
+                  required
+                  placeholder="tu@correo.com"
+                  value={emailInput}
+                  onChange={(e) => {
+                    setEmailInput(e.target.value);
+                    if (loginError) setLoginError("");
+                  }}
+                  className="w-full bg-zinc-900 border border-white/10 rounded-xl py-2.5 px-3.5 text-white text-xs sm:text-sm focus:outline-none focus:border-emerald-400 font-sans select-text"
+                />
+              </div>
+
+              <div className="flex flex-col gap-1">
+                <label className="text-emerald-400 text-[10px] font-bold uppercase tracking-wider">
+                  {lang === "es" ? "Contraseña (mínimo 6 caracteres)" : "Password (min 6 chars)"}
+                </label>
+                <div className="relative flex items-center">
+                  <input
+                    type={showPasswordInput ? "text" : "password"}
+                    autoComplete="new-password"
+                    required
+                    minLength={6}
+                    placeholder="••••••••"
+                    value={passwordInput}
+                    onChange={(e) => {
+                      setPasswordInput(e.target.value);
+                      if (loginError) setLoginError("");
+                    }}
+                    className="w-full bg-zinc-900 border border-white/10 rounded-xl py-2.5 pl-3.5 pr-10 text-white text-xs sm:text-sm focus:outline-none focus:border-emerald-400 select-text"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPasswordInput((v) => !v)}
+                    className="absolute right-3 text-zinc-400 hover:text-white bg-transparent border-0 p-1 cursor-pointer"
+                  >
+                    <i className={`fas ${showPasswordInput ? "fa-eye-slash" : "fa-eye"} text-xs`} />
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-1">
+                <label className="text-emerald-400 text-[10px] font-bold uppercase tracking-wider">
+                  {lang === "es" ? "Confirmar Contraseña" : "Confirm Password"}
+                </label>
+                <input
+                  type={showPasswordInput ? "text" : "password"}
+                  autoComplete="new-password"
+                  required
+                  minLength={6}
+                  placeholder="••••••••"
+                  value={confirmPasswordInput}
+                  onChange={(e) => {
+                    setConfirmPasswordInput(e.target.value);
+                    if (loginError) setLoginError("");
+                  }}
+                  className="w-full bg-zinc-900 border border-white/10 rounded-xl py-2.5 px-3.5 text-white text-xs sm:text-sm focus:outline-none focus:border-emerald-400 select-text"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={isAuthSubmitting || isGoogleLoginLoading}
+                className="bg-emerald-500 hover:bg-emerald-400 disabled:opacity-60 disabled:cursor-wait text-white font-bold py-3 rounded-xl text-center uppercase tracking-wider transition-all active:scale-95 shadow-lg shadow-emerald-500/20 mt-1 text-xs cursor-pointer flex items-center justify-center gap-2"
+              >
+                {isAuthSubmitting ? (
+                  <>
+                    <i className="fas fa-spinner fa-spin text-sm" />
+                    <span>{lang === "es" ? "Creando cuenta..." : "Creating account..."}</span>
+                  </>
+                ) : (
+                  <>
+                    <i className="fas fa-user-plus text-xs" />
+                    <span>{lang === "es" ? "Crear Cuenta" : "Create Account"}</span>
+                  </>
+                )}
+              </button>
+            </form>
+          )}
+
+          {/* Tab 3: FORGOT PASSWORD */}
+          {authMode === "forgot" && (
+            <form onSubmit={handleForgotPassword} className="flex flex-col w-full gap-2.5">
+              <p className="text-zinc-300 text-xs leading-relaxed">
+                {lang === "es"
+                  ? "Ingresa tu correo electrónico registrado y te enviaremos un enlace oficial de Firebase para restablecer tu contraseña."
+                  : "Enter your registered email and we'll send you an official Firebase link to reset your password."}
+              </p>
+
+              <div className="flex flex-col gap-1">
+                <label className="text-emerald-400 text-[10px] font-bold uppercase tracking-wider">
+                  {lang === "es" ? "Correo Electrónico" : "Email Address"}
+                </label>
+                <input
+                  type="email"
+                  autoComplete="email"
+                  required
+                  placeholder="tu@correo.com"
+                  value={emailInput}
+                  onChange={(e) => {
+                    setEmailInput(e.target.value);
+                    if (loginError) setLoginError("");
+                  }}
+                  className="w-full bg-zinc-900 border border-white/10 rounded-xl py-2.5 px-3.5 text-white text-xs sm:text-sm focus:outline-none focus:border-emerald-400 font-sans select-text"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={isAuthSubmitting}
+                className="bg-amber-600 hover:bg-amber-500 disabled:opacity-60 text-white font-bold py-3 rounded-xl text-center uppercase tracking-wider transition-all active:scale-95 shadow-lg mt-1 text-xs cursor-pointer flex items-center justify-center gap-2"
+              >
+                {isAuthSubmitting ? (
+                  <>
+                    <i className="fas fa-spinner fa-spin text-sm" />
+                    <span>{lang === "es" ? "Enviando enlace..." : "Sending link..."}</span>
+                  </>
+                ) : (
+                  <>
+                    <i className="fas fa-paper-plane text-xs" />
+                    <span>{lang === "es" ? "Enviar Enlace de Recuperación" : "Send Reset Link"}</span>
+                  </>
+                )}
+              </button>
+            </form>
+          )}
+
+          {/* Tab 4: LOCAL PROFILE / PIN */}
+          {authMode === "local" && (
+            <form onSubmit={handleLoginOrRegister} className="flex flex-col w-full gap-2.5">
+              {profiles.length > 0 && (
+                <div className="w-full mb-1">
+                  <div className="text-[9px] text-zinc-400 uppercase font-mono font-bold mb-1">
+                    {lang === "es" ? "Perfiles guardados:" : "Saved profiles:"}
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {profiles.slice(0, 6).map((prof) => (
+                      <button
+                        key={prof.username}
+                        type="button"
+                        onClick={() => {
+                          setUsernameInput(prof.username);
+                          setLoginError("");
+                          if (!prof.pin) {
+                            setCurrentUser(prof.username);
+                            setActiveSession(prof.username);
+                            setAppState("menu");
+                          }
+                        }}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-mono font-bold border transition cursor-pointer ${
+                          usernameInput.trim().toLowerCase() === prof.username.toLowerCase()
+                            ? "bg-emerald-500/25 border-emerald-400 text-emerald-200"
+                            : "bg-zinc-900 border-white/15 text-zinc-300 hover:border-emerald-400/50"
+                        }`}
+                      >
+                        <i className={`fas ${prof.pin ? "fa-lock" : "fa-user"} text-[9px] mr-1 opacity-70`} />
+                        {prof.username}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="flex flex-col gap-1">
+                <label className="text-emerald-400 text-[10px] font-bold uppercase tracking-wider">
+                  {t.username}
+                </label>
+                <input
+                  type="text"
+                  autoComplete="username"
+                  placeholder={t.username}
+                  value={usernameInput}
+                  onChange={(e) => {
+                    setUsernameInput(e.target.value);
+                    if (loginError) setLoginError("");
+                  }}
+                  className="w-full bg-zinc-900 border border-white/10 rounded-xl py-2.5 px-3.5 text-white text-xs sm:text-sm focus:outline-none focus:border-emerald-400 font-bold select-text"
+                />
+              </div>
+
+              <div className="flex flex-col gap-1">
+                <label className="text-emerald-400 text-[10px] font-bold uppercase tracking-wider">
+                  {t.pin} <span className="text-[8px] text-zinc-500 font-normal">({t.optional})</span>
+                </label>
+                <div className="relative flex items-center">
+                  <input
+                    type={showPinInput ? "text" : "password"}
+                    autoComplete="current-password"
+                    placeholder="1234"
+                    value={pinInput}
+                    onChange={(e) => {
+                      setPinInput(e.target.value);
+                      if (loginError) setLoginError("");
+                    }}
+                    className="w-full bg-zinc-900 border border-white/10 rounded-xl py-2.5 pl-3.5 pr-10 text-white text-xs sm:text-sm focus:outline-none focus:border-emerald-400 tracking-widest font-bold select-text"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPinInput((v) => !v)}
+                    className="absolute right-3 text-zinc-400 hover:text-white bg-transparent border-0 p-1 cursor-pointer"
+                    aria-label={showPinInput ? "Ocultar PIN" : "Mostrar PIN"}
+                  >
+                    <i className={`fas ${showPinInput ? "fa-eye-slash" : "fa-eye"} text-xs`} />
+                  </button>
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                className="bg-emerald-500 hover:bg-emerald-400 text-white font-bold py-3 rounded-xl text-center uppercase tracking-wider transition-all active:scale-95 shadow-lg shadow-emerald-500/20 mt-1 text-xs cursor-pointer"
+              >
+                {t.register_btn}
+              </button>
+            </form>
+          )}
+
+          {/* Quick Actions Footer: Guest + Back */}
+          <div className="w-full flex items-center gap-2 mt-3 pt-2 border-t border-white/10">
             <button
-              type="submit"
-              className="bg-emerald-500 hover:bg-emerald-400 text-white font-bold py-3.5 rounded-xl text-center uppercase tracking-wider transition-all active:scale-95 shadow-lg shadow-emerald-500/20 mt-1 text-xs sm:text-sm cursor-pointer"
+              type="button"
+              onClick={handleChooseGuest}
+              className="flex-1 bg-zinc-900 hover:bg-zinc-800 text-zinc-300 hover:text-white font-semibold py-2 rounded-xl text-center text-[11px] uppercase transition-all cursor-pointer border border-white/10 flex items-center justify-center gap-1.5"
             >
-              {t.register_btn}
+              <i className="fas fa-user-secret text-[10px] text-zinc-400" />
+              <span>{t.option_guest}</span>
             </button>
-
             <button
               type="button"
               onClick={() => {
                 setLoginError("");
+                setAuthSuccessMessage("");
                 setAppState("login-prompt");
               }}
-              className="bg-zinc-800 hover:bg-zinc-700 text-zinc-300 font-semibold py-2 rounded-xl text-center text-xs uppercase transition-all cursor-pointer"
+              className="flex-1 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 font-semibold py-2 rounded-xl text-center text-[11px] uppercase transition-all cursor-pointer"
             >
               {t.back}
             </button>
-          </form>
+          </div>
         </div>
       </div>
     );

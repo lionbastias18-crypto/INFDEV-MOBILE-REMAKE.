@@ -33,6 +33,7 @@ import {
   mergeDiagnosticRecord,
   redactSensitiveTelemetry,
 } from "../services/webCompatibilityEngine";
+import { formatAuthError, withAuthTimeout } from "../services/firebaseService";
 
 describe("INFDEV Google Search & Web Viewer Suite", () => {
   it("1. Builds the exact reference Google Search iframe URL with &igu=1 and URI encoding", () => {
@@ -898,4 +899,55 @@ describe("INFDEV Google Search & Web Viewer Suite", () => {
     assert.ok(pluginJava.includes("expectedGeneration != navigationGeneration"));
     assert.ok(pluginJava.includes("apiAvailability"));
   });
+
+  it("24. Validates Firebase Authentication error mapping, timeout watchdog, and diagnostics export", async () => {
+    // 1. Error mapping tests in Spanish and English
+    assert.ok(formatAuthError({ code: "auth/invalid-email" }, "es").includes("formato del correo electrónico no es válido"));
+    assert.ok(formatAuthError({ code: "auth/invalid-email" }, "en").includes("email address format is not valid"));
+    assert.ok(formatAuthError({ code: "auth/user-not-found" }, "es").includes("No existe ninguna cuenta"));
+    assert.ok(formatAuthError({ code: "auth/wrong-password" }, "es").includes("Contraseña incorrecta"));
+    assert.ok(formatAuthError({ code: "auth/email-already-in-use" }, "es").includes("Ya existe una cuenta"));
+    assert.ok(formatAuthError({ code: "auth/weak-password" }, "es").includes("al menos 6 caracteres"));
+    assert.ok(formatAuthError({ code: "auth/timeout" }, "es").includes("tardó demasiado"));
+    assert.ok(formatAuthError({ code: "auth/network-request-failed" }, "es").includes("Sin conexión a internet"));
+    assert.ok(formatAuthError({ code: "auth/popup-blocked" }, "es").includes("bloqueó la ventana emergente"));
+
+    // 2. Timeout watchdog test: triggers rejection if promise hangs
+    let timeoutCaught = false;
+    try {
+      const neverResolving = new Promise<string>(() => {});
+      await withAuthTimeout(neverResolving, 50, "auth/timeout");
+    } catch (err: any) {
+      timeoutCaught = true;
+      assert.equal(err.code, "auth/timeout");
+    }
+    assert.equal(timeoutCaught, true, "Watchdog should have timed out");
+
+    // Fast-resolving promise succeeds within timeout
+    const fastPromise = Promise.resolve("success");
+    const result = await withAuthTimeout(fastPromise, 500, "auth/timeout");
+    assert.equal(result, "success");
+
+    // 3. UI checks for modal diagnostic search and export button
+    const modalSource = fs.readFileSync(
+      path.resolve(process.cwd(), "components/GoogleSearchModal.tsx"),
+      "utf8"
+    );
+    assert.ok(modalSource.includes("diagSearchQuery"));
+    assert.ok(modalSource.includes("Descargar informe (.txt)"));
+    assert.ok(modalSource.includes("Buscar en errores (mensaje, archivo, código, tipo)..."));
+
+    // 4. App.tsx checks for multi-tab auth screen and decoupled world sync
+    const appSource = fs.readFileSync(
+      path.resolve(process.cwd(), "App.tsx"),
+      "utf8"
+    );
+    assert.ok(appSource.includes("authMode"));
+    assert.ok(appSource.includes("handleEmailLogin"));
+    assert.ok(appSource.includes("handleEmailRegister"));
+    assert.ok(appSource.includes("handleForgotPassword"));
+    assert.ok(appSource.includes("handleChooseGuest"));
+    assert.ok(appSource.includes("formatAuthError"));
+  });
 });
+
