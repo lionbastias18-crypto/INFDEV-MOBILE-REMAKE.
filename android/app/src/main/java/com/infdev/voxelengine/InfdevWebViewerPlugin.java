@@ -609,7 +609,7 @@ public class InfdevWebViewerPlugin extends Plugin {
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
         header.setBackgroundColor(Color.parseColor("#18181b"));
-        float density = getResources().getDisplayMetrics().density;
+        float density = getContext().getResources().getDisplayMetrics().density;
         int padH = Math.round(14 * density);
         int padV = Math.round(10 * density);
         header.setPadding(padH, padV, padH, padV);
@@ -743,7 +743,7 @@ public class InfdevWebViewerPlugin extends Plugin {
         }
 
         WebView mainWebView = getBridge() != null ? getBridge().getWebView() : null;
-        float density = getResources().getDisplayMetrics().density;
+        float density = getContext().getResources().getDisplayMetrics().density;
         float scaleX = density;
         float scaleY = density;
         int originOffsetX = 0;

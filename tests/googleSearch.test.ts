@@ -445,6 +445,9 @@ describe("INFDEV Google Search & Web Viewer Suite", () => {
     assert.ok(pluginJava.includes("externalWebView.destroy()"));
     // Never call WebView.pauseTimers() inside plugin because it pauses the main INFDEV WebView globally
     assert.ok(!pluginJava.includes("pauseTimers()"));
+    // Capacitor Plugin is not an Activity; must access resources via Context
+    assert.ok(!pluginJava.includes(" getResources().getDisplayMetrics()"));
+    assert.ok(pluginJava.includes("getContext().getResources().getDisplayMetrics()"));
   });
 
   it("14. Wires Capacitor native bridge, progress/stop controls, and RAM cleanup in GoogleSearchModal", () => {
