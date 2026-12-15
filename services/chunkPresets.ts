@@ -160,11 +160,39 @@ export function applyChunkPreset(
     return {
       ...prev,
       chunkPreset: "custom",
+      qualityProfile: prev.qualityProfile || "custom",
     };
   }
+  const targetFpsByPreset: Record<ChunkPresetId, 30 | 45 | 60> = {
+    very_low: 30,
+    low: 30,
+    balanced: 45,
+    high: 60,
+    very_high: 60,
+    custom: prev?.targetFps || 45,
+  };
+  const scaleByPreset: Record<ChunkPresetId, number> = {
+    very_low: 0.75,
+    low: 0.85,
+    balanced: 1.0,
+    high: 1.1,
+    very_high: 1.2,
+    custom: prev?.resolutionScale || 1.0,
+  };
   return {
     ...def.config,
     chunkPreset: presetId,
+    qualityProfile:
+      presetId === "very_low" || presetId === "low"
+        ? "low"
+        : presetId === "balanced"
+          ? "medium"
+          : presetId === "high" || presetId === "very_high"
+            ? "high"
+            : "custom",
+    targetFps: prev?.targetFps || targetFpsByPreset[presetId],
+    resolutionScale: scaleByPreset[presetId],
+    thermalProtection: prev?.thermalProtection ?? true,
     textureProfile: prev?.textureProfile || "normal",
   };
 }

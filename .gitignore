@@ -12,9 +12,16 @@ local.properties
 captures/
 output.json
 
-# Keystore files
+# Keystore & secret certificate files
 *.jks
 *.keystore
+*.p12
+*.pfx
+*.pem
+*.key
+.env
+.env.local
+data/
 
 # External native build
 .cxx/

@@ -303,6 +303,12 @@ export type TextureProfileId =
   | 'vibrant_visual'
   | 'vibrant_mid';
 
+export type GraphicsProfileId = 'auto' | 'low' | 'medium' | 'high' | 'custom';
+
+export type TargetFps = 30 | 45 | 60;
+
+export type RamTierGb = 4 | 6 | 8;
+
 export type WorldTemplateId =
   | 'classic_wild'
   | 'survival_island'
@@ -401,6 +407,10 @@ export interface RecoveryReport {
 }
 
 export interface PerformanceConfig {
+  qualityProfile?: GraphicsProfileId;
+  targetFps?: TargetFps;
+  resolutionScale?: number;
+  thermalProtection?: boolean;
   renderDistance: number;
   simulationDistance: number;
   maxConcurrentChunks: number;

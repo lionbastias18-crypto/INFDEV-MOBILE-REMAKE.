@@ -19,6 +19,11 @@ import { getBreakCrackTexture, TextureCache } from '../textures';
 import { ActiveAddonEffects, EMPTY_ADDON_EFFECTS, isLogBlockForTimber, isOreBlockForVeinMiner } from '../services/addonsRuntime';
 import { canAdventureInteractOrBreak, normalizeGameMode } from '../services/gameModes';
 import { getTextureProfileConfig } from '../services/textureProfiles';
+import {
+  computeThermalAdjustment,
+  createInitialThermalState,
+  ThermalGovernorState,
+} from '../services/deviceCapabilities';
 
 // High-performance bounded height cache (numeric keys avoid template string churn)
 const worldHeightCache = new Map<number, { h: number; biome: string }>();
@@ -1077,12 +1082,16 @@ interface VoxelWorldProps {
   celebrateTrigger?: number;
   interactTrigger?: number;
   localAnimStateRef?: React.MutableRefObject<PlayerAnimSyncState>;
+  isAppBackgrounded?: boolean;
   onPerfTelemetry?: (telemetry: {
     fps: number;
     tier: 'high' | 'balanced' | 'low';
     activeChunks: number;
     cachedChunks: number;
     heapMb: number | null;
+    thermalLevel?: 0 | 1 | 2 | 3;
+    resolutionScale?: number;
+    targetFps?: 30 | 45 | 60;
   }) => void;
 }
 
@@ -7556,8 +7565,30 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
     celebrateTrigger = 0,
     interactTrigger = 0,
     localAnimStateRef,
+    isAppBackgrounded = false,
     onPerfTelemetry,
 }) => {
+  const [isVisibilitySuspended, setIsVisibilitySuspended] = useState<boolean>(() =>
+    typeof document !== 'undefined' ? Boolean(document.hidden) : false
+  );
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    const onVisibilityChange = () => setIsVisibilitySuspended(Boolean(document.hidden));
+    const onAppBg = () => setIsVisibilitySuspended(true);
+    const onAppFg = () => setIsVisibilitySuspended(Boolean(document.hidden));
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('app-background', onAppBg);
+    window.addEventListener('app-foreground', onAppFg);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('app-background', onAppBg);
+      window.removeEventListener('app-foreground', onAppFg);
+    };
+  }, []);
+  const isRenderSuspended = Boolean(isAppBackgrounded || isVisibilitySuspended);
+  const isRenderSuspendedRef = useRef(isRenderSuspended);
+  isRenderSuspendedRef.current = isRenderSuspended;
+  const [dynamicThermalLevel, setDynamicThermalLevel] = useState<0 | 1 | 2 | 3>(0);
   activeWorldId = worldId || 'temp';
   activeWorldSeed = typeof seed === 'number' && !isNaN(seed) ? seed : 0;
   activeWorldType = worldType || 'normal';
@@ -10353,6 +10384,10 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
       const processNextChunk = () => {
         if (pendingChunksRef.current.length === 0) {
           processingQueueRef.current = false;
+          return;
+        }
+        if (isRenderSuspendedRef.current) {
+          asyncLoaderTimerRef.current = setTimeout(processNextChunk, 450);
           return;
         }
 
@@ -13789,7 +13824,8 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
       </div>
       <Canvas 
         id="voxel-canvas"
-        shadows={perfConfig?.shadowQuality !== 'off' && !isSoftwareGL && !ultraOptimization}
+        frameloop={isRenderSuspended ? 'never' : 'always'}
+        shadows={!isRenderSuspended && perfConfig?.shadowQuality !== 'off' && dynamicThermalLevel < 2 && !isSoftwareGL && !ultraOptimization}
         resize={{ offsetSize: true }}
         style={{ width: '100%', height: '100%', display: 'block' }}
         dpr={
@@ -13797,7 +13833,7 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
             ? 0.75
             : (typeof navigator !== 'undefined' && /PlayStation\s*4|\bPS4\b/i.test(navigator.userAgent || ''))
               ? 1
-              : (perfConfig?.effectsQuality === 'high' ? [1, 1.25] : 1)
+              : Math.max(0.65, Math.min(1.25, perfConfig?.resolutionScale ?? (perfConfig?.effectsQuality === 'high' ? 1.15 : 1)))
         }
         camera={{
           fov: fov,
@@ -14102,6 +14138,9 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
           autoQuality={perfConfig?.autoQuality ?? true}
           ultraOptimization={ultraOptimization || isSoftwareGL}
           effectsQuality={perfConfig?.effectsQuality ?? 'low'}
+          perfConfig={perfConfig}
+          isSuspended={isRenderSuspended}
+          onThermalLevelChange={setDynamicThermalLevel}
           adaptiveTierRef={adaptiveTierRef}
           chunksRef={chunksRef}
           savedChunksRef={savedChunksRef}
@@ -15240,6 +15279,9 @@ const AdaptiveQualityController: React.FC<{
   autoQuality: boolean;
   ultraOptimization: boolean;
   effectsQuality: 'high' | 'low';
+  perfConfig?: PerformanceConfig;
+  isSuspended?: boolean;
+  onThermalLevelChange?: (level: 0 | 1 | 2 | 3) => void;
   adaptiveTierRef: React.MutableRefObject<'high' | 'balanced' | 'low'>;
   chunksRef: React.MutableRefObject<Record<string, Uint8Array>>;
   savedChunksRef: React.MutableRefObject<Record<string, Uint8Array>>;
@@ -15250,6 +15292,9 @@ const AdaptiveQualityController: React.FC<{
         activeChunks: number;
         cachedChunks: number;
         heapMb: number | null;
+        thermalLevel?: 0 | 1 | 2 | 3;
+        resolutionScale?: number;
+        targetFps?: 30 | 45 | 60;
       }) => void)
     | undefined
   >;
@@ -15257,6 +15302,9 @@ const AdaptiveQualityController: React.FC<{
   autoQuality,
   ultraOptimization,
   effectsQuality,
+  perfConfig,
+  isSuspended = false,
+  onThermalLevelChange,
   adaptiveTierRef,
   chunksRef,
   savedChunksRef,
@@ -15266,34 +15314,65 @@ const AdaptiveQualityController: React.FC<{
   const frameCountRef = useRef(0);
   const windowMsRef = useRef(0);
   const lastTierRef = useRef<'high' | 'balanced' | 'low'>(ultraOptimization ? 'low' : effectsQuality === 'high' ? 'high' : 'balanced');
+  const lastDprRef = useRef<number>(0);
+  const effectiveConfig: PerformanceConfig = perfConfig || {
+    renderDistance: 4,
+    simulationDistance: 3,
+    maxConcurrentChunks: 2,
+    lightingQuality: 'low',
+    particlesEnabled: true,
+    maxEntities: 15,
+    effectsQuality,
+    reduceVisualEffects: ultraOptimization,
+    autoQuality,
+    targetFps: 45,
+    resolutionScale: ultraOptimization ? 0.75 : 1.0,
+    thermalProtection: true,
+  };
+  const thermalRef = useRef<ThermalGovernorState>(createInitialThermalState(effectiveConfig));
+
+  useEffect(() => {
+    const baseScale = ultraOptimization ? 0.75 : Math.max(0.65, Math.min(1.25, effectiveConfig.resolutionScale ?? 1));
+    if (Math.abs(baseScale - lastDprRef.current) > 0.01) {
+      lastDprRef.current = baseScale;
+      try {
+        gl.setPixelRatio(baseScale);
+      } catch {}
+    }
+  }, [gl, ultraOptimization, effectiveConfig.resolutionScale]);
 
   useFrame((_, delta) => {
+    if (isSuspended) return;
     frameCountRef.current += 1;
     windowMsRef.current += Math.min(delta, 0.25) * 1000;
     if (windowMsRef.current < 1200) return;
 
-    const fps = Math.round((frameCountRef.current * 1000) / Math.max(1, windowMsRef.current));
+    const rawFps = Math.round((frameCountRef.current * 1000) / Math.max(1, windowMsRef.current));
+    const configuredTargetFps: 30 | 45 | 60 = effectiveConfig.targetFps || 45;
+    const fps = Math.max(1, Math.min(configuredTargetFps + 4, rawFps));
     frameCountRef.current = 0;
     windowMsRef.current = 0;
 
+    const nextThermal = computeThermalAdjustment(thermalRef.current, rawFps, effectiveConfig);
+    if (nextThermal.throttledLevel !== thermalRef.current.throttledLevel) {
+      onThermalLevelChange?.(nextThermal.throttledLevel);
+    }
+    thermalRef.current = nextThermal;
+
     let nextTier: 'high' | 'balanced' | 'low' = ultraOptimization ? 'low' : effectsQuality === 'high' ? 'high' : 'balanced';
     if (autoQuality && !ultraOptimization) {
-      if (fps < 28) nextTier = 'low';
-      else if (fps < 44) nextTier = 'balanced';
-      else if (fps >= 54 && effectsQuality === 'high') nextTier = 'high';
+      if (nextThermal.throttledLevel >= 2 || rawFps < Math.max(22, configuredTargetFps * 0.65)) nextTier = 'low';
+      else if (nextThermal.throttledLevel === 1 || rawFps < Math.max(34, configuredTargetFps * 0.85)) nextTier = 'balanced';
+      else if (rawFps >= Math.min(54, configuredTargetFps - 4) && effectsQuality === 'high') nextTier = 'high';
     }
     adaptiveTierRef.current = nextTier;
+    lastTierRef.current = nextTier;
 
-    if (autoQuality && nextTier !== lastTierRef.current) {
-      lastTierRef.current = nextTier;
-      const maxDpr = typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 1.35) : 1;
-      const targetDpr = ultraOptimization
-        ? 0.75
-        : nextTier === 'low'
-          ? 0.8
-          : nextTier === 'high'
-            ? maxDpr
-            : 1.0;
+    const targetDpr = ultraOptimization
+      ? 0.75
+      : Math.max(0.65, Math.min(1.25, nextThermal.effectiveResolutionScale));
+    if ((autoQuality || effectiveConfig.thermalProtection !== false) && Math.abs(targetDpr - lastDprRef.current) > 0.03) {
+      lastDprRef.current = targetDpr;
       try {
         gl.setPixelRatio(targetDpr);
       } catch {}
@@ -15303,11 +15382,14 @@ const AdaptiveQualityController: React.FC<{
     const heapMb = mem && typeof mem.usedJSHeapSize === 'number' ? Math.round(mem.usedJSHeapSize / (1024 * 1024)) : null;
 
     onPerfTelemetryRef.current?.({
-      fps: Math.max(1, Math.min(120, fps)),
+      fps,
       tier: nextTier,
       activeChunks: Object.keys(chunksRef.current).length,
       cachedChunks: Object.keys(savedChunksRef.current).length,
       heapMb,
+      thermalLevel: nextThermal.throttledLevel,
+      resolutionScale: targetDpr,
+      targetFps: configuredTargetFps,
     });
   });
 

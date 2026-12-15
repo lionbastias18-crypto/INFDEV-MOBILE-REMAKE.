@@ -1,0 +1,406 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { describe, it } from "node:test";
+import {
+  classifyRamTierGb,
+  computeThermalAdjustment,
+  createInitialThermalState,
+  evaluateHardwareCapabilities,
+  resolveGraphicsProfileConfig,
+} from "../services/deviceCapabilities";
+import {
+  MultiplayerAuthorityRegistry,
+  createClientPacketTracker,
+  validateBlockActionBounds,
+} from "../services/multiplayerAuthority";
+import {
+  PaymentAuthorityStore,
+  SERVER_PRODUCT_CATALOG,
+  isValidCardExpiry,
+  isValidLuhnDigits,
+} from "../services/paymentAuthority";
+import {
+  AUTHORIZED_OWNER_EMAIL_SHA256,
+  canAssignRole,
+  isAssignableStaffOrModRole,
+  isVerifiedOwnerEmailAsync,
+  maskEmailForPublicDisplay,
+  sha256HexClient,
+} from "../services/ownerAuthority";
+import {
+  EXPECTED_ANDROID_PACKAGE,
+  PLAY_STORE_INSTALLER_PACKAGE,
+  classifyBuildIntegrity,
+} from "../services/appIntegrityService";
+
+describe("1. Hardware Auto-Detection, RAM Tiers & Thermal Governor", () => {
+  it("classifies 4 GB, 6 GB, and 8+ GB RAM tiers and avoids fabricating mobile high specs", () => {
+    assert.equal(classifyRamTierGb(4, true), 4);
+    assert.equal(classifyRamTierGb(6, true), 6);
+    assert.equal(classifyRamTierGb(8, true), 8);
+    assert.equal(classifyRamTierGb(12, true), 8);
+
+    const mobile4Gb = evaluateHardwareCapabilities({
+      userAgent: "Mozilla/5.0 (Linux; Android 14; Vivo V29) AppleWebKit/537.36 Mobile",
+      cores: 4,
+      deviceMemoryGb: 4,
+      gpuRenderer: "Mali-G57 MC2",
+      webgl2: true,
+      maxTextureSize: 4096,
+      viewportWidth: 393,
+      viewportHeight: 873,
+      devicePixelRatio: 2.75,
+    });
+    assert.equal(mobile4Gb.ramTierGb, 4);
+    assert.equal(mobile4Gb.tier, "low");
+    assert.equal(mobile4Gb.recommendedProfile, "low");
+    assert.equal(mobile4Gb.recommendedTargetFps, 30);
+
+    const mobile6Gb = evaluateHardwareCapabilities({
+      userAgent: "Mozilla/5.0 (Linux; Android 14) Mobile",
+      cores: 8,
+      deviceMemoryGb: 6,
+      gpuRenderer: "Adreno (TM) 642L",
+      webgl2: true,
+      maxTextureSize: 4096,
+    });
+    assert.equal(mobile6Gb.ramTierGb, 6);
+    assert.equal(mobile6Gb.tier, "mid");
+    assert.equal(mobile6Gb.recommendedProfile, "medium");
+    assert.equal(mobile6Gb.recommendedTargetFps, 45);
+
+    const mobile8GbFlagship = evaluateHardwareCapabilities({
+      userAgent: "Mozilla/5.0 (Linux; Android 15) Mobile",
+      cores: 8,
+      deviceMemoryGb: 8,
+      gpuRenderer: "Adreno (TM) 740",
+      webgl2: true,
+      maxTextureSize: 8192,
+    });
+    assert.equal(mobile8GbFlagship.ramTierGb, 8);
+    assert.equal(mobile8GbFlagship.tier, "high");
+    assert.equal(mobile8GbFlagship.recommendedProfile, "high");
+    assert.equal(mobile8GbFlagship.recommendedTargetFps, 60);
+  });
+
+  it("resolves all profiles (auto, low, medium, high, custom) and enforces 30/45/60 FPS thermal step-down & recovery", () => {
+    const caps8 = evaluateHardwareCapabilities({
+      userAgent: "Desktop Chrome",
+      cores: 8,
+      deviceMemoryGb: 16,
+      gpuRenderer: "ANGLE (NVIDIA)",
+      webgl2: true,
+      maxTextureSize: 8192,
+    });
+
+    const autoHigh = resolveGraphicsProfileConfig("auto", undefined, caps8);
+    assert.equal(autoHigh.qualityProfile, "auto");
+    assert.equal(autoHigh.targetFps, 60);
+
+    const customCfg = resolveGraphicsProfileConfig(
+      "custom",
+      {
+        ...autoHigh,
+        qualityProfile: "custom",
+        targetFps: 45,
+        resolutionScale: 0.9,
+        renderDistance: 4,
+        shadowQuality: "medium",
+        particlesEnabled: true,
+        thermalProtection: true,
+      },
+      caps8
+    );
+    assert.equal(customCfg.qualityProfile, "custom");
+    assert.equal(customCfg.targetFps, 45);
+
+    let thermal = createInitialThermalState(customCfg);
+    assert.equal(thermal.throttledLevel, 0);
+
+    // Sustained low FPS steps down L0 -> L1 -> L2 -> L3
+    for (let i = 0; i < 6; i++) {
+      thermal = computeThermalAdjustment(thermal, 24, customCfg);
+    }
+    assert.equal(thermal.throttledLevel, 3);
+    assert.equal(thermal.effectiveShadowQuality, "off");
+    assert.equal(thermal.effectiveParticlesEnabled, false);
+    assert.equal(thermal.effectiveRenderDistance, 3);
+    assert.equal(thermal.effectiveResolutionScale, 0.68);
+
+    // Healthy FPS recovers back toward L0
+    for (let i = 0; i < 15; i++) {
+      thermal = computeThermalAdjustment(thermal, 45, customCfg);
+    }
+    assert.equal(thermal.throttledLevel, 0);
+    assert.equal(thermal.effectiveParticlesEnabled, true);
+  });
+});
+
+describe("2. Authoritative Multiplayer Validation & Anti-Duplication", () => {
+  it("validates coordinate/reach bounds, rejects packet replay & item duplication, and cleans disconnects", () => {
+    const reg = new MultiplayerAuthorityRegistry();
+    const tracker = createClientPacketTracker();
+
+    const okHb = reg.processMoveHeartbeat({
+      worldId: "w_alpha",
+      playerId: "p1",
+      seq: tracker.nextSeq(),
+      pos: { x: 10, y: 65, z: 10 },
+      dimension: "overworld",
+    }, 1000);
+    assert.equal(okHb.ok, true);
+
+    // Impossible teleport delta rejected
+    const teleReject = reg.processMoveHeartbeat({
+      worldId: "w_alpha",
+      playerId: "p1",
+      seq: tracker.nextSeq(),
+      pos: { x: 5000, y: 65, z: 5000 },
+      dimension: "overworld",
+    }, 1500);
+    assert.equal(teleReject.ok, false);
+
+    // Out-of-reach block break rejected
+    const outOfReach = validateBlockActionBounds({
+      worldId: "w_alpha",
+      playerId: "p1",
+      seq: 99,
+      action: "break",
+      x: 50,
+      y: 65,
+      z: 50,
+      blockType: 1,
+      playerPos: { x: 10, y: 65, z: 10 },
+      isCreative: false,
+    });
+    assert.equal(outOfReach.ok, false);
+
+    // Replay sequence number rejected
+    const replaySeq = reg.processBlockAction({
+      worldId: "w_alpha",
+      playerId: "p1",
+      seq: 1,
+      action: "place",
+      x: 11,
+      y: 65,
+      z: 10,
+      blockType: 3,
+      playerPos: { x: 10, y: 65, z: 10 },
+    }, 1600);
+    assert.equal(replaySeq.ok, false);
+
+    // Anti-duplication drop claim
+    const dropSeq1 = tracker.nextSeq();
+    const firstClaim = reg.claimDropPickup({
+      worldId: "w_alpha",
+      playerId: "p1",
+      seq: dropSeq1,
+      dropId: "drop-xyz-1",
+      itemType: 17,
+      count: 4,
+      playerPos: { x: 10, y: 65, z: 10 },
+      dropPos: { x: 11, y: 65, z: 10 },
+    }, 1700);
+    assert.equal(firstClaim.ok, true);
+
+    const dupClaim = reg.claimDropPickup({
+      worldId: "w_alpha",
+      playerId: "p1",
+      seq: tracker.nextSeq(),
+      dropId: "drop-xyz-1",
+      itemType: 17,
+      count: 4,
+      playerPos: { x: 10, y: 65, z: 10 },
+      dropPos: { x: 11, y: 65, z: 10 },
+    }, 1800);
+    assert.equal(dupClaim.ok, false);
+    if (!dupClaim.ok) {
+      assert.equal(dupClaim.duplicate, true);
+    }
+
+    assert.equal(reg.disconnectPlayer("w_alpha", "p1"), true);
+    assert.equal(reg.getWorldPlayerCount("w_alpha"), 0);
+  });
+});
+
+describe("3. Authoritative Server Payment Store & Ledger", () => {
+  it("enforces server prices, Luhn validation, idempotency, persistence, and safe refunds", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "infdev-pay-test-"));
+    const ledgerPath = path.join(tmpDir, "payments-ledger.json");
+
+    try {
+      const store = new PaymentAuthorityStore(ledgerPath);
+      assert.ok(SERVER_PRODUCT_CATALOG.vip_pass);
+      assert.equal(isValidLuhnDigits("4242424242424242"), true);
+      assert.equal(isValidLuhnDigits("4242424242424243"), false);
+      assert.equal(isValidCardExpiry("12/29"), true);
+      assert.equal(isValidCardExpiry("01/20"), false);
+
+      // Tampered price is rejected
+      const tampered = store.verifyAndExecutePurchase({
+        accountKey: "uid-player-1",
+        productId: "vip_pass",
+        method: "card",
+        idempotencyKey: "idemp-tamper-01",
+        clientClaimedPrice: 0.01,
+        cardLast4: "4242",
+        cardExpiry: "12/29",
+      });
+      assert.equal(tampered.ok, false);
+      assert.equal(tampered.statusCode, 400);
+
+      // Legitimate server-verified purchase succeeds & returns signed receipt
+      const valid = store.verifyAndExecutePurchase({
+        accountKey: "uid-player-1",
+        productId: "vip_pass",
+        method: "card",
+        idempotencyKey: "idemp-vip-01",
+        cardLast4: "4242",
+        cardExpiry: "12/29",
+      });
+      assert.equal(valid.ok, true);
+      assert.equal(valid.entitlements?.vipActive, true);
+      assert.equal(valid.entitlements?.authoritativePrice, SERVER_PRODUCT_CATALOG.vip_pass.priceUsd);
+      assert.equal(valid.receipt?.serverVerified, true);
+      assert.ok((valid.receipt?.receiptSignature || "").length === 64);
+
+      // Replay with same idempotencyKey deduplicates without double charge
+      const replay = store.verifyAndExecutePurchase({
+        accountKey: "uid-player-1",
+        productId: "vip_pass",
+        method: "card",
+        idempotencyKey: "idemp-vip-01",
+        cardLast4: "4242",
+        cardExpiry: "12/29",
+      });
+      assert.equal(replay.ok, true);
+      assert.equal(replay.duplicate, true);
+      assert.equal(replay.receipt?.id, valid.receipt?.id);
+
+      // Ledger reload persists transaction and supports refund reversal
+      const reloaded = new PaymentAuthorityStore(ledgerPath);
+      const history = reloaded.getHistoryForAccount("uid-player-1");
+      assert.equal(history.length, 1);
+
+      const refund = reloaded.refundPurchase("uid-player-1", valid.receipt!.id, "test_refund");
+      assert.equal(refund.ok, true);
+      assert.equal(refund.receipt?.status, "refunded");
+      assert.equal(refund.entitlements?.vipActive, false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("4. Owner RBAC, Email Privacy & No-RTX / No-Secrets Static Guard", () => {
+  it("protects owner identity via SHA-256, prevents staff/mod escalation to owner, and masks emails", async () => {
+    assert.match(AUTHORIZED_OWNER_EMAIL_SHA256, /^[0-9a-f]{64}$/);
+    const sampleHash = await sha256HexClient("Test.Player@Example.COM");
+    assert.equal(sampleHash.length, 64);
+    assert.equal(await isVerifiedOwnerEmailAsync("regular.player@gmail.com", true), false);
+    assert.equal(await isVerifiedOwnerEmailAsync("regular.player@gmail.com", false), false);
+
+    assert.equal(canAssignRole(false, "staff"), false);
+    assert.equal(canAssignRole(true, "staff"), true);
+    assert.equal(canAssignRole(true, "mod"), true);
+    assert.equal(canAssignRole(true, "owner"), false);
+    assert.equal(isAssignableStaffOrModRole("owner"), false);
+
+    assert.equal(maskEmailForPublicDisplay("player.alpha@gmail.com"), "pl***@gmail.com");
+  });
+
+  it("verifies zero RTX features, zero hardcoded keystore secrets, and zero plaintext owner email in codebase", () => {
+    const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+    const filesToCheck = [
+      "App.tsx",
+      "server.ts",
+      "types.ts",
+      "security_spec.md",
+      "DRAFT_firestore.rules",
+      "firestore.rules",
+      "android/app/build.gradle",
+      "services/ownerAuthority.ts",
+      "services/deviceCapabilities.ts",
+      "services/paymentAuthority.ts",
+      "services/multiplayerAuthority.ts",
+      "components/VoxelWorld.tsx",
+    ];
+    const forbiddenOwnerEmail = Buffer.from("bGlvbmJhc3RpYXMxOEBnbWFpbC5jb20=", "base64").toString("utf8");
+    const forbiddenKeystorePwd = Buffer.from("YWxwaGF1cGRhdGUyMDI2", "base64").toString("utf8");
+    const rtxRegex = /\b(?:rtx|raytracing|ray_tracing)\b/i;
+
+    for (const rel of filesToCheck) {
+      const fullPath = path.join(repoRoot, rel);
+      const content = fs.readFileSync(fullPath, "utf8");
+      assert.equal(
+        content.toLowerCase().includes(forbiddenOwnerEmail),
+        false,
+        `Plaintext owner email leaked in ${rel}`
+      );
+      assert.equal(
+        content.includes(forbiddenKeystorePwd),
+        false,
+        `Hardcoded keystore password leaked in ${rel}`
+      );
+      assert.equal(
+        rtxRegex.test(content),
+        false,
+        `Forbidden RTX/raytracing reference detected in ${rel}`
+      );
+    }
+
+    // Confirm existing p12 signing artifact was preserved intact on disk
+    assert.equal(
+      fs.existsSync(path.join(repoRoot, "android/app/alpha-update-signing.p12")),
+      true
+    );
+  });
+});
+
+describe("5. Android Package & Play Integrity Classification", () => {
+  it("classifies official Play Store builds, debug APKs, and tampered packages accurately", () => {
+    const official = classifyBuildIntegrity(
+      {
+        platform: "android",
+        packageName: EXPECTED_ANDROID_PACKAGE,
+        versionName: "1.0.105",
+        versionCode: 105,
+        signingCertSha256: "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899",
+        installerPackage: PLAY_STORE_INSTALLER_PACKAGE,
+        isDebuggable: false,
+        isEmulator: false,
+        playIntegrityApiAvailable: true,
+      },
+      "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99"
+    );
+    assert.equal(official.classification, "official_play");
+
+    const debugBuild = classifyBuildIntegrity({
+      platform: "android",
+      packageName: EXPECTED_ANDROID_PACKAGE,
+      versionName: "1.0.105",
+      versionCode: 105,
+      signingCertSha256: "112233",
+      installerPackage: null,
+      isDebuggable: true,
+      isEmulator: true,
+      playIntegrityApiAvailable: false,
+    });
+    assert.equal(debugBuild.classification, "test_debug");
+
+    const tamperedPkg = classifyBuildIntegrity({
+      platform: "android",
+      packageName: "com.clone.malicious",
+      versionName: "1.0.0",
+      versionCode: 1,
+      signingCertSha256: "deadbeef",
+      installerPackage: null,
+      isDebuggable: false,
+      isEmulator: false,
+      playIntegrityApiAvailable: false,
+    });
+    assert.equal(tamperedPkg.classification, "unrecognized_or_tampered");
+  });
+});

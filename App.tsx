@@ -1,5 +1,5 @@
 import React, { useState, useCallback, useRef, useEffect, useMemo } from "react";
-import VoxelWorld, { DEFAULT_NOISE_CONFIG, VoxelActionsBridge, getArmorDefensePoints } from "./components/VoxelWorld";
+import VoxelWorld, { DEFAULT_NOISE_CONFIG, VoxelActionsBridge, getArmorDefensePoints, clearNoiseCaches } from "./components/VoxelWorld";
 import Joystick from "./components/Joystick";
 import { FpsCounter } from "./components/FpsCounter";
 import { MenuPanorama3D } from "./components/MenuPanorama3D";
@@ -9,6 +9,8 @@ import {
   Vector3D,
   NoiseConfig,
   PerformanceConfig,
+  GraphicsProfileId,
+  TargetFps,
   CharacterSkinId,
   CustomCharacterConfig,
   ActivePlayerInfo,
@@ -49,7 +51,10 @@ import { GoogleSearchModal } from "./components/GoogleSearchModal";
 import { VoxelSubmenuHeader, VoxelMenuTile } from "./components/VoxelUiShell";
 import { ADDONS_CATALOG } from "./services/addonsCatalog";
 import { computeActiveAddonEffects, resolveAddonDependencies } from "./services/addonsRuntime";
-import { detectDeviceCapabilities, canUseTextureProfile } from "./services/deviceCapabilities";
+import { detectDeviceCapabilities, canUseTextureProfile, resolveGraphicsProfileConfig } from "./services/deviceCapabilities";
+import { createClientPacketTracker, validateBlockActionBounds } from "./services/multiplayerAuthority";
+import { isVerifiedOwnerEmailAsync, maskEmailForPublicDisplay, canAssignRole } from "./services/ownerAuthority";
+import { collectNativeIntegritySnapshot, classifyBuildIntegrity, VerifiedIntegrityReport } from "./services/appIntegrityService";
 import { CHUNK_PRESETS, applyChunkPreset } from "./services/chunkPresets";
 import { TEXTURE_PROFILES } from "./services/textureProfiles";
 import {
@@ -2291,11 +2296,7 @@ const App: React.FC = () => {
 
   const [perfConfig, setPerfConfig] = useState<PerformanceConfig>(() => {
     const caps = detectDeviceCapabilities();
-    const recPreset = applyChunkPreset(caps.recommendedChunkPreset);
-    const safeDefault: PerformanceConfig = {
-      ...recPreset,
-      textureProfile: caps.recommendedTextureProfile,
-    };
+    const safeDefault = resolveGraphicsProfileConfig("auto", undefined, caps);
     if (typeof window !== "undefined") {
       try {
         const saved = localStorage.getItem("minecraft_performance_config");
@@ -2303,7 +2304,30 @@ const App: React.FC = () => {
           const parsed = JSON.parse(saved);
           const rawTex = parsed.textureProfile as TextureProfileId | undefined;
           const texCheck = canUseTextureProfile(rawTex || caps.recommendedTextureProfile, caps);
+          const rawProfile: GraphicsProfileId =
+            parsed.qualityProfile === "auto" ||
+            parsed.qualityProfile === "low" ||
+            parsed.qualityProfile === "medium" ||
+            parsed.qualityProfile === "high" ||
+            parsed.qualityProfile === "custom"
+              ? parsed.qualityProfile
+              : safeDefault.qualityProfile || "auto";
+          const rawFps: TargetFps =
+            parsed.targetFps === 30 || parsed.targetFps === 45 || parsed.targetFps === 60
+              ? parsed.targetFps
+              : (safeDefault.targetFps || 45);
+          const rawScale =
+            typeof parsed.resolutionScale === "number" && Number.isFinite(parsed.resolutionScale)
+              ? Math.max(0.65, Math.min(1.25, Number(parsed.resolutionScale)))
+              : (safeDefault.resolutionScale ?? 1);
           return {
+            qualityProfile: rawProfile,
+            targetFps: rawFps,
+            resolutionScale: rawScale,
+            thermalProtection:
+              typeof parsed.thermalProtection === "boolean"
+                ? parsed.thermalProtection
+                : (safeDefault.thermalProtection ?? true),
             renderDistance: (parsed.renderDistance >= 1 && parsed.renderDistance <= 8) ? Number(parsed.renderDistance) : safeDefault.renderDistance,
             simulationDistance: (parsed.simulationDistance >= 1 && parsed.simulationDistance <= 5) ? Number(parsed.simulationDistance) : safeDefault.simulationDistance,
             maxConcurrentChunks: (parsed.maxConcurrentChunks >= 1 && parsed.maxConcurrentChunks <= 8) ? Number(parsed.maxConcurrentChunks) : safeDefault.maxConcurrentChunks,
@@ -2606,7 +2630,21 @@ const App: React.FC = () => {
     activeChunks: number;
     cachedChunks: number;
     heapMb: number | null;
+    thermalLevel?: 0 | 1 | 2 | 3;
+    resolutionScale?: number;
+    targetFps?: 30 | 45 | 60;
   } | null>(null);
+  const [isAppBackgrounded, setIsAppBackgrounded] = useState<boolean>(
+    typeof document !== "undefined" ? document.visibilityState === "hidden" : false
+  );
+  const [multiWindowState, setMultiWindowState] = useState<{
+    active: boolean;
+    widthDp?: number;
+    heightDp?: number;
+  }>({ active: false });
+  const [isVerifiedOwner, setIsVerifiedOwner] = useState<boolean>(false);
+  const [appIntegrityReport, setAppIntegrityReport] = useState<VerifiedIntegrityReport | null>(null);
+  const mpPacketTrackerRef = useRef(createClientPacketTracker());
   const [attackTrigger, setAttackTrigger] = useState(0);
   const [placeTrigger, setPlaceTrigger] = useState(0);
   const placeHoldTimerRef = useRef<any>(null);
@@ -2903,6 +2941,8 @@ const App: React.FC = () => {
     status: string;
     giftedBy?: string;
     giftNote?: string;
+    serverVerified?: boolean;
+    receiptSignature?: string;
   }>>(() => {
     if (typeof window !== "undefined") {
       try {
@@ -4126,9 +4166,107 @@ const App: React.FC = () => {
   }, [googleUser]);
   googleAccountSummaryRef.current = googleAccountSummary;
   useEffect(() => {
-    setGeminiChatMessages(loadGeminiChatHistory(googleUser?.uid || null));
-  }, [googleUser?.uid]);
-  const isRealmAdmin = googleUser?.email?.toLowerCase().trim() === "lionbastias18@gmail.com";
+    let active = true;
+    const resolveOwnerStatus = async () => {
+      if (!googleUser?.uid) {
+        if (active) setIsVerifiedOwner(false);
+        return;
+      }
+      const localMatch = await isVerifiedOwnerEmailAsync(
+        googleUser.email,
+        googleUser.emailVerified !== false
+      );
+      if (active) setIsVerifiedOwner(localMatch);
+      try {
+        const res = await authorizedFetch("/api/rbac/whoami", { method: "GET" });
+        if (res.ok) {
+          const data = await res.json();
+          if (active && typeof data?.isVerifiedOwner === "boolean") {
+            setIsVerifiedOwner(data.isVerifiedOwner);
+          }
+        }
+      } catch {}
+    };
+    void resolveOwnerStatus();
+    return () => {
+      active = false;
+    };
+  }, [googleUser?.uid, googleUser?.email, googleUser?.emailVerified]);
+
+  useEffect(() => {
+    let active = true;
+    const verifyRuntimeIntegrity = async () => {
+      const snap = await collectNativeIntegritySnapshot();
+      const localReport = classifyBuildIntegrity(snap);
+      if (active) setAppIntegrityReport(localReport);
+      try {
+        const res = await authorizedFetch("/api/security/verify-integrity", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(snap),
+        });
+        if (res.ok) {
+          const verified = await res.json();
+          if (active && verified?.classification) {
+            setAppIntegrityReport(verified);
+          }
+        }
+      } catch {}
+    };
+    void verifyRuntimeIntegrity();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onBackground = () => {
+      setIsAppBackgrounded(true);
+      moveVectorRef.current.x = 0;
+      moveVectorRef.current.y = 0;
+      if (placeHoldTimerRef.current) {
+        clearInterval(placeHoldTimerRef.current);
+        placeHoldTimerRef.current = null;
+      }
+    };
+    const onForeground = () => {
+      setIsAppBackgrounded(false);
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") onBackground();
+      else onForeground();
+    };
+    const onMultiWindow = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ inMultiWindow?: boolean; widthDp?: number; heightDp?: number }>)?.detail;
+      if (detail) {
+        setMultiWindowState({
+          active: Boolean(detail.inMultiWindow),
+          widthDp: detail.widthDp,
+          heightDp: detail.heightDp,
+        });
+      }
+    };
+    const onTrimMemory = () => {
+      try {
+        clearNoiseCaches();
+      } catch {}
+    };
+    window.addEventListener("app-background", onBackground);
+    window.addEventListener("app-foreground", onForeground);
+    window.addEventListener("app-multiwindow", onMultiWindow);
+    window.addEventListener("app-trim-memory", onTrimMemory);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("app-background", onBackground);
+      window.removeEventListener("app-foreground", onForeground);
+      window.removeEventListener("app-multiwindow", onMultiWindow);
+      window.removeEventListener("app-trim-memory", onTrimMemory);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, []);
+
+  const isRealmAdmin = isVerifiedOwner;
   const effectiveRealmPlan: RealmPlanTier = isRealmAdmin
     ? "plus"
     : (realmPlan === "plus" || ownedShopItems.includes("realm_plus")
@@ -6920,65 +7058,71 @@ const App: React.FC = () => {
       return;
     }
 
+    let cancelled = false;
     const emailKey = googleUser.email.toLowerCase();
 
     // 1. Check/Listen to role document
     const roleRef = doc(db, "user_roles", emailKey);
 
-    // If admin email, guarantee role is 'owner' in DB
-    if (emailKey === "lionbastias18@gmail.com") {
-      setUserRole("owner");
-      if (!isFirestoreWritePaused()) {
-        setDoc(roleRef, {
-          email: emailKey,
-          role: "owner",
-          displayName: googleUser.displayName || "LionBastias18",
-          lastActive: Date.now()
-        }, { merge: true }).catch(err => {
-          if (isQuotaExceededError(err)) {
-            markFirestoreQuotaExceeded(err);
-          } else {
-            console.warn("Error enforcing admin role:", err);
-          }
-        });
+    void (async () => {
+      const ownerVerified = await isVerifiedOwnerEmailAsync(
+        googleUser.email,
+        googleUser.emailVerified !== false
+      );
+      if (cancelled) return;
+      if (ownerVerified) {
+        setUserRole("owner");
+        if (!isFirestoreWritePaused()) {
+          setDoc(roleRef, {
+            email: emailKey,
+            role: "owner",
+            displayName: googleUser.displayName || "Dueño Oficial",
+            lastActive: Date.now()
+          }, { merge: true }).catch(err => {
+            if (isQuotaExceededError(err)) {
+              markFirestoreQuotaExceeded(err);
+            } else {
+              console.warn("Error enforcing owner role:", err);
+            }
+          });
+        }
+      } else if (!isFirestoreWritePaused() && googleUser.emailVerified !== false) {
+        getDoc(roleRef)
+          .then((snap) => {
+            const existingRole = snap.exists() ? snap.data()?.role : undefined;
+            const validRole =
+              existingRole === "owner" ||
+              existingRole === "staff" ||
+              existingRole === "mod" ||
+              existingRole === "user"
+                ? existingRole
+                : "user";
+            return setDoc(
+              roleRef,
+              {
+                email: emailKey,
+                role: validRole,
+                displayName: googleUser.displayName || googleUser.email || emailKey,
+                lastActive: Date.now()
+              },
+              { merge: true }
+            );
+          })
+          .catch(err => {
+            if (isQuotaExceededError(err)) {
+              markFirestoreQuotaExceeded(err);
+            } else {
+              console.warn("Error updating user metadata:", err);
+            }
+          });
       }
-    } else if (!isFirestoreWritePaused() && googleUser.emailVerified !== false) {
-      // Ensure user_roles document satisfies firestore.rules (requires email & valid role)
-      getDoc(roleRef)
-        .then((snap) => {
-          const existingRole = snap.exists() ? snap.data()?.role : undefined;
-          const validRole =
-            existingRole === "owner" ||
-            existingRole === "staff" ||
-            existingRole === "mod" ||
-            existingRole === "user"
-              ? existingRole
-              : "user";
-          return setDoc(
-            roleRef,
-            {
-              email: emailKey,
-              role: validRole,
-              displayName: googleUser.displayName || googleUser.email || emailKey,
-              lastActive: Date.now()
-            },
-            { merge: true }
-          );
-        })
-        .catch(err => {
-          if (isQuotaExceededError(err)) {
-            markFirestoreQuotaExceeded(err);
-          } else {
-            console.warn("Error updating user metadata:", err);
-          }
-        });
-    }
+    })();
 
     const unsubRole = onSnapshot(roleRef, (snapshot) => {
       const localSnap = latestAccountSyncRef.current;
       if (snapshot.exists()) {
         const data = snapshot.data();
-        if (emailKey === "lionbastias18@gmail.com") {
+        if (isVerifiedOwner) {
           setUserRole("owner");
         } else if (data && data.role) {
           setUserRole(data.role);
@@ -7055,7 +7199,7 @@ const App: React.FC = () => {
           localStorage.setItem("minecraft_custom_skin", JSON.stringify(reconciled.customSkin));
 
           const syncedRealmPlan: RealmPlanTier =
-            emailKey === "lionbastias18@gmail.com"
+            isVerifiedOwner
               ? "plus"
               : (data.realmPlan === "plus" || finalShopItems.includes("realm_plus")
                   ? "plus"
@@ -7115,7 +7259,7 @@ const App: React.FC = () => {
           setBiomeConfig(null);
         }
       } else {
-        if (emailKey !== "lionbastias18@gmail.com") {
+        if (!isVerifiedOwner) {
           setUserRole("user");
           setBiomeConfig(null);
           // Non-destructive seeding: seed Firestore from local state instead of wiping local purchases/coins
@@ -7218,7 +7362,7 @@ const App: React.FC = () => {
     }, (err) => console.warn("Failed watching invited realms:", err));
 
     let unsubAllAdminRealms = () => {};
-    if (emailKey === "lionbastias18@gmail.com") {
+    if (isVerifiedOwner) {
       unsubAllAdminRealms = onSnapshot(collection(db, "realms"), (snap) => {
         const list: RealmData[] = [];
         snap.forEach((d) => {
@@ -7233,6 +7377,7 @@ const App: React.FC = () => {
     }
 
     return () => {
+      cancelled = true;
       unsubRole();
       unsubPurchases();
       unsubOwnedRealms();
@@ -7240,7 +7385,7 @@ const App: React.FC = () => {
       unsubInvitedRealms();
       unsubAllAdminRealms();
     };
-  }, [googleUser]);
+  }, [googleUser, isVerifiedOwner]);
 
   // Real-time synchronization of the currently selected Realm to prevent desynchronization
   useEffect(() => {
@@ -7485,6 +7630,20 @@ const App: React.FC = () => {
 
           presenceInFlight = true;
           await setDoc(presenceRef, presencePayload, { merge: true });
+          void authorizedFetch("/api/multiplayer/heartbeat", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              worldId,
+              playerId: userId,
+              seq: mpPacketTrackerRef.current.nextSeq(),
+              pos: presencePayload.pos,
+              yaw: presencePayload.yaw,
+              pitch: presencePayload.pitch,
+              dimension: live.dimension,
+              isCreativeOrFlying: live.gameMode === "creative" || live.gameMode === "spectator",
+            }),
+          }).catch(() => {});
           setMpConnectionStatus("connected");
           setMpLastSyncAt(now);
         }
@@ -7627,6 +7786,12 @@ const App: React.FC = () => {
       setMpConnectionStatus("disconnected");
       unsubPlayers();
       unsubMessages();
+      void authorizedFetch("/api/multiplayer/disconnect", {
+        method: "POST",
+        keepalive: true,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ worldId, playerId: userId }),
+      }).catch(() => {});
       if (!isFirestoreWritePaused()) {
         deleteDoc(presenceRef).catch(() => {});
         deleteDoc(onlinePlayerRef).catch(() => {});
@@ -8004,7 +8169,7 @@ const App: React.FC = () => {
 
     // 1. Subscribe to activity logs (Only for staff, mod, or owner)
     let unsubLogs = () => {};
-    const isStaffOrModUser = userRole === "staff" || userRole === "mod" || userRole === "owner" || googleUser?.email?.toLowerCase() === "lionbastias18@gmail.com";
+    const isStaffOrModUser = userRole === "staff" || userRole === "mod" || userRole === "owner" || isVerifiedOwner;
     if (isStaffOrModUser) {
       const logsCol = collection(db, "activity_logs");
       const qLogs = query(logsCol, orderBy("timestamp", "desc"), limit(50));
@@ -8209,7 +8374,7 @@ const App: React.FC = () => {
   // Addons Hub Handlers
   const handleInstallOrBuyAddon = useCallback(
     async (manifest: AddonManifest): Promise<{ ok: boolean; message: string }> => {
-      const isOwner = googleUser?.email?.toLowerCase() === "lionbastias18@gmail.com";
+      const isOwner = isVerifiedOwner;
       const existing = installedAddons[manifest.id];
       if (existing) {
         return { ok: true, message: lang === "es" ? "Ya está instalado." : "Already installed." };
@@ -8685,16 +8850,36 @@ const App: React.FC = () => {
         flushEmergencyLocalSave();
       }
     };
+    const handleAppBackgroundSave = () => {
+      flushEmergencyLocalSave();
+      const activeWorld = latestSaveDataRef.current.currentWorld;
+      if (googleUser && activeWorld && activeWorld.worldType !== "debug" && !isFirestoreWritePaused()) {
+        saveWorldToFirestore({
+          ...activeWorld,
+          playerPos: activePlayerPosRef.current,
+          survivalInventory: latestSaveDataRef.current.survivalInventory,
+          chestInventories: latestSaveDataRef.current.chestInventories,
+          furnaceStates: latestSaveDataRef.current.furnaceStates,
+          equippedArmor: latestSaveDataRef.current.equippedArmor,
+          toolEnchantments: latestSaveDataRef.current.toolEnchantments,
+          worldDrops: latestSaveDataRef.current.worldDrops,
+          waypoints: latestSaveDataRef.current.waypoints,
+          updatedAt: Date.now(),
+        }).catch(() => {});
+      }
+    };
 
     window.addEventListener("beforeunload", flushEmergencyLocalSave);
     window.addEventListener("pagehide", flushEmergencyLocalSave);
+    window.addEventListener("app-background", handleAppBackgroundSave);
     document.addEventListener("visibilitychange", handleVisibility);
     return () => {
       window.removeEventListener("beforeunload", flushEmergencyLocalSave);
       window.removeEventListener("pagehide", flushEmergencyLocalSave);
+      window.removeEventListener("app-background", handleAppBackgroundSave);
       document.removeEventListener("visibilitychange", handleVisibility);
     };
-  }, [appState]);
+  }, [appState, googleUser]);
 
   const handleGoogleLogin = async () => {
     if (isGoogleLoginLoading) return;
@@ -9537,9 +9722,34 @@ const App: React.FC = () => {
   );
 
   const handlePickupWorldDrop = useCallback(
-    (drop: WorldDropData) => {
+    async (drop: WorldDropData) => {
+      if (!drop?.id || !mpPacketTrackerRef.current.tryClaimLocalDrop(drop.id)) {
+        return;
+      }
       const itemType = (drop.itemType || drop.blockType || BlockType.DIRT) as BlockType;
       const qty = Math.max(1, drop.count || 1);
+      if (currentWorld && currentWorld.worldType !== "debug") {
+        try {
+          const playerId = multiplayerUserIdRef.current || activeSession || "guest";
+          const res = await authorizedFetch("/api/multiplayer/pickup-drop", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              worldId: currentWorld.id,
+              playerId,
+              seq: mpPacketTrackerRef.current.nextSeq(),
+              dropId: drop.id,
+              itemType,
+              count: qty,
+              dropPos: { x: drop.x, y: drop.y, z: drop.z },
+              playerPos: activePlayerPosRef.current,
+            }),
+          });
+          if (res.status === 409) {
+            return;
+          }
+        } catch {}
+      }
       if (itemType === BlockType.CANDY_COIN_TOKEN) {
         handleFindCandyCoins(qty * 5, lang === "es" ? "Moneda encontrada" : "Token found");
         return;
@@ -9556,7 +9766,7 @@ const App: React.FC = () => {
         setTimeout(() => setHudToast(null), 2200);
       }
     },
-    [handleFindCandyCoins, persistCurrentWorldState, lang]
+    [currentWorld, activeSession, handleFindCandyCoins, persistCurrentWorldState, lang]
   );
 
   const handleFrozenZombieDefeated = useCallback(() => {
@@ -10190,6 +10400,42 @@ const App: React.FC = () => {
       skipInventoryDrop?: boolean
     ) => {
       if (!currentWorld) return;
+
+      if (!isSystemUpdate) {
+        const actionCheck = validateBlockActionBounds({
+          worldId: currentWorld.id,
+          playerId: multiplayerUserIdRef.current || activeSession || "guest",
+          seq: mpPacketTrackerRef.current.nextSeq(),
+          action: blockType === BlockType.AIR ? "break" : "place",
+          x,
+          y,
+          z,
+          blockType,
+          playerPos: activePlayerPosRef.current,
+          isCreative: currentWorld.gameMode === "creative",
+        });
+        if (!actionCheck.ok) {
+          return;
+        }
+        if (currentWorld.worldType !== "debug") {
+          void authorizedFetch("/api/multiplayer/action", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              worldId: currentWorld.id,
+              playerId: multiplayerUserIdRef.current || activeSession || "guest",
+              seq: mpPacketTrackerRef.current.nextSeq(),
+              action: blockType === BlockType.AIR ? "break" : "place",
+              x,
+              y,
+              z,
+              blockType,
+              playerPos: activePlayerPosRef.current,
+              isCreative: currentWorld.gameMode === "creative",
+            }),
+          }).catch(() => {});
+        }
+      }
 
       if (!isSystemUpdate) {
         if (blockType === BlockType.AIR) {
@@ -13693,7 +13939,6 @@ const App: React.FC = () => {
 
     const effectiveIndefCost = getEffectiveIndefPrice(item.priceIndefs);
 
-    // Verify Indef balance BEFORE processing if buying with Indefs
     if (method === "indefs") {
       const indefCost = effectiveIndefCost ?? 999999;
       if (!effectiveIndefCost) {
@@ -13713,63 +13958,80 @@ const App: React.FC = () => {
     purchaseLockRef.current = true;
     try {
       setPaymentStep("processing");
-      await new Promise((resolve) => setTimeout(resolve, 1100));
+      const idempotencyKey = `pay_${item.id}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const cleanCardDigits = cardForm.number.replace(/\s+/g, "");
+      const verifyRes = await authorizedFetch("/api/payments/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          productId: item.id,
+          method,
+          idempotencyKey,
+          clientClaimedPrice: method === "indefs" ? effectiveIndefCost : item.priceUsd,
+          clientIndefBalance: indefCoins,
+          clientHasVip: vipActive,
+          clientHasMvp: mvpActive,
+          cardDigits: method === "card" ? cleanCardDigits : undefined,
+          cardLast4: method === "card" ? cleanCardDigits.slice(-4) : undefined,
+          cardExpiry: method === "card" ? cardForm.expiry : undefined,
+          paypalEmail: method === "paypal" ? paypalEmail.trim() : undefined,
+        }),
+      });
+      const verifiedData = await verifyRes.json().catch(() => null);
+      if (!verifyRes.ok || !verifiedData?.ok || !verifiedData?.receipt) {
+        setPaymentStep("form");
+        setShopCheckoutError(
+          verifiedData?.error ||
+            (lang === "es"
+              ? "El servidor rechazó la validación de la compra. No se realizó ningún cargo."
+              : "Server payment verification failed. No charge was applied.")
+        );
+        return;
+      }
 
-      const txId = "TX-" + Date.now().toString().slice(-6) + "-" + Math.floor(100 + Math.random() * 900);
+      const verifiedReceipt = verifiedData.receipt;
+      const entitlements = verifiedData.entitlements || {};
+      const txId: string = verifiedReceipt.id;
       setTransactionId(txId);
 
       const emailKey = googleUser ? (googleUser.email?.toLowerCase() || "") : "";
-      const finalCurrency = method === "indefs" ? "INDEF" : "USD";
-      const finalAmount = method === "indefs" ? (effectiveIndefCost || 0) : item.priceUsd;
-      const methodLabel =
-        method === "indefs"
-          ? "Indef Wallet"
-          : method === "pay_api"
-            ? "Express Pay"
-            : method === "paypal"
-              ? "PayPal"
-              : "Card";
+      const finalCurrency = verifiedReceipt.currency;
+      const finalAmount = Number(verifiedReceipt.price || 0);
+      const methodLabel = verifiedReceipt.paymentMethod || method;
 
       setLastGiftSummary(null);
       setLastReceiptSummary({
         method: methodLabel,
-        amountText: method === "indefs" ? `${finalAmount.toLocaleString()} Indefs` : `$${item.priceUsd.toFixed(2)} USD`,
+        amountText: finalCurrency === "INDEF" ? `${finalAmount.toLocaleString()} Indefs` : `$${finalAmount.toFixed(2)} USD`,
       });
 
-      // Calculate updated balances & entitlements
-      let nextIndefs = indefCoins;
-      if (method === "indefs" && effectiveIndefCost) {
-        nextIndefs = Math.max(0, indefCoins - effectiveIndefCost);
-      }
-      if (item.indefGrant) {
-        nextIndefs += item.indefGrant;
-      }
-
-      const nextOwned = Array.from(new Set([...ownedShopItems, item.id]));
-      const nextVip = vipActive || item.id === "vip_pass" || item.id === "mvp_plus";
-      const nextMvp = mvpActive || item.id === "mvp_plus";
-      const nextWorldsPass = unlockedWorldsPass || item.id === "unlocked_worlds" || nextVip;
+      const nextIndefs = Math.max(0, indefCoins + Number(entitlements.indefDelta || 0));
+      const nextOwned = Array.from(new Set([...ownedShopItems, ...(entitlements.ownedItems || [item.id])]));
+      const nextVip = vipActive || Boolean(entitlements.vipActive);
+      const nextMvp = mvpActive || Boolean(entitlements.mvpActive);
+      const nextWorldsPass = unlockedWorldsPass || Boolean(entitlements.unlockedWorldsPass) || nextVip;
       const nextRealmPlan: RealmPlanTier =
-        isRealmAdmin || item.id === "realm_plus" || effectiveRealmPlan === "plus"
+        isRealmAdmin || entitlements.realmPlan === "plus" || effectiveRealmPlan === "plus"
           ? "plus"
-          : item.id === "realm_basic"
+          : entitlements.realmPlan === "basic"
             ? "basic"
             : effectiveRealmPlan;
 
       const receiptRecord = {
         id: txId,
         email: emailKey || "guest@local",
-        productId: item.id,
-        productName: item.name,
+        productId: verifiedReceipt.productId,
+        productName: verifiedReceipt.productName,
         price: finalAmount,
         currency: finalCurrency,
         paymentMethod: methodLabel,
-        indefAmount: item.indefGrant || 0,
-        timestamp: Date.now(),
+        indefAmount: verifiedReceipt.indefAmount || 0,
+        timestamp: verifiedReceipt.timestamp || Date.now(),
         status: "completed",
+        serverVerified: true,
+        receiptSignature: verifiedReceipt.receiptSignature,
       };
 
-      // Update local states & storage immediately
       setIndefCoins(nextIndefs);
       setOwnedShopItems(nextOwned);
       setVipActive(nextVip);
@@ -13777,7 +14039,7 @@ const App: React.FC = () => {
       setUnlockedWorldsPass(nextWorldsPass);
       setRealmPlan(nextRealmPlan);
       setPurchaseHistory((prev) => {
-        const nextHist = [receiptRecord, ...prev].slice(0, 30);
+        const nextHist = [receiptRecord, ...prev.filter((x) => x.id !== txId)].slice(0, 30);
         localStorage.setItem("minecraft_purchase_history", JSON.stringify(nextHist));
         return nextHist;
       });
@@ -13840,17 +14102,131 @@ const App: React.FC = () => {
       playPurchaseChime();
       setChatMessages((p) => [
         ...p,
-        `🛍️ [Tienda] Compra verificada: ${item.name} (${method === "indefs" ? `${finalAmount} Indefs` : `$${item.priceUsd.toFixed(2)} USD`}) • Ref ${txId}`
+        `🛍️ [Tienda] Compra verificada en servidor: ${item.name} (${finalCurrency === "INDEF" ? `${finalAmount} Indefs` : `$${finalAmount.toFixed(2)} USD`}) • Ref ${txId}`
       ]);
       setPaymentStep("success");
+    } catch (err) {
+      setPaymentStep("form");
+      setShopCheckoutError(lang === "es" ? "Error de red al validar la compra en el servidor." : "Network error validating purchase.");
     } finally {
       purchaseLockRef.current = false;
     }
   };
 
+  const handleRefundPurchase = async (txId: string) => {
+    try {
+      const res = await authorizedFetch("/api/payments/refund", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ transactionId: txId, reason: "user_requested_refund" }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.ok) {
+        setHudToast(data?.error || (lang === "es" ? "No se pudo procesar el reembolso." : "Refund failed."));
+        setTimeout(() => setHudToast(null), 2600);
+        return;
+      }
+      const reversedProductId = String(data.receipt?.productId || data.reversedProductId || "");
+      const refundDelta =
+        data.receipt?.currency === "INDEF"
+          ? Number(data.receipt.price || 0)
+          : -Number(data.receipt?.indefAmount || 0);
+      const nextIndefs = Math.max(0, indefCoins + refundDelta);
+      const nextOwned = Array.isArray(data.entitlements?.ownedItems)
+        ? data.entitlements.ownedItems
+        : ownedShopItems.filter((id) => id !== reversedProductId);
+      const nextVip =
+        typeof data.entitlements?.vipActive === "boolean"
+          ? data.entitlements.vipActive
+          : (reversedProductId === "vip_pass" || reversedProductId === "mvp_plus"
+              ? nextOwned.includes("mvp_plus") || nextOwned.includes("vip_pass")
+              : vipActive);
+      const nextMvp =
+        typeof data.entitlements?.mvpActive === "boolean"
+          ? data.entitlements.mvpActive
+          : (reversedProductId === "mvp_plus" ? false : mvpActive);
+      const nextWorldsPass =
+        typeof data.entitlements?.unlockedWorldsPass === "boolean"
+          ? data.entitlements.unlockedWorldsPass
+          : (nextVip || nextOwned.includes("unlocked_worlds"));
+      const nextRealmPlan: RealmPlanTier = isRealmAdmin
+        ? "plus"
+        : data.entitlements?.realmPlan
+          ? data.entitlements.realmPlan
+          : nextOwned.includes("realm_plus")
+            ? "plus"
+            : nextOwned.includes("realm_basic")
+              ? "basic"
+              : "none";
+
+      setIndefCoins(nextIndefs);
+      setOwnedShopItems(nextOwned);
+      setVipActive(nextVip);
+      setMvpActive(nextMvp);
+      setUnlockedWorldsPass(nextWorldsPass);
+      setRealmPlan(nextRealmPlan);
+      setPurchaseHistory((prev) => {
+        const nextHist = prev.map((tx) => (tx.id === txId ? { ...tx, status: "refunded", refundedAt: Date.now() } : tx));
+        localStorage.setItem("minecraft_purchase_history", JSON.stringify(nextHist));
+        return nextHist;
+      });
+      localStorage.setItem("minecraft_indef_coins", String(nextIndefs));
+      localStorage.setItem("minecraft_owned_shop_items", JSON.stringify(nextOwned));
+      localStorage.setItem("minecraft_vip_active", String(nextVip));
+      localStorage.setItem("minecraft_mvp_active", String(nextMvp));
+      localStorage.setItem("minecraft_unlocked_worlds", String(nextWorldsPass));
+      localStorage.setItem("minecraft_realm_plan", nextRealmPlan);
+
+      const emailKey = googleUser?.email?.toLowerCase();
+      if (googleUser && emailKey && !isFirestoreWritePaused()) {
+        setDoc(doc(db, "user_roles", emailKey), {
+          indefCoins: nextIndefs,
+          goldCoins: nextIndefs,
+          ownedShopItems: nextOwned,
+          vipActive: nextVip,
+          mvpActive: nextMvp,
+          unlockedWorldsPass: nextWorldsPass,
+          realmPlan: nextRealmPlan,
+        }, { merge: true }).catch(() => {});
+      }
+      setHudToast(lang === "es" ? `↩️ Reembolso aplicado (${txId})` : `↩️ Refunded (${txId})`);
+      setTimeout(() => setHudToast(null), 2600);
+    } catch {}
+  };
+
   const handleActivateFreeRealmBasic = async () => {
     const now = Date.now();
-    const txId = `REALM-FREE-${now.toString().slice(-6)}`;
+    const idempotencyKey = `realm_basic_${now}_${Math.random().toString(36).slice(2, 7)}`;
+    let txId = `REALM-FREE-${now.toString().slice(-6)}`;
+    let receiptSignature: string | undefined;
+    try {
+      const res = await authorizedFetch("/api/payments/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          productId: "realm_basic",
+          method: "free",
+          idempotencyKey,
+        }),
+      });
+      const verified = await res.json().catch(() => null);
+      if (!res.ok || !verified?.ok || !verified?.receipt) {
+        setRealmStatusMsg({
+          type: "err",
+          text: verified?.error || (lang === "es" ? "No se pudo validar Realm Básico." : "Could not verify Basic Realm."),
+        });
+        return;
+      }
+      txId = verified.receipt.id;
+      receiptSignature = verified.receipt.receiptSignature;
+    } catch {
+      setRealmStatusMsg({
+        type: "err",
+        text: lang === "es" ? "Error de conexión validando Realm Básico." : "Network error activating Basic Realm.",
+      });
+      return;
+    }
+
     const nextOwned = Array.from(new Set([...ownedShopItems, "realm_basic"]));
     const nextPlan: RealmPlanTier = effectiveRealmPlan === "plus" ? "plus" : "basic";
     const emailKey = googleUser?.email?.toLowerCase() || "";
@@ -13871,6 +14247,8 @@ const App: React.FC = () => {
       indefAmount: 0,
       timestamp: now,
       status: "completed",
+      serverVerified: true,
+      receiptSignature,
     };
     setPurchaseHistory((prev) => {
       const nextHist = [freeReceipt, ...prev].slice(0, 30);
@@ -14040,16 +14418,16 @@ const App: React.FC = () => {
       setRealmStatusMsg({ type: "err", text: lang === "es" ? "Ya eres el dueño del Realm." : "You are already the Realm owner." });
       return;
     }
-    if (cleanEmail === "lionbastias18@gmail.com") {
+    if (await isVerifiedOwnerEmailAsync(cleanEmail, true)) {
       setRealmStatusMsg({
         type: "ok",
         text: lang === "es"
-          ? "El admin (lionbastias18@gmail.com) puede unirse gratis con tu código sin gastar cupo de amigo."
-          : "Admin (lionbastias18@gmail.com) joins for free without taking a friend slot.",
+          ? "El Dueño Oficial puede unirse gratis con tu código sin gastar cupo de amigo."
+          : "The Official Owner joins for free without taking a friend slot.",
       });
       return;
     }
-    const currentInvited = (realm.invitedEmails || []).filter((e) => e.toLowerCase() !== "lionbastias18@gmail.com");
+    const currentInvited = (realm.invitedEmails || []).filter((e) => e.toLowerCase() !== realm.ownerEmail.toLowerCase());
     if (currentInvited.includes(cleanEmail)) {
       setRealmStatusMsg({ type: "err", text: lang === "es" ? "Ese amigo ya está invitado a este Realm." : "Friend is already invited." });
       return;
@@ -14231,7 +14609,7 @@ const App: React.FC = () => {
     const emailKey = googleUser?.email?.toLowerCase() || "";
     const isOwner = googleUser ? realm.ownerUid === googleUser.uid : true;
     const friendMembers = (realm.memberEmails || []).filter(
-      (e) => e.toLowerCase() !== realm.ownerEmail.toLowerCase() && e.toLowerCase() !== "lionbastias18@gmail.com"
+      (e) => e.toLowerCase() !== realm.ownerEmail.toLowerCase()
     );
 
     if (!isOwner && !isRealmAdmin && emailKey && !friendMembers.includes(emailKey)) {
@@ -14302,7 +14680,7 @@ const App: React.FC = () => {
       const isOwner = realm.ownerUid === googleUser.uid;
       const existingMembers = realm.memberEmails || [];
       const friendMembers = existingMembers.filter(
-        (e) => e.toLowerCase() !== realm.ownerEmail.toLowerCase() && e.toLowerCase() !== "lionbastias18@gmail.com"
+        (e) => e.toLowerCase() !== realm.ownerEmail.toLowerCase()
       );
 
       if (!isOwner && !isRealmAdmin && !friendMembers.includes(emailKey) && friendMembers.length >= realm.maxFriends) {
@@ -14349,9 +14727,8 @@ const App: React.FC = () => {
   };
 
   const handleOwnerGiftComplete = async () => {
-    const ownerEmail = googleUser?.email?.toLowerCase().trim() || "";
-    if (ownerEmail !== "lionbastias18@gmail.com") {
-      setShopCheckoutError(lang === "es" ? "Solo el dueño puede enviar regalos." : "Only the owner can send gifts.");
+    if (!isVerifiedOwner) {
+      setShopCheckoutError(lang === "es" ? "Solo el dueño verificado puede enviar regalos." : "Only the verified owner can send gifts.");
       return;
     }
 
@@ -14372,10 +14749,22 @@ const App: React.FC = () => {
     setShopCheckoutError("");
     setPaymentStep("processing");
 
-    const txId = `GIFT-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`;
-    setTransactionId(txId);
-
     try {
+      const serverGiftRes = await authorizedFetch("/api/rbac/gift", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ productId: item.id, targetEmail }),
+      });
+      const serverGiftData = await serverGiftRes.json().catch(() => null);
+      if (!serverGiftRes.ok || !serverGiftData?.ok) {
+        setPaymentStep("gift");
+        setShopCheckoutError(serverGiftData?.error || (lang === "es" ? "Solo el dueño verificado puede enviar regalos." : "Owner authorization failed."));
+        return;
+      }
+
+      const txId = String(serverGiftData.txId || `GIFT-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`);
+      setTransactionId(txId);
+
       const targetRoleRef = doc(db, "user_roles", targetEmail);
       const existingSnap = await getDoc(targetRoleRef);
       const existingData = existingSnap.exists() ? existingSnap.data() : null;
@@ -14408,7 +14797,7 @@ const App: React.FC = () => {
             ? "basic"
             : curRealmPlan;
       const resolvedRole =
-        targetEmail === "lionbastias18@gmail.com"
+        (await isVerifiedOwnerEmailAsync(targetEmail, true))
           ? "owner"
           : (existingData?.role && ["user", "mod", "staff", "owner"].includes(existingData.role)
               ? existingData.role
@@ -14444,7 +14833,7 @@ const App: React.FC = () => {
         indefAmount: addedIndefs,
         timestamp: Date.now(),
         status: "gifted",
-        giftedBy: "lionbastias18@gmail.com",
+        giftedBy: "Dueño Oficial",
         ...(cleanNote ? { giftNote: cleanNote } : {}),
       };
 
@@ -15267,7 +15656,7 @@ const App: React.FC = () => {
   const renderShopModal = () => {
     if (!isShopOpen) return null;
 
-    const isOwnerGiftAccount = googleUser?.email?.toLowerCase().trim() === "lionbastias18@gmail.com";
+    const isOwnerGiftAccount = isVerifiedOwner;
     const products = getStoreCatalog();
     const visibleProducts =
       shopCategory === "all"
@@ -15536,26 +15925,41 @@ const App: React.FC = () => {
                     <div className="flex flex-col gap-2">
                       {purchaseHistory.map((tx) => {
                         const isGift = tx.currency === "GIFT" || Boolean(tx.giftedBy);
+                        const isRefunded = tx.status === "refunded";
                         return (
                           <div
                             key={tx.id}
                             className={`border rounded-xl p-3 flex flex-wrap items-center justify-between gap-2 ${
-                              isGift
-                                ? "bg-purple-950/35 border-purple-400/35"
-                                : "bg-zinc-900/90 border-white/10"
+                              isRefunded
+                                ? "bg-rose-950/30 border-rose-500/35"
+                                : isGift
+                                  ? "bg-purple-950/35 border-purple-400/35"
+                                  : "bg-zinc-900/90 border-white/10"
                             }`}
                           >
                             <div className="flex items-center gap-3">
                               <div className={`w-9 h-9 rounded-lg border flex items-center justify-center ${
-                                isGift
-                                  ? "bg-purple-500/20 border-purple-400/40 text-purple-300"
-                                  : "bg-emerald-500/15 border-emerald-500/30 text-emerald-400"
+                                isRefunded
+                                  ? "bg-rose-500/20 border-rose-400/40 text-rose-300"
+                                  : isGift
+                                    ? "bg-purple-500/20 border-purple-400/40 text-purple-300"
+                                    : "bg-emerald-500/15 border-emerald-500/30 text-emerald-400"
                               }`}>
-                                <i className={`fas ${isGift ? "fa-gift" : "fa-check"}`} />
+                                <i className={`fas ${isRefunded ? "fa-rotate-left" : isGift ? "fa-gift" : "fa-check"}`} />
                               </div>
                               <div>
-                                <p className="text-xs font-black text-white flex items-center gap-2">
+                                <p className="text-xs font-black text-white flex flex-wrap items-center gap-1.5">
                                   <span>{tx.productName}</span>
+                                  {tx.serverVerified && !isRefunded && (
+                                    <span className="text-[8px] px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/40 text-emerald-200 font-mono uppercase">
+                                      {lang === "es" ? "Verificado" : "Verified"}
+                                    </span>
+                                  )}
+                                  {isRefunded && (
+                                    <span className="text-[8px] px-1.5 py-0.5 rounded bg-rose-500/25 border border-rose-400/40 text-rose-200 font-mono uppercase">
+                                      {lang === "es" ? "Reembolsado" : "Refunded"}
+                                    </span>
+                                  )}
                                   {isGift && (
                                     <span className="text-[9px] px-1.5 py-0.5 rounded bg-purple-500/30 border border-purple-400/40 text-purple-200 font-mono uppercase">
                                       {lang === "es" ? "Regalo" : "Gift"}
@@ -15563,7 +15967,7 @@ const App: React.FC = () => {
                                   )}
                                 </p>
                                 <p className="text-[10px] font-mono text-zinc-400">
-                                  {tx.id} • {isGift ? `${lang === "es" ? "De" : "From"} ${tx.giftedBy || "Owner"}` : (tx.paymentMethod || "Verified")} •{" "}
+                                  {tx.id} • {isGift ? `${lang === "es" ? "De Dueño Oficial" : "From Official Owner"}` : (tx.paymentMethod || "Verified")} •{" "}
                                   {new Date(tx.timestamp).toLocaleString()}
                                 </p>
                                 {tx.giftNote && (
@@ -15573,15 +15977,26 @@ const App: React.FC = () => {
                                 )}
                               </div>
                             </div>
-                            <span className={`font-mono text-xs font-black tabular-nums ${isGift ? "text-purple-300" : "text-emerald-300"}`}>
-                              {isGift
-                                ? (lang === "es" ? "REGALADO" : "GIFTED")
-                                : tx.currency === "BONUS"
-                                  ? (lang === "es" ? "RECLAMADO" : "CLAIMED")
-                                  : tx.currency === "INDEF"
-                                    ? `${Number(tx.price).toLocaleString()} Indefs`
-                                    : `$${Number(tx.price).toFixed(2)} USD`}
-                            </span>
+                            <div className="flex items-center gap-2">
+                              <span className={`font-mono text-xs font-black tabular-nums ${isRefunded ? "text-rose-300 line-through" : isGift ? "text-purple-300" : "text-emerald-300"}`}>
+                                {isGift
+                                  ? (lang === "es" ? "REGALADO" : "GIFTED")
+                                  : tx.currency === "BONUS"
+                                    ? (lang === "es" ? "RECLAMADO" : "CLAIMED")
+                                    : tx.currency === "INDEF"
+                                      ? `${Number(tx.price).toLocaleString()} Indefs`
+                                      : `$${Number(tx.price).toFixed(2)} USD`}
+                              </span>
+                              {!isGift && !isRefunded && tx.serverVerified && Number(tx.price) > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleRefundPurchase(tx.id)}
+                                  className="px-2 py-1 rounded-lg bg-zinc-800 hover:bg-rose-600/80 border border-white/10 text-[9px] font-mono font-bold text-zinc-200 uppercase cursor-pointer transition"
+                                >
+                                  {lang === "es" ? "Reembolsar" : "Refund"}
+                                </button>
+                              )}
+                            </div>
                           </div>
                         );
                       })}
@@ -16675,7 +17090,7 @@ const App: React.FC = () => {
                       </li>
                       <li className="flex items-center gap-2">
                         <i className="fas fa-crown text-yellow-400" />
-                        <span>Admin (lionbastias18@gmail.com) entra gratis</span>
+                        <span>Dueño Oficial entra gratis</span>
                       </li>
                     </ul>
                   </div>
@@ -16725,7 +17140,7 @@ const App: React.FC = () => {
                       </li>
                       <li className="flex items-center gap-2">
                         <i className="fas fa-crown text-yellow-400" />
-                        <span>Admin (lionbastias18@gmail.com) entra gratis</span>
+                        <span>Dueño Oficial entra gratis</span>
                       </li>
                     </ul>
                   </div>
@@ -16807,7 +17222,7 @@ const App: React.FC = () => {
                   </form>
                   {isRealmAdmin && (
                     <p className="text-[10px] font-mono text-yellow-300/90">
-                      👑 Como admin (lionbastias18@gmail.com) te unes gratis a cualquier Realm sin ocupar cupo de amigo.
+                      👑 Como Dueño Oficial te unes gratis a cualquier Realm sin ocupar cupo de amigo.
                     </p>
                   )}
                 </div>
@@ -16847,7 +17262,7 @@ const App: React.FC = () => {
             {realmsTab === "admin" && isRealmAdmin && (
               <div className="flex flex-col gap-3">
                 <div className="bg-yellow-500/10 border border-yellow-400/35 rounded-xl p-3 text-xs text-yellow-200 font-mono">
-                  👑 Panel Admin (lionbastias18@gmail.com): puedes unirte gratis a cualquiera de los Realms creados sin costo ni límite de cupos.
+                  👑 Panel de Dueño Oficial: puedes unirte gratis a cualquiera de los Realms creados sin costo ni límite de cupos.
                 </div>
                 {allAdminRealms.length === 0 ? (
                   <div className="py-10 text-center text-zinc-500 text-xs">No hay Realms registrados aún en Firestore.</div>
@@ -16856,7 +17271,7 @@ const App: React.FC = () => {
                     {allAdminRealms.map((r) => {
                       const worldCount = (r.worldsMeta || []).length;
                       const friendCount = (r.memberEmails || []).filter(
-                        (e) => e.toLowerCase() !== r.ownerEmail.toLowerCase() && e.toLowerCase() !== "lionbastias18@gmail.com"
+                        (e) => e.toLowerCase() !== r.ownerEmail.toLowerCase()
                       ).length;
                       const targetWorldId = r.activeWorldId || r.worldIds?.[0] || r.worldsMeta?.[0]?.id;
                       return (
@@ -16978,11 +17393,11 @@ const App: React.FC = () => {
                       const realm = activeInspectRealm;
                       const isOwner = googleUser ? realm.ownerUid === googleUser.uid : realm.ownerEmail === "guest@local";
                       const canManage = isOwner || isRealmAdmin;
-                      const invitedList = (realm.invitedEmails || []).filter((e) => e.toLowerCase() !== "lionbastias18@gmail.com");
+                      const invitedList = (realm.invitedEmails || []).filter((e) => e.toLowerCase() !== realm.ownerEmail.toLowerCase());
                       const friendMembers = (realm.memberEmails || []).filter(
-                        (e) => e.toLowerCase() !== realm.ownerEmail.toLowerCase() && e.toLowerCase() !== "lionbastias18@gmail.com"
+                        (e) => e.toLowerCase() !== realm.ownerEmail.toLowerCase()
                       );
-                      const hasAdminJoined = (realm.memberEmails || []).some((e) => e.toLowerCase() === "lionbastias18@gmail.com");
+                      const hasAdminJoined = isRealmAdmin && !isOwner && (realm.memberEmails || []).length > friendMembers.length;
                       const realmWorlds = realm.worldsMeta || [];
 
                       return (
@@ -17426,22 +17841,39 @@ const App: React.FC = () => {
                                 </span>
                               )}
                             </span>
-                            <span className="text-[9.5px] text-zinc-500">{u.email}</span>
+                            <span className="text-[9.5px] text-zinc-500">
+                              {u.role === "owner" && !isSelf
+                                ? (lang === "es" ? "Cuenta Protegida" : "Protected Account")
+                                : (isSelf || isVerifiedOwner)
+                                  ? u.email
+                                  : maskEmailForPublicDisplay(u.email)}
+                            </span>
                           </div>
                         </td>
                         <td className="py-3.5 px-4 text-left">
-                          {/* Role Selection for lionbastias18@gmail.com */}
-                          {googleUser?.email?.toLowerCase() === "lionbastias18@gmail.com" ? (
+                          {isVerifiedOwner && u.role !== "owner" ? (
                             <select
                               value={u.role || "user"}
                               onChange={async (e) => {
                                 const newRole = e.target.value;
+                                if (!canAssignRole(isVerifiedOwner, newRole)) return;
                                 const targetEmail = u.email.toLowerCase().trim();
                                 try {
+                                  const res = await authorizedFetch("/api/rbac/assign-role", {
+                                    method: "POST",
+                                    headers: { "Content-Type": "application/json" },
+                                    body: JSON.stringify({ targetEmail, targetRole: newRole }),
+                                  });
+                                  const data = await res.json().catch(() => null);
+                                  if (!res.ok || !data?.ok) {
+                                    setLeaderboardToast(data?.error || (lang === "es" ? "Sin permiso para cambiar roles." : "Permission denied."));
+                                    setTimeout(() => setLeaderboardToast(null), 3500);
+                                    return;
+                                  }
                                   await setDoc(doc(db, "user_roles", targetEmail), {
                                     role: newRole
                                   }, { merge: true });
-                                  setLeaderboardToast(lang === "es" ? `¡Rol de ${targetEmail} cambiado a ${newRole.toUpperCase()}!` : `Role of ${targetEmail} changed to ${newRole.toUpperCase()}!`);
+                                  setLeaderboardToast(lang === "es" ? `¡Rol actualizado a ${newRole.toUpperCase()}!` : `Role updated to ${newRole.toUpperCase()}!`);
                                   setTimeout(() => setLeaderboardToast(null), 3500);
                                   logUserActivity(`Actualizó rol del usuario ${targetEmail} a ${newRole} desde la clasificación`);
                                 } catch (err) {
@@ -17454,7 +17886,6 @@ const App: React.FC = () => {
                               <option value="user">Usuario</option>
                               <option value="mod">Mod</option>
                               <option value="staff">Staff</option>
-                              <option value="owner">Owner</option>
                             </select>
                           ) : (
                             // Beautiful static role badge for others
@@ -19768,6 +20199,132 @@ const App: React.FC = () => {
               {/* 1. GRÁFICOS */}
               {settingsSection === "graphics" && (
                 <>
+                  {/* Motor Inteligente de Detección & Perfil Gráfico */}
+                  <div className="voxel-card p-4 flex flex-col gap-3">
+                    <div className="flex items-center justify-between flex-wrap gap-2">
+                      <span className="text-cyan-300 text-xs font-black uppercase tracking-wider flex items-center gap-2">
+                        <i className="fas fa-sliders" />
+                        <span>{lang === "es" ? "Perfil Gráfico y Hardware Real" : "Graphics Profile & Hardware"}</span>
+                      </span>
+                      <span className="text-[10px] font-mono text-zinc-300 bg-zinc-950 px-2.5 py-0.5 border border-white/10">
+                        {deviceCapabilities.cores} CPU · {deviceCapabilities.ramTierGb >= 8 ? "8+ GB RAM" : `${deviceCapabilities.ramTierGb} GB RAM`} · {deviceCapabilities.webgl2 ? "WebGL2" : "WebGL1"}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                      {([
+                        { id: "auto" as GraphicsProfileId, label: lang === "es" ? "Automático" : "Auto" },
+                        { id: "low" as GraphicsProfileId, label: lang === "es" ? "Bajo" : "Low" },
+                        { id: "medium" as GraphicsProfileId, label: lang === "es" ? "Medio" : "Medium" },
+                        { id: "high" as GraphicsProfileId, label: lang === "es" ? "Alto" : "High" },
+                        { id: "custom" as GraphicsProfileId, label: lang === "es" ? "Personalizado" : "Custom" },
+                      ]).map((prof) => (
+                        <button
+                          key={prof.id}
+                          type="button"
+                          onClick={() => {
+                            resumeAudio();
+                            playUiClickSound("tap");
+                            const nextCfg = resolveGraphicsProfileConfig(prof.id, perfConfig, deviceCapabilities);
+                            setPerfConfig(nextCfg);
+                            localStorage.setItem("minecraft_performance_config", JSON.stringify(nextCfg));
+                          }}
+                          className={`voxel-btn px-2 py-2 text-[11px] font-black uppercase ${
+                            (perfConfig.qualityProfile || "auto") === prof.id ? "voxel-btn-cyan" : ""
+                          }`}
+                        >
+                          {prof.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1">
+                      <div className="voxel-inset p-3 flex flex-col gap-1.5">
+                        <span className="text-zinc-200 font-bold text-xs">{lang === "es" ? "Objetivo FPS" : "Target FPS"}</span>
+                        <div className="grid grid-cols-3 gap-1.5">
+                          {([30, 45, 60] as TargetFps[]).map((fpsVal) => (
+                            <button
+                              key={fpsVal}
+                              type="button"
+                              onClick={() => {
+                                resumeAudio();
+                                playUiClickSound("tap");
+                                const updated: PerformanceConfig = {
+                                  ...perfConfig,
+                                  qualityProfile: perfConfig.qualityProfile === "auto" ? "custom" : (perfConfig.qualityProfile || "custom"),
+                                  targetFps: fpsVal,
+                                };
+                                setPerfConfig(updated);
+                                localStorage.setItem("minecraft_performance_config", JSON.stringify(updated));
+                              }}
+                              className={`voxel-btn px-2 py-1.5 text-[11px] font-mono font-black ${
+                                (perfConfig.targetFps || 45) === fpsVal ? "voxel-btn-primary" : ""
+                              }`}
+                            >
+                              {fpsVal}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="voxel-inset p-3 flex flex-col gap-1.5">
+                        <div className="flex justify-between items-center">
+                          <span className="text-zinc-200 font-bold text-xs">{lang === "es" ? "Resolución" : "Resolution Scale"}</span>
+                          <span className="text-amber-300 font-mono font-black text-[10px]">
+                            {Math.round((perfConfig.resolutionScale ?? 1) * 100)}%
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min="0.65"
+                          max="1.25"
+                          step="0.05"
+                          value={perfConfig.resolutionScale ?? 1}
+                          onChange={(e) => {
+                            const updated: PerformanceConfig = {
+                              ...perfConfig,
+                              qualityProfile: "custom",
+                              resolutionScale: Number(e.target.value),
+                            };
+                            setPerfConfig(updated);
+                            localStorage.setItem("minecraft_performance_config", JSON.stringify(updated));
+                          }}
+                          className="w-full accent-cyan-400 h-2 bg-zinc-800 cursor-pointer"
+                        />
+                      </div>
+
+                      <div className="voxel-inset p-3 flex flex-col justify-between gap-2">
+                        <span className="text-zinc-200 font-bold text-xs">
+                          {lang === "es" ? "Control Térmico / Eco" : "Thermal Protection"}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            resumeAudio();
+                            playUiClickSound("tap");
+                            const updated: PerformanceConfig = {
+                              ...perfConfig,
+                              thermalProtection: !(perfConfig.thermalProtection ?? true),
+                            };
+                            setPerfConfig(updated);
+                            localStorage.setItem("minecraft_performance_config", JSON.stringify(updated));
+                          }}
+                          className={`voxel-btn w-full px-3 text-xs ${
+                            (perfConfig.thermalProtection ?? true) ? "voxel-btn-primary" : ""
+                          }`}
+                        >
+                          {(perfConfig.thermalProtection ?? true)
+                            ? (lang === "es" ? "ACTIVO (Anti-Calor)" : "ACTIVE (Cool)")
+                            : (lang === "es" ? "DESACTIVADO" : "OFF")}
+                        </button>
+                      </div>
+                    </div>
+
+                    <p className="text-[10px] font-mono text-zinc-400">
+                      GPU: {deviceCapabilities.gpuRenderer} · {lang === "es" ? deviceCapabilities.summaryEs : deviceCapabilities.summaryEn}
+                    </p>
+                  </div>
+
                   <div className="voxel-card p-4 flex flex-col gap-3">
                     <div className="flex items-center justify-between flex-wrap gap-2">
                       <span className="text-emerald-300 text-xs font-black uppercase tracking-wider flex items-center gap-2">
@@ -20038,12 +20595,16 @@ const App: React.FC = () => {
                     {perfTelemetry ? (
                       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center font-mono">
                         <div className="voxel-inset p-3">
-                          <div className="text-[10px] text-zinc-400">FPS</div>
-                          <div className="text-base font-black text-emerald-300">{perfTelemetry.fps}</div>
+                          <div className="text-[10px] text-zinc-400">FPS / OBJ</div>
+                          <div className="text-base font-black text-emerald-300">
+                            {perfTelemetry.fps} / {perfTelemetry.targetFps || perfConfig.targetFps || 45}
+                          </div>
                         </div>
                         <div className="voxel-inset p-3">
-                          <div className="text-[10px] text-zinc-400">PERFIL</div>
-                          <div className="text-base font-black text-cyan-300 uppercase">{perfTelemetry.tier}</div>
+                          <div className="text-[10px] text-zinc-400">TÉRMICO</div>
+                          <div className="text-base font-black text-cyan-300 uppercase">
+                            L{perfTelemetry.thermalLevel ?? 0} · {Math.round((perfTelemetry.resolutionScale ?? perfConfig.resolutionScale ?? 1) * 100)}%
+                          </div>
                         </div>
                         <div className="voxel-inset p-3">
                           <div className="text-[10px] text-zinc-400">CHUNKS</div>
@@ -20052,16 +20613,36 @@ const App: React.FC = () => {
                         <div className="voxel-inset p-3">
                           <div className="text-[10px] text-zinc-400">RAM</div>
                           <div className="text-base font-black text-amber-300">
-                            {perfTelemetry.heapMb !== null ? `${perfTelemetry.heapMb}MB` : perfTelemetry.tier.toUpperCase()}
+                            {perfTelemetry.heapMb !== null ? `${perfTelemetry.heapMb}MB` : `${deviceCapabilities.ramTierGb}GB`}
                           </div>
                         </div>
                       </div>
                     ) : (
                       <p className="text-xs font-mono text-zinc-400 voxel-inset p-3">
                         {lang === "es"
-                          ? "Entra a un mundo para medir FPS, DPR adaptativo y limpieza automática de chunks."
-                          : "Enter a world to view live FPS, adaptive DPR, and LRU chunk trimming."}
+                          ? `Entra a un mundo para medir FPS (objetivo ${perfConfig.targetFps || 45}), gobernador térmico y ventana ${multiWindowState.active ? "flotante" : "completa"}.`
+                          : `Enter a world to measure live FPS (${perfConfig.targetFps || 45} target), thermal governor, and viewport adaptation.`}
                       </p>
+                    )}
+                    {appIntegrityReport && (
+                      <div className="voxel-inset p-3 flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono">
+                        <span className="text-zinc-300 font-bold">
+                          <i className="fas fa-shield-check mr-1.5 text-emerald-400" />
+                          {lang === "es" ? "Integridad APK / App:" : "App / APK Integrity:"}{" "}
+                          <strong className={
+                            appIntegrityReport.classification === "official_play"
+                              ? "text-emerald-300"
+                              : appIntegrityReport.classification === "test_debug"
+                                ? "text-amber-300"
+                                : "text-rose-300"
+                          }>
+                            {lang === "es" ? appIntegrityReport.labelEs : appIntegrityReport.labelEn}
+                          </strong>
+                        </span>
+                        <span className="text-zinc-400">
+                          {appIntegrityReport.packageName} ({appIntegrityReport.platform})
+                        </span>
+                      </div>
                     )}
                   </div>
 
@@ -22617,6 +23198,7 @@ const App: React.FC = () => {
         celebrateTrigger={celebrateTrigger}
         interactTrigger={interactTrigger}
         localAnimStateRef={localAnimStateRef}
+        isAppBackgrounded={isAppBackgrounded || appState !== "playing"}
         onPerfTelemetry={setPerfTelemetry}
         geminiAgentConfig={geminiAgentConfig}
         geminiAgentPosRef={geminiAgentPosRef}
@@ -26230,7 +26812,7 @@ const App: React.FC = () => {
                 )}
 
                 {/* Staff / Mod Biome Config */}
-                {(userRole === "staff" || userRole === "mod" || googleUser?.email?.toLowerCase() === "lionbastias18@gmail.com") && (
+                {(userRole === "staff" || userRole === "mod" || isVerifiedOwner) && (
                   <div className="voxel-card rounded-2xl p-3.5 flex flex-col gap-2.5">
                     <span className="text-xs font-black uppercase tracking-wider text-emerald-400 flex items-center gap-1.5">
                       <i className="fas fa-tree text-emerald-400" />
@@ -26333,8 +26915,8 @@ const App: React.FC = () => {
                   </div>
                 )}
 
-                {/* Owner RBAC Panel (strictly for lionbastias18@gmail.com) */}
-                {googleUser?.email?.toLowerCase() === "lionbastias18@gmail.com" && (
+                {/* Verified Owner RBAC Panel */}
+                {isVerifiedOwner && (
                   <div className="voxel-card border-red-500/40 rounded-2xl p-3.5 flex flex-col gap-2.5">
                     <span className="text-xs font-black uppercase tracking-wider text-red-400 flex items-center justify-between">
                       <span className="flex items-center gap-1.5">
@@ -26372,9 +26954,20 @@ const App: React.FC = () => {
                             const roleSelect = document.getElementById("role_assign_select") as HTMLSelectElement;
                             const targetEmail = (emailInput?.value || "").toLowerCase().trim();
                             const targetRole = roleSelect?.value || "user";
-                            if (!targetEmail) return;
+                            if (!targetEmail || !canAssignRole(isVerifiedOwner, targetRole)) return;
 
                             try {
+                              const res = await authorizedFetch("/api/rbac/assign-role", {
+                                method: "POST",
+                                headers: { "Content-Type": "application/json" },
+                                body: JSON.stringify({ targetEmail, targetRole }),
+                              });
+                              const data = await res.json().catch(() => null);
+                              if (!res.ok || !data?.ok) {
+                                setHudToast(data?.error || (lang === "es" ? "No autorizado para asignar rol." : "Not authorized."));
+                                setTimeout(() => setHudToast(null), 3200);
+                                return;
+                              }
                               await setDoc(doc(db, "user_roles", targetEmail), {
                                 email: targetEmail,
                                 role: targetRole,
@@ -26581,7 +27174,7 @@ const App: React.FC = () => {
         onClose={() => setIsAddonsHubOpen(false)}
         lang={lang === "en" ? "en" : "es"}
         indefCoins={indefCoins}
-        isOwnerGiftAccount={googleUser?.email?.toLowerCase() === "lionbastias18@gmail.com"}
+        isOwnerGiftAccount={isVerifiedOwner}
         installedAddons={installedAddons}
         customAddons={customAddons}
         activeWorldAddons={currentWorld?.activeAddons || []}

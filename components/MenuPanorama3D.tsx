@@ -1022,18 +1022,24 @@ export const MenuPanorama3D: React.FC<MenuPanorama3DProps> = ({
     container.addEventListener("touchend", onTouchEndOrCancel);
     container.addEventListener("touchcancel", onTouchEndOrCancel);
 
-    // 10. Adaptive Animation Loop (throttled cleanly on software GL to prevent main-thread saturation)
+    // 10. Adaptive Animation Loop (throttled cleanly on software GL and suspended on background/floating minimize)
     let animationFrameId = 0;
     let disposed = false;
+    let isNativeBackgrounded = false;
     let lastRenderTs = performance.now();
     let elapsedTotal = 0;
     let autoYaw = 0;
     const minFrameMs = isSoftwareGl ? 45 : 16;
 
+    const onMenuAppBg = () => { isNativeBackgrounded = true; };
+    const onMenuAppFg = () => { isNativeBackgrounded = false; lastRenderTs = performance.now(); };
+    window.addEventListener("app-background", onMenuAppBg);
+    window.addEventListener("app-foreground", onMenuAppFg);
+
     const animate = (now: number) => {
       if (disposed) return;
       animationFrameId = requestAnimationFrame(animate);
-      if (typeof document !== "undefined" && document.hidden) {
+      if (isNativeBackgrounded || (typeof document !== "undefined" && document.hidden)) {
         lastRenderTs = now;
         return;
       }
@@ -1163,6 +1169,8 @@ export const MenuPanorama3D: React.FC<MenuPanorama3DProps> = ({
       cancelAnimationFrame(animationFrameId);
       resizeObserver?.disconnect();
       window.removeEventListener("resize", handleResize);
+      window.removeEventListener("app-background", onMenuAppBg);
+      window.removeEventListener("app-foreground", onMenuAppFg);
       container?.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("pointermove", onPointerMove);
       window.removeEventListener("pointerup", onPointerUpOrCancel);

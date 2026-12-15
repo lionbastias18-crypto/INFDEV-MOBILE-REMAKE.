@@ -37,7 +37,8 @@
   },
   "devDependencies": {
     "@capacitor/android": "^8.4.0",
-    "@capacitor/cli": "^8.4.0"
+    "@capacitor/cli": "^8.4.0",
+    "@firebase/eslint-plugin-security-rules": "^0.0.2"
   },
   "engines": {
     "node": ">=22.0.0"

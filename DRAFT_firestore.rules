@@ -2,14 +2,14 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // 1. Global Safety Net
+    // 1. Global Safety Net (Default Deny)
     match /{document=**} {
       allow read, write: if false;
     }
 
-    // Connection test path
+    // Startup connection check path
     match /test/{testId} {
-      allow read: if true;
+      allow get: if true;
     }
 
     // --- Core Security Helpers ---
@@ -17,22 +17,28 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    function isValidId(id) {
-      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    function isEmailVerified() {
+      return isSignedIn() &&
+             'email' in request.auth.token &&
+             request.auth.token.email_verified == true;
     }
 
-    function isLion() {
-      return isSignedIn() && 
-             'email' in request.auth.token && 
-             (request.auth.token.email.lower() == "lionbastias18@gmail.com" || request.auth.token.email == "lionbastias18@gmail.com");
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    // Verified Official Owner check using SHA-256 digest (Base64) — ZERO plaintext email stored in rules
+    function isVerifiedOwner() {
+      return isEmailVerified() &&
+             hashing.sha256(request.auth.token.email.lower().toUtf8()).toBase64() == "hqDxm7vr/c4p6ylSwmsRVzjNNWKvjWVl3mHOZ3cCNdg=";
     }
 
     function isStaffOrMod() {
-      return isSignedIn() && 
-             'email' in request.auth.token && (
-               isLion() || 
-               exists(/databases/$(database)/documents/user_roles/$(request.auth.token.email))
-             );
+      return isVerifiedOwner() || (
+        isEmailVerified() &&
+        exists(/databases/$(database)/documents/user_roles/$(request.auth.token.email.lower())) &&
+        get(/databases/$(database)/documents/user_roles/$(request.auth.token.email.lower())).data.role in ['mod', 'staff', 'owner']
+      );
     }
 
     // --- Entity Validation Helpers ---
@@ -47,7 +53,7 @@ service cloud.firestore {
     // Validates a UserRole document
     function isValidUserRole(data) {
       return (!('email' in data) || (data.email is string && data.email.size() <= 128)) &&
-             (!('role' in data) || (data.role is string && (data.role == "user" || data.role == "mod" || data.role == "staff" || data.role == "owner"))) &&
+             (!('role' in data) || (data.role is string && data.role in ['user', 'mod', 'staff', 'owner'])) &&
              (!('biomeSurface' in data) || data.biomeSurface is number) &&
              (!('biomeUnderground' in data) || data.biomeUnderground is number) &&
              (!('biomeFlora' in data) || data.biomeFlora is number) &&
@@ -60,14 +66,14 @@ service cloud.firestore {
              (!('vipActive' in data) || data.vipActive is bool) &&
              (!('mvpActive' in data) || data.mvpActive is bool) &&
              (!('unlockedWorldsPass' in data) || data.unlockedWorldsPass is bool) &&
-             (!('goldCoins' in data) || data.goldCoins is number) &&
+             (!('goldCoins' in data) || (data.goldCoins is number && data.goldCoins >= 0)) &&
              (!('indefCoins' in data) || (data.indefCoins is number && data.indefCoins >= 0)) &&
-             (!('ownedShopItems' in data) || (data.ownedShopItems is list && data.ownedShopItems.size() <= 100)) &&
+             (!('ownedShopItems' in data) || (data.ownedShopItems is list && data.ownedShopItems.size() <= 100 && (data.ownedShopItems.size() == 0 || data.ownedShopItems[0] is string))) &&
              (!('characterSkin' in data) || (data.characterSkin is string && data.characterSkin.size() <= 64)) &&
              (!('customSkin' in data) || data.customSkin is map) &&
-             (!('realmPlan' in data) || (data.realmPlan is string && (data.realmPlan == "none" || data.realmPlan == "basic" || data.realmPlan == "plus"))) &&
+             (!('realmPlan' in data) || (data.realmPlan is string && data.realmPlan in ['none', 'basic', 'plus'])) &&
              (!('candyCoins' in data) || (data.candyCoins is number && data.candyCoins >= 0)) &&
-             (!('ownedHolidayItems' in data) || (data.ownedHolidayItems is list && data.ownedHolidayItems.size() <= 100)) &&
+             (!('ownedHolidayItems' in data) || (data.ownedHolidayItems is list && data.ownedHolidayItems.size() <= 100 && (data.ownedHolidayItems.size() == 0 || data.ownedHolidayItems[0] is string))) &&
              (!('savedOutfits' in data) || (data.savedOutfits is list && data.savedOutfits.size() <= 16)) &&
              (!('christmasProgress' in data) || data.christmasProgress is map) &&
              (!('playerProgression' in data) || data.playerProgression is map) &&
@@ -108,13 +114,17 @@ service cloud.firestore {
 
     // Validates a UserPurchase / Gift document
     function isValidUserPurchase(data) {
-      return data.id is string &&
-             data.id.size() <= 128 &&
+      return data.keys().hasAll(['id', 'email', 'productId', 'productName', 'price', 'timestamp']) &&
+             data.keys().hasOnly(['id', 'email', 'productId', 'productName', 'price', 'currency', 'paymentMethod', 'indefAmount', 'timestamp', 'status', 'giftedBy', 'giftNote', 'serverVerified', 'receiptSignature', 'idempotencyKey', 'refundedAt']) &&
+             isValidId(data.id) &&
              data.email is string &&
+             data.email.size() >= 3 &&
              data.email.size() <= 128 &&
              data.productId is string &&
+             data.productId.size() >= 1 &&
              data.productId.size() <= 64 &&
              data.productName is string &&
+             data.productName.size() >= 1 &&
              data.productName.size() <= 128 &&
              data.price is number &&
              data.price >= 0 &&
@@ -122,50 +132,96 @@ service cloud.firestore {
              (!('currency' in data) || (data.currency is string && data.currency.size() <= 16)) &&
              (!('paymentMethod' in data) || (data.paymentMethod is string && data.paymentMethod.size() <= 64)) &&
              (!('indefAmount' in data) || (data.indefAmount is number && data.indefAmount >= 0)) &&
-             (!('status' in data) || (data.status is string && data.status.size() <= 32)) &&
+             (!('status' in data) || (data.status is string && data.status in ['completed', 'verified', 'gifted', 'refunded'])) &&
              (!('giftedBy' in data) || (data.giftedBy is string && data.giftedBy.size() <= 128)) &&
-             (!('giftNote' in data) || (data.giftNote is string && data.giftNote.size() <= 200));
+             (!('giftNote' in data) || (data.giftNote is string && data.giftNote.size() <= 200)) &&
+             (!('serverVerified' in data) || data.serverVerified is bool) &&
+             (!('receiptSignature' in data) || (data.receiptSignature is string && data.receiptSignature.size() <= 128)) &&
+             (!('idempotencyKey' in data) || (data.idempotencyKey is string && data.idempotencyKey.size() <= 128)) &&
+             (!('refundedAt' in data) || data.refundedAt is number);
     }
 
     // Validates an ActivityLog document
     function isValidActivityLog(data) {
-      return data.id is string &&
-             data.id.size() <= 128 &&
+      return data.keys().hasAll(['id', 'playerEmail', 'playerName', 'action', 'timestamp']) &&
+             data.keys().hasOnly(['id', 'playerEmail', 'playerName', 'action', 'timestamp']) &&
+             isValidId(data.id) &&
              data.playerEmail is string &&
              data.playerEmail.size() <= 128 &&
              data.playerName is string &&
              data.playerName.size() <= 128 &&
              data.action is string &&
+             data.action.size() >= 1 &&
              data.action.size() <= 500 &&
              data.timestamp is number;
     }
 
     // Validates an ActivePlayer presence document
     function isValidActivePlayer(data) {
-      return data.id is string &&
-             data.id.size() <= 128 &&
+      return isValidId(data.id) &&
              data.email is string &&
              data.email.size() <= 128 &&
              data.name is string &&
+             data.name.size() >= 1 &&
              data.name.size() <= 128 &&
              data.pos is map &&
              data.lastActive is number &&
              (!('yaw' in data) || data.yaw is number) &&
              (!('pitch' in data) || data.pitch is number) &&
-             (!('skinId' in data) || data.skinId is string) &&
+             (!('skinId' in data) || (data.skinId is string && data.skinId.size() <= 64)) &&
              (!('customSkin' in data) || data.customSkin is map) &&
              (!('heldBlock' in data) || data.heldBlock is number) &&
              (!('attackSeq' in data) || data.attackSeq is number) &&
-             (!('dimension' in data) || data.dimension is string);
+             (!('dimension' in data) || (data.dimension is string && data.dimension.size() <= 32)) &&
+             (!('equippedArmor' in data) || data.equippedArmor is map) &&
+             (!('emoteId' in data) || (data.emoteId is string && data.emoteId.size() <= 32)) &&
+             (!('animState' in data) || data.animState is map);
+    }
+
+    // Validates an OnlinePlayer lobby presence document
+    function isValidOnlinePlayer(data) {
+      return isValidId(data.id) &&
+             data.name is string &&
+             data.name.size() >= 1 &&
+             data.name.size() <= 128 &&
+             data.email is string &&
+             data.email.size() <= 128 &&
+             data.lastActive is number &&
+             (!('worldId' in data) || data.worldId == null || (data.worldId is string && data.worldId.size() <= 128)) &&
+             (!('worldName' in data) || data.worldName == null || (data.worldName is string && data.worldName.size() <= 128)) &&
+             (!('dimension' in data) || data.dimension == null || (data.dimension is string && data.dimension.size() <= 32));
+    }
+
+    // Validates a Friendship document
+    function isValidFriendship(data) {
+      return data.keys().hasAll(['id', 'senderId', 'senderName', 'receiverId', 'status', 'timestamp']) &&
+             data.keys().hasOnly(['id', 'senderId', 'senderName', 'receiverId', 'receiverName', 'status', 'timestamp']) &&
+             isValidId(data.id) &&
+             data.senderId is string &&
+             data.senderId.size() >= 1 &&
+             data.senderId.size() <= 128 &&
+             data.senderName is string &&
+             data.senderName.size() >= 1 &&
+             data.senderName.size() <= 128 &&
+             data.receiverId is string &&
+             data.receiverId.size() >= 1 &&
+             data.receiverId.size() <= 128 &&
+             (!('receiverName' in data) || (data.receiverName is string && data.receiverName.size() <= 128)) &&
+             data.status is string &&
+             data.status in ['pending', 'accepted'] &&
+             data.timestamp is number;
     }
 
     // Validates a WorldMessage chat document
     function isValidWorldMessage(data) {
-      return data.id is string &&
-             data.id.size() <= 128 &&
+      return data.keys().hasAll(['id', 'senderId', 'senderName', 'text', 'timestamp']) &&
+             data.keys().hasOnly(['id', 'senderId', 'senderName', 'text', 'timestamp']) &&
+             isValidId(data.id) &&
              data.senderId is string &&
+             data.senderId.size() >= 1 &&
              data.senderId.size() <= 128 &&
              data.senderName is string &&
+             data.senderName.size() >= 1 &&
              data.senderName.size() <= 128 &&
              data.text is string &&
              data.text.size() >= 1 &&
@@ -195,13 +251,14 @@ service cloud.firestore {
 
     // Validates a World document
     function isValidWorld(data) {
-      return data.id is string &&
-             data.id.size() <= 128 &&
+      return isValidId(data.id) &&
              data.name is string &&
+             data.name.size() >= 1 &&
              data.name.size() <= 128 &&
              data.creator is string &&
+             data.creator.size() >= 1 &&
              data.creator.size() <= 128 &&
-             (!('creatorName' in data) || data.creatorName is string) &&
+             (!('creatorName' in data) || (data.creatorName is string && data.creatorName.size() <= 128)) &&
              data.createdAt is number &&
              data.gameMode is string &&
              data.gameMode in ["creative", "survival", "hardcore", "adventure", "spectator", "minigames", "custom", "supervivencia", "creativo", "aventura", "espectador", "minijuegos", "personalizado"] &&
@@ -220,114 +277,247 @@ service cloud.firestore {
              (!('worldDrops' in data) || (data.worldDrops is list && data.worldDrops.size() <= 128)) &&
              (!('toolEnchantments' in data) || data.toolEnchantments is map) &&
              (!('equippedArmor' in data) || data.equippedArmor is map) &&
-             (!('waypoints' in data) || (data.waypoints is list && data.waypoints.size() <= 32));
+             (!('waypoints' in data) || (data.waypoints is list && data.waypoints.size() <= 100));
     }
 
     // --- Collections ---
 
     match /user_roles/{email} {
-      allow read: if true;
-      allow create, update: if (isLion() && isValidUserRole(incoming())) ||
-        (isSignedIn() && 'email' in request.auth.token && (request.auth.token.email.lower() == email.lower() || request.auth.token.email == email) && isValidUserRole(incoming()));
-      allow delete: if isLion();
+      allow get: if isSignedIn() && (
+        isVerifiedOwner() ||
+        ('email' in request.auth.token && request.auth.token.email.lower() == email.lower())
+      );
+      allow list: if isSignedIn() && (
+        isVerifiedOwner() ||
+        ('email' in request.auth.token && resource.data.email == request.auth.token.email.lower()) ||
+        isStaffOrMod()
+      );
+      allow create: if (isVerifiedOwner() && isValidUserRole(incoming())) || (
+        isEmailVerified() &&
+        request.auth.token.email.lower() == email.lower() &&
+        isValidUserRole(incoming()) &&
+        (!('role' in incoming()) || incoming().role == 'user') &&
+        (!('vipActive' in incoming()) || incoming().vipActive == false) &&
+        (!('mvpActive' in incoming()) || incoming().mvpActive == false) &&
+        (!('unlockedWorldsPass' in incoming()) || incoming().unlockedWorldsPass == false)
+      );
+      allow update: if (isVerifiedOwner() && isValidUserRole(incoming())) || (
+        isEmailVerified() &&
+        request.auth.token.email.lower() == email.lower() &&
+        isValidUserRole(incoming()) &&
+        (!('role' in incoming()) || !('role' in existing()) || incoming().role == existing().role) &&
+        (!('email' in incoming()) || !('email' in existing()) || incoming().email == existing().email)
+      );
+      allow delete: if isVerifiedOwner();
     }
 
     match /activity_logs/{logId} {
-      allow create: if isSignedIn() && isValidActivityLog(incoming());
-      allow read: if isStaffOrMod();
-      allow update, delete: if isLion();
+      allow create: if isSignedIn() &&
+                       isValidId(logId) &&
+                       isValidActivityLog(incoming()) &&
+                       incoming().id == logId;
+      allow get, list: if isStaffOrMod();
+      allow update, delete: if isVerifiedOwner();
     }
 
     match /worlds/{worldId} {
-      allow read, create, update, delete: if true;
+      allow get: if isSignedIn() && isValidId(worldId);
+      allow list: if isSignedIn() && (
+        isVerifiedOwner() ||
+        resource.data.creator == request.auth.uid
+      );
+      allow create: if isSignedIn() &&
+                       isValidId(worldId) &&
+                       isValidWorld(incoming()) &&
+                       incoming().id == worldId &&
+                       (isVerifiedOwner() || incoming().creator == request.auth.uid);
+      allow update: if isSignedIn() &&
+                       isValidId(worldId) &&
+                       isValidWorld(incoming()) &&
+                       incoming().id == existing().id &&
+                       incoming().creator == existing().creator &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().worldType == existing().worldType && (
+                         isVerifiedOwner() ||
+                         existing().creator == request.auth.uid ||
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'edits',
+                           'netherEdits',
+                           'blockColors',
+                           'netherBlockColors',
+                           'chestInventories',
+                           'furnaceStates',
+                           'worldDrops',
+                           'waypoints',
+                           'updatedAt',
+                           'revision'
+                         ])
+                       );
+      allow delete: if isSignedIn() &&
+                       isValidId(worldId) &&
+                       (isVerifiedOwner() || existing().creator == request.auth.uid);
 
       match /players/{userId} {
-        allow read, create, update, delete: if true;
+        allow get: if isSignedIn() &&
+                      isValidId(userId) &&
+                      exists(/databases/$(database)/documents/worlds/$(worldId));
+        allow list: if isSignedIn() &&
+                       exists(/databases/$(database)/documents/worlds/$(worldId));
+        allow create, update: if isSignedIn() &&
+                                 isValidId(userId) &&
+                                 isValidActivePlayer(incoming()) &&
+                                 incoming().id == userId &&
+                                 (userId == request.auth.uid || isVerifiedOwner()) &&
+                                 exists(/databases/$(database)/documents/worlds/$(worldId));
+        allow delete: if isSignedIn() &&
+                         isValidId(userId) &&
+                         (userId == request.auth.uid || isVerifiedOwner());
       }
 
       match /messages/{messageId} {
-        allow read: if true;
-        allow create, update: if isValidWorldMessage(incoming());
-        allow delete: if isLion();
+        allow get, list: if isSignedIn() &&
+                            exists(/databases/$(database)/documents/worlds/$(worldId));
+        allow create: if isSignedIn() &&
+                         isValidId(messageId) &&
+                         isValidWorldMessage(incoming()) &&
+                         incoming().id == messageId &&
+                         incoming().senderId == request.auth.uid &&
+                         exists(/databases/$(database)/documents/worlds/$(worldId));
+        allow update: if false;
+        allow delete: if isVerifiedOwner();
       }
     }
 
     match /realms/{realmId} {
       allow get: if isSignedIn() && isValidId(realmId);
-      allow list: if isSignedIn() &&
-        'email' in request.auth.token &&
-        request.auth.token.email_verified == true && (
-          isLion() ||
-          resource.data.ownerUid == request.auth.uid ||
-          ('memberEmails' in resource.data && request.auth.token.email in resource.data.memberEmails) ||
-          ('invitedEmails' in resource.data && request.auth.token.email in resource.data.invitedEmails)
-        );
-      allow create: if isSignedIn() &&
-        request.auth.token.email_verified == true &&
+      allow list: if isEmailVerified() && (
+        isVerifiedOwner() ||
+        resource.data.ownerUid == request.auth.uid ||
+        ('memberEmails' in resource.data && request.auth.token.email in resource.data.memberEmails) ||
+        ('invitedEmails' in resource.data && request.auth.token.email in resource.data.invitedEmails)
+      );
+      allow create: if isEmailVerified() &&
         isValidId(realmId) &&
         isValidRealm(incoming()) &&
         incoming().id == realmId &&
-        (isLion() || incoming().ownerUid == request.auth.uid);
-      allow update: if isSignedIn() &&
-        request.auth.token.email_verified == true &&
+        (isVerifiedOwner() || incoming().ownerUid == request.auth.uid);
+      allow update: if isEmailVerified() &&
         isValidId(realmId) &&
         isValidRealm(incoming()) &&
         incoming().id == existing().id &&
         incoming().ownerUid == existing().ownerUid &&
         incoming().createdAt == existing().createdAt && (
-          isLion() ||
+          isVerifiedOwner() ||
           (
             existing().ownerUid == request.auth.uid &&
             incoming().diff(existing()).affectedKeys().hasOnly(['name', 'tier', 'maxFriends', 'maxWorlds', 'invitedEmails', 'memberEmails', 'worldIds', 'worldsMeta', 'activeWorldId', 'updatedAt'])
           ) ||
           (
             incoming().diff(existing()).affectedKeys().hasOnly(['memberEmails', 'updatedAt']) &&
-            'email' in request.auth.token &&
             request.auth.token.email in incoming().memberEmails &&
             (!('memberEmails' in existing()) || incoming().memberEmails.size() <= existing().memberEmails.size() + 1) &&
             incoming().memberEmails.size() <= existing().maxFriends + 2
           )
         );
-      allow delete: if isSignedIn() &&
-        request.auth.token.email_verified == true &&
+      allow delete: if isEmailVerified() &&
         isValidId(realmId) &&
-        (isLion() || existing().ownerUid == request.auth.uid);
+        (isVerifiedOwner() || existing().ownerUid == request.auth.uid);
     }
 
     match /friendships/{friendshipId} {
-      allow read, create, update, delete: if true;
+      allow get: if isSignedIn() && isValidId(friendshipId) && (
+        isVerifiedOwner() ||
+        resource.data.senderId == request.auth.uid ||
+        resource.data.receiverId == request.auth.uid ||
+        ('email' in request.auth.token && resource.data.receiverId == request.auth.token.email.lower())
+      );
+      allow list: if isSignedIn() && (
+        isVerifiedOwner() ||
+        resource.data.senderId == request.auth.uid ||
+        resource.data.receiverId == request.auth.uid ||
+        ('email' in request.auth.token && resource.data.receiverId == request.auth.token.email.lower())
+      );
+      allow create: if isSignedIn() &&
+                       isValidId(friendshipId) &&
+                       isValidFriendship(incoming()) &&
+                       incoming().id == friendshipId &&
+                       incoming().senderId == request.auth.uid &&
+                       incoming().status == 'pending';
+      allow update: if isSignedIn() &&
+                       isValidId(friendshipId) &&
+                       isValidFriendship(incoming()) &&
+                       incoming().id == existing().id &&
+                       incoming().senderId == existing().senderId &&
+                       incoming().receiverId == existing().receiverId &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['status', 'receiverName']) && (
+                         isVerifiedOwner() ||
+                         existing().receiverId == request.auth.uid ||
+                         ('email' in request.auth.token && existing().receiverId == request.auth.token.email.lower())
+                       );
+      allow delete: if isSignedIn() &&
+                       isValidId(friendshipId) && (
+                         isVerifiedOwner() ||
+                         existing().senderId == request.auth.uid ||
+                         existing().receiverId == request.auth.uid ||
+                         ('email' in request.auth.token && existing().receiverId == request.auth.token.email.lower())
+                       );
 
       match /messages/{messageId} {
-        allow get, list: if exists(/databases/$(database)/documents/friendships/$(friendshipId));
-        allow create: if isValidId(messageId) &&
+        allow get, list: if isSignedIn() &&
+                            exists(/databases/$(database)/documents/friendships/$(friendshipId));
+        allow create: if isSignedIn() &&
+                         isValidId(messageId) &&
                          isValidWorldMessage(incoming()) &&
                          incoming().id == messageId &&
+                         incoming().senderId == request.auth.uid &&
                          exists(/databases/$(database)/documents/friendships/$(friendshipId));
         allow update: if false;
-        allow delete: if isLion();
+        allow delete: if isVerifiedOwner();
       }
     }
 
     match /global_chat/{messageId} {
-      allow get, list: if true;
-      allow create: if isValidId(messageId) &&
+      allow get, list: if isSignedIn();
+      allow create: if isSignedIn() &&
+                       isValidId(messageId) &&
                        isValidGlobalChatMessage(incoming()) &&
-                       incoming().id == messageId;
+                       incoming().id == messageId &&
+                       incoming().senderId == request.auth.uid;
       allow update: if false;
-      allow delete: if isLion();
+      allow delete: if isVerifiedOwner();
     }
 
     match /online_players/{userId} {
-      allow read, create, update, delete: if true;
+      allow get: if isSignedIn() && isValidId(userId);
+      allow list: if isSignedIn() && resource.data.id is string;
+      allow create, update: if isSignedIn() &&
+                               isValidId(userId) &&
+                               isValidOnlinePlayer(incoming()) &&
+                               incoming().id == userId &&
+                               (userId == request.auth.uid || isVerifiedOwner());
+      allow delete: if isSignedIn() &&
+                       isValidId(userId) &&
+                       (userId == request.auth.uid || isVerifiedOwner());
     }
 
     match /user_purchases/{purchaseId} {
-      allow read: if isSignedIn() && (isLion() || ('email' in request.auth.token && (resource.data.email.lower() == request.auth.token.email.lower() || resource.data.email == request.auth.token.email)));
-      allow create: if isSignedIn() && isValidId(purchaseId) && isValidUserPurchase(incoming()) && (
-        isLion() ||
-        ('email' in request.auth.token && (incoming().email.lower() == request.auth.token.email.lower() || incoming().email == request.auth.token.email) && !('giftedBy' in incoming()))
+      allow get, list: if isEmailVerified() && (
+        isVerifiedOwner() ||
+        resource.data.email.lower() == request.auth.token.email.lower() ||
+        resource.data.email == request.auth.token.email
       );
-      allow update, delete: if isLion();
+      allow create: if isEmailVerified() &&
+                       isValidId(purchaseId) &&
+                       isValidUserPurchase(incoming()) &&
+                       incoming().id == purchaseId && (
+                         isVerifiedOwner() || (
+                           (incoming().email.lower() == request.auth.token.email.lower() || incoming().email == request.auth.token.email) &&
+                           !('giftedBy' in incoming()) &&
+                           incoming().serverVerified == true &&
+                           'receiptSignature' in incoming()
+                         )
+                       );
+      allow update, delete: if isVerifiedOwner();
     }
   }
 }

@@ -2,6 +2,7 @@ package com.infdev.voxelengine;
 
 import android.app.Dialog;
 import android.content.Intent;
+import android.content.res.Configuration;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
@@ -40,6 +41,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         registerPlugin(InfdevWebViewerPlugin.class);
+        registerPlugin(InfdevAppIntegrityPlugin.class);
         super.onCreate(savedInstanceState);
 
         if (getWindow() != null) {
@@ -367,7 +369,42 @@ public class MainActivity extends BridgeActivity {
             if (viewerHandle != null && viewerHandle.getInstance() instanceof InfdevWebViewerPlugin) {
                 ((InfdevWebViewerPlugin) viewerHandle.getInstance()).handleTrimMemory(level);
             }
+            if (getBridge().getWebView() != null) {
+                final WebView webView = getBridge().getWebView();
+                final int lvl = level;
+                webView.post(() -> webView.evaluateJavascript(
+                    "window.dispatchEvent(new CustomEvent('app-trim-memory', { detail: { level: " + lvl + " } }));",
+                    null
+                ));
+            }
         }
+    }
+
+    @Override
+    public void onMultiWindowModeChanged(boolean isInMultiWindowMode, Configuration newConfig) {
+        super.onMultiWindowModeChanged(isInMultiWindowMode, newConfig);
+        dispatchMultiWindowStateToWebView(isInMultiWindowMode, newConfig);
+        applyImmersiveMode();
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        boolean inMulti = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInMultiWindowMode();
+        dispatchMultiWindowStateToWebView(inMulti, newConfig);
+        applyImmersiveMode();
+    }
+
+    private void dispatchMultiWindowStateToWebView(boolean inMultiWindow, Configuration config) {
+        if (getBridge() == null || getBridge().getWebView() == null) return;
+        final WebView webView = getBridge().getWebView();
+        final int widthDp = config != null ? config.screenWidthDp : 0;
+        final int heightDp = config != null ? config.screenHeightDp : 0;
+        webView.post(() -> webView.evaluateJavascript(
+            "window.dispatchEvent(new CustomEvent('app-multiwindow', { detail: { inMultiWindow: " + inMultiWindow + ", widthDp: " + widthDp + ", heightDp: " + heightDp + " } }));" +
+            "window.dispatchEvent(new Event('resize'));",
+            null
+        ));
     }
 
     @Override
@@ -389,10 +426,15 @@ public class MainActivity extends BridgeActivity {
         WindowInsetsControllerCompat controller =
             WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
         if (controller != null) {
-            controller.setSystemBarsBehavior(
-                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            );
-            controller.hide(WindowInsetsCompat.Type.systemBars());
+            boolean inMultiWindow = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInMultiWindowMode();
+            if (inMultiWindow) {
+                controller.show(WindowInsetsCompat.Type.systemBars());
+            } else {
+                controller.setSystemBarsBehavior(
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                );
+                controller.hide(WindowInsetsCompat.Type.systemBars());
+            }
         }
     }
 }

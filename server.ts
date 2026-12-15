@@ -57,7 +57,24 @@ import {
   verifyFirebaseIdToken,
   verifyGameSessionToken,
 } from "./services/serverSecurity";
+import crypto from "crypto";
 import { fetchAndSanitizeWebPage, fetchAndValidateFavicon } from "./services/webViewerService";
+import { multiplayerRegistry } from "./services/multiplayerAuthority";
+import {
+  paymentStore,
+  PaymentMethodId,
+  SERVER_PRODUCT_CATALOG,
+} from "./services/paymentAuthority";
+import {
+  AUTHORIZED_OWNER_EMAIL_SHA256,
+  canAssignRole,
+  getBoundOwnerUid,
+  setBoundOwnerUid,
+} from "./services/ownerAuthority";
+import {
+  classifyBuildIntegrity,
+  NativeAppIntegritySnapshot,
+} from "./services/appIntegrityService";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1251,6 +1268,277 @@ async function startServer() {
     }
 
     return res.json(favResult);
+  });
+
+  // Helper: resolve verified Firebase caller identity without leaking owner email
+  const resolveVerifiedCaller = async (req: express.Request) => {
+    const firebaseToken = String(req.headers["x-firebase-id-token"] || "").trim();
+    if (!firebaseToken) return { user: null, isVerifiedOwner: false };
+    const verified = await verifyFirebaseIdToken(firebaseToken);
+    if (!verified) return { user: null, isVerifiedOwner: false };
+
+    const emailSha = verified.email
+      ? crypto.createHash("sha256").update(verified.email.trim().toLowerCase()).digest("hex")
+      : "";
+    const boundUid = getBoundOwnerUid();
+    const matchesOwnerEmailHash =
+      verified.emailVerified && emailSha.length === 64 && timingSafeEqualStrings(emailSha, AUTHORIZED_OWNER_EMAIL_SHA256);
+    const matchesOwnerUid = Boolean(boundUid && verified.uid === boundUid);
+    const isVerifiedOwner = matchesOwnerEmailHash || matchesOwnerUid;
+    if (isVerifiedOwner && verified.uid) {
+      setBoundOwnerUid(verified.uid);
+    }
+    return { user: verified, isVerifiedOwner };
+  };
+
+  // --- Authoritative Multiplayer Validation & Anti-Duplication ---
+  app.post("/api/multiplayer/heartbeat", (req, res) => {
+    const originCheck = verifyBrowserSameOrigin(req);
+    if (!originCheck.ok) return res.status(403).json({ ok: false, error: originCheck.reason || "Forbidden origin" });
+    const session = requireGameSession(req, res);
+    if (!session) return;
+    const rl = checkRateLimit("mp:hb", session.sessionId, 180, 60_000);
+    if (!rl.allowed) return res.status(429).json({ ok: false, error: "Rate limit exceeded" });
+
+    const b = req.body && typeof req.body === "object" ? req.body : {};
+    const outcome = multiplayerRegistry.processMoveHeartbeat({
+      worldId: String(b.worldId || "").slice(0, 128),
+      playerId: String(b.playerId || session.sessionId).slice(0, 128),
+      seq: Number(b.seq ?? 0),
+      pos: b.pos,
+      yaw: typeof b.yaw === "number" ? b.yaw : undefined,
+      pitch: typeof b.pitch === "number" ? b.pitch : undefined,
+      dimension: b.dimension,
+      isCreativeOrFlying: Boolean(b.isCreativeOrFlying),
+      isTeleportExpected: Boolean(b.isTeleportExpected),
+    });
+    return res.status(outcome.ok ? 200 : 400).json(outcome);
+  });
+
+  app.post("/api/multiplayer/action", (req, res) => {
+    const originCheck = verifyBrowserSameOrigin(req);
+    if (!originCheck.ok) return res.status(403).json({ ok: false, error: originCheck.reason || "Forbidden origin" });
+    const session = requireGameSession(req, res);
+    if (!session) return;
+    const rl = checkRateLimit("mp:act", session.sessionId, 300, 60_000);
+    if (!rl.allowed) return res.status(429).json({ ok: false, error: "Rate limit exceeded" });
+
+    const b = req.body && typeof req.body === "object" ? req.body : {};
+    const outcome = multiplayerRegistry.processBlockAction({
+      worldId: String(b.worldId || "").slice(0, 128),
+      playerId: String(b.playerId || session.sessionId).slice(0, 128),
+      seq: Number(b.seq ?? 0),
+      action: b.action === "break" ? "break" : "place",
+      x: Number(b.x),
+      y: Number(b.y),
+      z: Number(b.z),
+      blockType: Number(b.blockType),
+      playerPos: b.playerPos,
+      isCreative: Boolean(b.isCreative),
+    });
+    return res.status(outcome.ok ? 200 : 400).json(outcome);
+  });
+
+  app.post("/api/multiplayer/pickup-drop", (req, res) => {
+    const originCheck = verifyBrowserSameOrigin(req);
+    if (!originCheck.ok) return res.status(403).json({ ok: false, error: originCheck.reason || "Forbidden origin" });
+    const session = requireGameSession(req, res);
+    if (!session) return;
+    const rl = checkRateLimit("mp:drop", session.sessionId, 180, 60_000);
+    if (!rl.allowed) return res.status(429).json({ ok: false, error: "Rate limit exceeded" });
+
+    const b = req.body && typeof req.body === "object" ? req.body : {};
+    const outcome = multiplayerRegistry.claimDropPickup({
+      worldId: String(b.worldId || "").slice(0, 128),
+      playerId: String(b.playerId || session.sessionId).slice(0, 128),
+      seq: Number(b.seq ?? 0),
+      dropId: String(b.dropId || "").slice(0, 128),
+      itemType: Number(b.itemType),
+      count: Number(b.count),
+      dropPos: b.dropPos,
+      playerPos: b.playerPos,
+    });
+    const status = outcome.ok ? 200 : ("duplicate" in outcome && outcome.duplicate) ? 409 : 400;
+    return res.status(status).json(outcome);
+  });
+
+  app.post("/api/multiplayer/disconnect", (req, res) => {
+    const originCheck = verifyBrowserSameOrigin(req);
+    if (!originCheck.ok) return res.status(403).json({ ok: false, error: originCheck.reason || "Forbidden origin" });
+    const session = requireGameSession(req, res);
+    if (!session) return;
+    const b = req.body && typeof req.body === "object" ? req.body : {};
+    const removed = multiplayerRegistry.disconnectPlayer(
+      String(b.worldId || "").slice(0, 128),
+      String(b.playerId || session.sessionId).slice(0, 128)
+    );
+    return res.json({ ok: true, removed });
+  });
+
+  // --- Authoritative Server-Side Payment System ---
+  app.get("/api/payments/catalog", (_req, res) => {
+    return res.json({ ok: true, products: Object.values(SERVER_PRODUCT_CATALOG) });
+  });
+
+  app.post("/api/payments/verify", async (req, res) => {
+    const originCheck = verifyBrowserSameOrigin(req);
+    if (!originCheck.ok) return res.status(403).json({ ok: false, error: originCheck.reason || "Forbidden origin" });
+    const session = requireGameSession(req, res);
+    if (!session) return;
+
+    const rl = checkRateLimit("pay:verify", session.sessionId, 30, 60_000);
+    if (!rl.allowed) return res.status(429).json({ ok: false, error: "Too many checkout requests" });
+
+    const { user } = await resolveVerifiedCaller(req);
+    const b = req.body && typeof req.body === "object" ? req.body : {};
+    const accountKey = user?.uid || `sess:${session.sessionId}`;
+
+    const result = paymentStore.verifyAndExecutePurchase({
+      accountKey,
+      productId: String(b.productId || ""),
+      method: (String(b.method || "card") as PaymentMethodId),
+      idempotencyKey: String(b.idempotencyKey || ""),
+      clientClaimedPrice: typeof b.clientClaimedPrice === "number" ? b.clientClaimedPrice : undefined,
+      clientIndefBalance: typeof b.clientIndefBalance === "number" ? b.clientIndefBalance : undefined,
+      clientHasVip: Boolean(b.clientHasVip),
+      clientHasMvp: Boolean(b.clientHasMvp),
+      cardLast4: typeof b.cardLast4 === "string" ? b.cardLast4 : undefined,
+      cardDigits: typeof b.cardDigits === "string" ? b.cardDigits : undefined,
+      cardExpiry: typeof b.cardExpiry === "string" ? b.cardExpiry : undefined,
+      paypalEmail: typeof b.paypalEmail === "string" ? b.paypalEmail : undefined,
+    });
+    return res.status(result.statusCode).json(result);
+  });
+
+  app.get("/api/payments/history", async (req, res) => {
+    const originCheck = verifyBrowserSameOrigin(req);
+    if (!originCheck.ok) return res.status(403).json({ ok: false, error: originCheck.reason || "Forbidden origin" });
+    const session = requireGameSession(req, res);
+    if (!session) return;
+    const { user } = await resolveVerifiedCaller(req);
+    const accountKey = user?.uid || `sess:${session.sessionId}`;
+    return res.json({ ok: true, history: paymentStore.getHistoryForAccount(accountKey) });
+  });
+
+  app.post("/api/payments/refund", async (req, res) => {
+    const originCheck = verifyBrowserSameOrigin(req);
+    if (!originCheck.ok) return res.status(403).json({ ok: false, error: originCheck.reason || "Forbidden origin" });
+    const session = requireGameSession(req, res);
+    if (!session) return;
+    const { user } = await resolveVerifiedCaller(req);
+    const accountKey = user?.uid || `sess:${session.sessionId}`;
+    const b = req.body && typeof req.body === "object" ? req.body : {};
+    const outcome = paymentStore.refundPurchase(
+      accountKey,
+      String(b.transactionId || ""),
+      typeof b.reason === "string" ? b.reason : undefined
+    );
+    return res.status(outcome.statusCode).json(outcome);
+  });
+
+  // --- Owner Protection & Zero-Email-Exposure RBAC ---
+  app.get("/api/rbac/whoami", async (req, res) => {
+    const originCheck = verifyBrowserSameOrigin(req);
+    if (!originCheck.ok) return res.status(403).json({ ok: false, error: originCheck.reason || "Forbidden origin" });
+    const session = requireGameSession(req, res);
+    if (!session) return;
+    const { user, isVerifiedOwner } = await resolveVerifiedCaller(req);
+    return res.json({
+      ok: true,
+      authenticated: Boolean(user),
+      uid: user?.uid || null,
+      isVerifiedOwner,
+      role: isVerifiedOwner ? "owner" : "user",
+    });
+  });
+
+  app.post("/api/rbac/assign-role", async (req, res) => {
+    const originCheck = verifyBrowserSameOrigin(req);
+    if (!originCheck.ok) return res.status(403).json({ ok: false, error: originCheck.reason || "Forbidden origin" });
+    const session = requireGameSession(req, res);
+    if (!session) return;
+
+    const { user, isVerifiedOwner } = await resolveVerifiedCaller(req);
+    if (!user || !isVerifiedOwner) {
+      return res.status(403).json({
+        ok: false,
+        error: "Solo el dueño verificado puede asignar o modificar roles.",
+      });
+    }
+
+    const b = req.body && typeof req.body === "object" ? req.body : {};
+    const targetEmail = String(b.targetEmail || "").trim().toLowerCase();
+    const targetRole = String(b.targetRole || "").trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(targetEmail) || targetEmail.length > 128) {
+      return res.status(400).json({ ok: false, error: "Invalid target account identifier" });
+    }
+    if (!canAssignRole(isVerifiedOwner, targetRole)) {
+      return res.status(403).json({
+        ok: false,
+        error: "Escalación denegada: solo se pueden asignar roles user, mod o staff.",
+      });
+    }
+
+    return res.json({
+      ok: true,
+      targetEmail,
+      assignedRole: targetRole,
+      assignedByLabel: "Dueño Oficial",
+      assignedAt: Date.now(),
+    });
+  });
+
+  app.post("/api/rbac/gift", async (req, res) => {
+    const originCheck = verifyBrowserSameOrigin(req);
+    if (!originCheck.ok) return res.status(403).json({ ok: false, error: originCheck.reason || "Forbidden origin" });
+    const session = requireGameSession(req, res);
+    if (!session) return;
+
+    const { user, isVerifiedOwner } = await resolveVerifiedCaller(req);
+    if (!user || !isVerifiedOwner) {
+      return res.status(403).json({ ok: false, error: "Solo el dueño verificado puede enviar regalos oficiales." });
+    }
+    const b = req.body && typeof req.body === "object" ? req.body : {};
+    const product = SERVER_PRODUCT_CATALOG[String(b.productId || "")];
+    if (!product) {
+      return res.status(404).json({ ok: false, error: "Producto no encontrado en el catálogo del servidor." });
+    }
+    const txId = `GIFT-${Date.now()}-${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
+    return res.json({
+      ok: true,
+      txId,
+      product,
+      giftedByLabel: "Dueño Oficial",
+      timestamp: Date.now(),
+    });
+  });
+
+  // --- APK & Play Integrity Verification ---
+  app.post("/api/security/verify-integrity", (req, res) => {
+    const originCheck = verifyBrowserSameOrigin(req);
+    if (!originCheck.ok) return res.status(403).json({ ok: false, error: originCheck.reason || "Forbidden origin" });
+    const session = requireGameSession(req, res);
+    if (!session) return;
+
+    const b = req.body && typeof req.body === "object" ? req.body : {};
+    const snapshot: NativeAppIntegritySnapshot = {
+      platform: b.platform === "android" ? "android" : "web",
+      packageName: String(b.packageName || "com.infdev.voxelengine").slice(0, 128),
+      versionName: String(b.versionName || "unknown").slice(0, 64),
+      versionCode: typeof b.versionCode === "number" ? b.versionCode : 0,
+      signingCertSha256: typeof b.signingCertSha256 === "string" ? b.signingCertSha256.slice(0, 128) : null,
+      installerPackage: typeof b.installerPackage === "string" ? b.installerPackage.slice(0, 128) : null,
+      isDebuggable: Boolean(b.isDebuggable),
+      isEmulator: Boolean(b.isEmulator),
+      playIntegrityApiAvailable: Boolean(b.playIntegrityApiAvailable),
+      playIntegrityToken: typeof b.playIntegrityToken === "string" ? b.playIntegrityToken.slice(0, 2048) : null,
+    };
+
+    const report = classifyBuildIntegrity(snapshot, process.env.OFFICIAL_PLAY_CERT_SHA256);
+    return res.json({
+      ...report,
+      serverVerified: true,
+    });
   });
 
   if (process.env.NODE_ENV !== "production") {

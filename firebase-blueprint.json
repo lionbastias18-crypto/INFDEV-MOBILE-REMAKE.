@@ -354,11 +354,23 @@
         },
         "giftedBy": {
           "type": "string",
-          "description": "Email of the owner who gifted this item, if gifted"
+          "description": "Display label of the verified owner who gifted this item, if gifted"
         },
         "giftNote": {
           "type": "string",
-          "description": "Optional personalized message from the owner"
+          "description": "Optional personalized message from the verified owner"
+        },
+        "serverVerified": {
+          "type": "boolean",
+          "description": "True when verified by /api/payments/verify or /api/rbac/gift"
+        },
+        "receiptSignature": {
+          "type": "string",
+          "description": "HMAC-SHA256 verification digest issued by server payment authority"
+        },
+        "idempotencyKey": {
+          "type": "string",
+          "description": "Client request idempotency token preventing double charge"
         }
       },
       "required": ["id", "email", "productId", "price", "timestamp"]
