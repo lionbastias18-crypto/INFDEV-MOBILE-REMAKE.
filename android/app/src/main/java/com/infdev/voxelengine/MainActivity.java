@@ -332,32 +332,79 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
-    @Override
-    public void onPause() {
-        if (getBridge() != null && getBridge().getWebView() != null) {
-            WebView webView = getBridge().getWebView();
-            webView.evaluateJavascript(
-                "window.dispatchEvent(new Event('app-background'));",
-                null
-            );
+    private boolean isWebViewSuspended = false;
+
+    private boolean isInMultiWindowModeCompat() {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInMultiWindowMode();
+    }
+
+    private void suspendWebViewForBackground(boolean pauseTimersAndJs) {
+        if (getBridge() == null || getBridge().getWebView() == null) return;
+        final WebView webView = getBridge().getWebView();
+        webView.evaluateJavascript(
+            "window.dispatchEvent(new Event('app-background'));",
+            null
+        );
+        if (pauseTimersAndJs && !isWebViewSuspended) {
+            isWebViewSuspended = true;
             webView.onPause();
             webView.pauseTimers();
         }
-        super.onPause();
     }
 
-    @Override
-    public void onResume() {
-        super.onResume();
-        if (getBridge() != null && getBridge().getWebView() != null) {
-            WebView webView = getBridge().getWebView();
+    private void resumeWebViewFromBackground() {
+        if (getBridge() == null || getBridge().getWebView() == null) return;
+        final WebView webView = getBridge().getWebView();
+        if (isWebViewSuspended) {
+            isWebViewSuspended = false;
             webView.onResume();
             webView.resumeTimers();
             webView.evaluateJavascript(
                 "window.dispatchEvent(new Event('app-foreground'));",
                 null
             );
+        } else {
+            webView.onResume();
         }
+    }
+
+    @Override
+    public void onStart() {
+        super.onStart();
+        resumeWebViewFromBackground();
+    }
+
+    @Override
+    public void onPause() {
+        if (getBridge() != null && getBridge().getWebView() != null) {
+            if (isInMultiWindowModeCompat()) {
+                // In split-screen / Funtouch floating window, losing focus keeps the window visible:
+                // notify JS for safe emergency flush without halting visible split-screen rendering.
+                getBridge().getWebView().evaluateJavascript(
+                    "window.dispatchEvent(new Event('app-multiwindow-blur'));",
+                    null
+                );
+            } else {
+                suspendWebViewForBackground(true);
+            }
+        }
+        super.onPause();
+    }
+
+    @Override
+    public void onStop() {
+        suspendWebViewForBackground(true);
+        super.onStop();
+    }
+
+    @Override
+    public void onResume() {
+        super.onResume();
+        resumeWebViewFromBackground();
+        dispatchMultiWindowStateToWebView(
+            isInMultiWindowModeCompat(),
+            getResources() != null ? getResources().getConfiguration() : null
+        );
         applyImmersiveMode();
     }
 
@@ -390,8 +437,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
-        boolean inMulti = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInMultiWindowMode();
-        dispatchMultiWindowStateToWebView(inMulti, newConfig);
+        dispatchMultiWindowStateToWebView(isInMultiWindowModeCompat(), newConfig);
         applyImmersiveMode();
     }
 
@@ -400,8 +446,16 @@ public class MainActivity extends BridgeActivity {
         final WebView webView = getBridge().getWebView();
         final int widthDp = config != null ? config.screenWidthDp : 0;
         final int heightDp = config != null ? config.screenHeightDp : 0;
+        final String windowMode;
+        if (inMultiWindow) {
+            windowMode = (widthDp > 0 && (widthDp < 420 || heightDp < 440))
+                ? "compact_floating"
+                : "split_or_floating";
+        } else {
+            windowMode = "fullscreen";
+        }
         webView.post(() -> webView.evaluateJavascript(
-            "window.dispatchEvent(new CustomEvent('app-multiwindow', { detail: { inMultiWindow: " + inMultiWindow + ", widthDp: " + widthDp + ", heightDp: " + heightDp + " } }));" +
+            "window.dispatchEvent(new CustomEvent('app-multiwindow', { detail: { inMultiWindow: " + inMultiWindow + ", widthDp: " + widthDp + ", heightDp: " + heightDp + ", windowMode: '" + windowMode + "' } }));" +
             "window.dispatchEvent(new Event('resize'));",
             null
         ));
@@ -426,7 +480,7 @@ public class MainActivity extends BridgeActivity {
         WindowInsetsControllerCompat controller =
             WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
         if (controller != null) {
-            boolean inMultiWindow = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInMultiWindowMode();
+            boolean inMultiWindow = isInMultiWindowModeCompat();
             if (inMultiWindow) {
                 controller.show(WindowInsetsCompat.Type.systemBars());
             } else {

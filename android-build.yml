@@ -2,6 +2,15 @@ name: Android Manual Release / Debug Check
 
 on:
   workflow_dispatch:
+    inputs:
+      build_target:
+        description: "Build target (debug | release)"
+        required: true
+        default: "debug"
+        type: choice
+        options:
+          - debug
+          - release
 
 jobs:
   build:
@@ -9,6 +18,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
 
       - name: Set up Node.js
         uses: actions/setup-node@v7
@@ -32,42 +43,77 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-gradle-
 
-      - name: Build Web Assets & Sync Capacitor
+      - name: Build Web Assets, Run Tests & Sync Capacitor
         run: |
           npm ci
           npm test
+          npm run lint
           npm run build
           npx cap sync android
 
-      - name: Decode Ephemeral CI Keystore (If Configured)
+      - name: Build & Verify Debug APK
+        if: inputs.build_target == 'debug'
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+          APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          APKSIGNER=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -maxdepth 2 -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --verbose --print-certs "$APK_PATH"
+          fi
+          sha256sum "$APK_PATH"
+
+      - name: Decode Ephemeral CI Keystore for Release
+        if: inputs.build_target == 'release'
         id: keystore
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "${{ runner.temp }}/signing.p12"
-            echo "keystore_path=${{ runner.temp }}/signing.p12" >> "$GITHUB_OUTPUT"
-          else
-            echo "keystore_path=" >> "$GITHUB_OUTPUT"
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || [ -z "$ANDROID_KEY_ALIAS" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
+            echo "::error::Missing required GitHub Secrets for Release signing!"
+            exit 1
           fi
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n' | base64 --decode > "${{ runner.temp }}/signing.p12"
+          chmod 600 "${{ runner.temp }}/signing.p12"
+          echo "keystore_path=${{ runner.temp }}/signing.p12" >> "$GITHUB_OUTPUT"
 
-      - name: Grant execute permission & Build APKs
+      - name: Build & Verify Signed Release APK + AAB
+        if: inputs.build_target == 'release'
         working-directory: android
         env:
+          REQUIRE_RELEASE_SIGNING: "true"
           ANDROID_KEYSTORE_PATH: ${{ steps.keystore.outputs.keystore_path }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          ./gradlew assembleRelease bundleRelease --no-daemon
+          APK_PATH="app/build/outputs/apk/release/app-release.apk"
+          APKSIGNER=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -maxdepth 2 -name apksigner 2>/dev/null | sort -V | tail -n 1)
+          "$APKSIGNER" verify --verbose --print-certs "$APK_PATH"
+          sha256sum "$APK_PATH" app/build/outputs/bundle/release/app-release.aab
 
       - name: Cleanup Ephemeral CI Keystore
         if: always()
         run: rm -f "${{ runner.temp }}/signing.p12"
 
-      - name: Upload Debug APK
+      - name: Upload Debug APK Artifact
+        if: inputs.build_target == 'debug'
         uses: actions/upload-artifact@v7
         with:
-          name: app-debug
+          name: InfdevMobileVoxelEngine-Debug-Manual
           path: android/app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Upload Signed Release Artifacts
+        if: inputs.build_target == 'release'
+        uses: actions/upload-artifact@v7
+        with:
+          name: InfdevMobileVoxelEngine-Release-Manual
+          path: |
+            android/app/build/outputs/apk/release/app-release.apk
+            android/app/build/outputs/bundle/release/app-release.aab

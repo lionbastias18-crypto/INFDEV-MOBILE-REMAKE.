@@ -15,16 +15,32 @@ android {
         versionName "1.0.${appVersionCode}"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
-             // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
-             // Default: https://android.googlesource.com/platform/frameworks/base/+/282e181b58cf72b6ca770dc7ca5f91f135444502/tools/aapt/AaptAssets.cpp#61
-            ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
+             // Exclude VCS files plus any keystores, private keys, or .env files from APK assets
+            ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~:!*~.swp:!*.p12:!*.pfx:!*.jks:!*.keystore:!*.pem:!*.key:!.env*'
         }
     }
+
+    packaging {
+        resources {
+            excludes += [
+                '**/*.p12',
+                '**/*.pfx',
+                '**/*.jks',
+                '**/*.keystore',
+                '**/*.pem',
+                '**/*.key',
+                '**/.env*'
+            ]
+        }
+    }
+
     def ksPath = System.getenv("ANDROID_KEYSTORE_PATH") ?: project.findProperty("ANDROID_KEYSTORE_PATH")
     def ksPass = System.getenv("ANDROID_KEYSTORE_PASSWORD") ?: project.findProperty("ANDROID_KEYSTORE_PASSWORD")
     def ksAlias = System.getenv("ANDROID_KEY_ALIAS") ?: project.findProperty("ANDROID_KEY_ALIAS")
     def ksKeyPass = System.getenv("ANDROID_KEY_PASSWORD") ?: project.findProperty("ANDROID_KEY_PASSWORD")
-    def hasCustomSigning = ksPath && ksPass && ksAlias && ksKeyPass && file(ksPath).exists()
+    def hasCustomSigning = Boolean.valueOf((ksPath && ksPass && ksAlias && ksKeyPass && file(ksPath).exists()) as boolean)
+    def requireReleaseSigning = (System.getenv("REQUIRE_RELEASE_SIGNING") ?: project.findProperty("REQUIRE_RELEASE_SIGNING") ?: "false").toString().toBoolean()
+    def signDebugWithRelease = (System.getenv("SIGN_DEBUG_WITH_RELEASE") ?: "false").toString().toBoolean()
 
     signingConfigs {
         releaseEnv {
@@ -36,21 +52,39 @@ android {
                 keyPassword ksKeyPass
                 enableV1Signing true
                 enableV2Signing true
+                enableV3Signing true
             }
         }
     }
     buildTypes {
         debug {
-            if (hasCustomSigning) {
+            debuggable true
+            versionNameSuffix "-debug"
+            if (signDebugWithRelease && hasCustomSigning) {
                 signingConfig signingConfigs.releaseEnv
             }
         }
         release {
+            debuggable false
+            minifyEnabled false
+            shrinkResources false
             if (hasCustomSigning) {
                 signingConfig signingConfigs.releaseEnv
+            } else if (requireReleaseSigning) {
+                throw new GradleException("REQUIRE_RELEASE_SIGNING=true pero faltan credenciales de firma Release (ANDROID_KEYSTORE_PATH/PASSWORD/ALIAS).")
             }
-            minifyEnabled false
-            proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+
+    tasks.matching { t ->
+        def n = t.name.toLowerCase()
+        n.contains("release") && (n.contains("assemble") || n.contains("bundle") || n.contains("package"))
+    }.configureEach {
+        doFirst {
+            if (!hasCustomSigning) {
+                throw new GradleException("Bloqueado: no se puede generar APK/AAB Release sin certificado de producción configurado.")
+            }
         }
     }
 }
@@ -67,6 +101,7 @@ dependencies {
     implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"
     implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
     implementation "androidx.webkit:webkit:$androidxWebkitVersion"
+    implementation "com.google.android.play:integrity:1.4.0"
     implementation project(':capacitor-android')
     testImplementation "junit:junit:$junitVersion"
     androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"

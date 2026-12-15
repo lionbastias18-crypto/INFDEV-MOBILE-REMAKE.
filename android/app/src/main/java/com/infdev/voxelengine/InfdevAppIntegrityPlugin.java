@@ -13,6 +13,11 @@ import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
+import com.google.android.gms.tasks.Task;
+import com.google.android.play.core.integrity.IntegrityManager;
+import com.google.android.play.core.integrity.IntegrityManagerFactory;
+import com.google.android.play.core.integrity.IntegrityTokenRequest;
+import com.google.android.play.core.integrity.IntegrityTokenResponse;
 import java.security.MessageDigest;
 
 @CapacitorPlugin(name = "InfdevAppIntegrity")
@@ -66,6 +71,63 @@ public class InfdevAppIntegrityPlugin extends Plugin {
             call.resolve(ret);
         } catch (Exception e) {
             call.reject("Failed to collect Android app integrity info: " + e.getMessage(), e);
+        }
+    }
+
+    @PluginMethod
+    public void requestPlayIntegrityToken(PluginCall call) {
+        Context context = getContext();
+        if (context == null) {
+            call.reject("Android context unavailable");
+            return;
+        }
+
+        String nonce = call.getString("nonce");
+        if (nonce == null || nonce.trim().length() < 16) {
+            JSObject out = new JSObject();
+            out.put("available", isPlayIntegritySdkLinked());
+            out.put("token", JSONObjectNullFallback());
+            out.put("error", "Valid Base64 server nonce (>= 16 chars) is required.");
+            call.resolve(out);
+            return;
+        }
+
+        try {
+            IntegrityManager integrityManager = IntegrityManagerFactory.create(context.getApplicationContext());
+            IntegrityTokenRequest.Builder builder = IntegrityTokenRequest.builder().setNonce(nonce.trim());
+            Long cloudProjectNumber = null;
+            Object rawProjectNum = call.getData() != null ? call.getData().opt("cloudProjectNumber") : null;
+            if (rawProjectNum instanceof Number) {
+                cloudProjectNumber = ((Number) rawProjectNum).longValue();
+            } else if (rawProjectNum instanceof String && !((String) rawProjectNum).trim().isEmpty()) {
+                try {
+                    cloudProjectNumber = Long.parseLong(((String) rawProjectNum).trim());
+                } catch (NumberFormatException ignored) {}
+            }
+            if (cloudProjectNumber != null && cloudProjectNumber > 0L) {
+                builder.setCloudProjectNumber(cloudProjectNumber);
+            }
+
+            Task<IntegrityTokenResponse> task = integrityManager.requestIntegrityToken(builder.build());
+            task.addOnSuccessListener(response -> {
+                JSObject out = new JSObject();
+                out.put("available", true);
+                out.put("token", response != null && response.token() != null ? response.token() : JSONObjectNullFallback());
+                out.put("error", JSONObjectNullFallback());
+                call.resolve(out);
+            }).addOnFailureListener(err -> {
+                JSObject out = new JSObject();
+                out.put("available", false);
+                out.put("token", JSONObjectNullFallback());
+                out.put("error", err != null && err.getMessage() != null ? err.getMessage() : "Play Integrity request failed");
+                call.resolve(out);
+            });
+        } catch (Throwable err) {
+            JSObject out = new JSObject();
+            out.put("available", false);
+            out.put("token", JSONObjectNullFallback());
+            out.put("error", err.getMessage() != null ? err.getMessage() : "Play Integrity unavailable on this device");
+            call.resolve(out);
         }
     }
 

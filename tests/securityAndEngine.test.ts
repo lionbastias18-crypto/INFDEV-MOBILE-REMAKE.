@@ -410,3 +410,223 @@ describe("5. Android Package & Play Integrity Classification", () => {
     assert.equal(tamperedPkg.classification, "unrecognized_or_tampered");
   });
 });
+
+import { PlayIntegrityVerifierService } from "../services/playIntegrityVerifier";
+import {
+  clampFloatingPanelPosition,
+  readRealMemoryTelemetry,
+  resolveWindowLayoutMode,
+  shouldRunBackgroundTick,
+} from "../services/multitaskingRuntime";
+
+describe("6. Release Signing Separation, Keystore Protection & Manifest Permissions", () => {
+  it("enforces Release non-debuggable guard, excludes keystores from APK, keeps Debug/Release separate, and omits SYSTEM_ALERT_WINDOW", () => {
+    const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+    const buildGradle = fs.readFileSync(path.join(repoRoot, "android/app/build.gradle"), "utf8");
+    const manifest = fs.readFileSync(path.join(repoRoot, "android/app/src/main/AndroidManifest.xml"), "utf8");
+    const proguard = fs.readFileSync(path.join(repoRoot, "android/app/proguard-rules.pro"), "utf8");
+    const workflow = fs.readFileSync(path.join(repoRoot, ".github/workflows/android-apk.yml"), "utf8");
+    const variablesGradle = fs.readFileSync(path.join(repoRoot, "android/variables.gradle"), "utf8");
+
+    // SDK targets Android 15/16 compatibility cleanly
+    assert.equal(variablesGradle.includes("minSdkVersion = 24"), true);
+    assert.equal(variablesGradle.includes("targetSdkVersion = 36"), true);
+    assert.equal(variablesGradle.includes("compileSdkVersion = 36"), true);
+
+    // Excludes private keys & env files from APK/AAB packaging and aapt assets
+    assert.equal(buildGradle.includes("**/*.p12"), true);
+    assert.equal(buildGradle.includes("**/*.jks"), true);
+    assert.equal(buildGradle.includes("**/*.keystore"), true);
+    assert.equal(buildGradle.includes("**/.env*"), true);
+    assert.equal(buildGradle.includes("REQUIRE_RELEASE_SIGNING"), true);
+    assert.equal(buildGradle.includes("versionNameSuffix \"-debug\""), true);
+    assert.equal(buildGradle.includes("com.google.android.play:integrity"), true);
+
+    // ProGuard keeps Capacitor + custom Java plugins
+    assert.equal(proguard.includes("com.infdev.voxelengine.**"), true);
+    assert.equal(proguard.includes("com.getcapacitor.**"), true);
+
+    // Manifest enables multi-window without invasive SYSTEM_ALERT_WINDOW permission
+    assert.equal(manifest.includes('android:resizeableActivity="true"'), true);
+    assert.equal(manifest.includes("SYSTEM_ALERT_WINDOW"), false);
+
+    // Workflow keeps Debug and Release jobs strictly separated, verifies with apksigner, and scans git history
+    assert.equal(workflow.includes("build-debug-apk:"), true);
+    assert.equal(workflow.includes("build-release-apk:"), true);
+    assert.equal(workflow.includes("apksigner"), true);
+    assert.equal(workflow.includes("application-debuggable"), true);
+    assert.equal(workflow.includes("git log --all"), true);
+    assert.equal(workflow.includes("assembleRelease bundleRelease"), true);
+
+    // Ensure no raw .p12 / .jks / .keystore certificate files sit anywhere inside the workspace
+    const walkCheck = (dir: string, depth = 0): string[] => {
+      if (depth > 4) return [];
+      const found: string[] = [];
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (entry.name === "node_modules" || entry.name === "dist" || entry.name === ".git") continue;
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          found.push(...walkCheck(full, depth + 1));
+        } else if (/\.(p12|pfx|jks|keystore)$/i.test(entry.name)) {
+          found.push(full);
+        }
+      }
+      return found;
+    };
+    assert.deepEqual(walkCheck(repoRoot), []);
+  });
+});
+
+describe("7. Play Integrity Server Nonce, Replay Defense & Honest Play Protect Guidance", () => {
+  it("issues single-use session nonces, verifies Google API verdicts when configured, and rejects replayed nonces", async () => {
+    const verifier = new PlayIntegrityVerifierService(60_000, 50);
+    const issued = verifier.issueNonce("player-uid-123", 10_000);
+    assert.ok(issued.nonce.length >= 24);
+
+    // Sideloaded APK without Play Console token returns honest local classification without faking Play API
+    const sideloadReport = await verifier.verifyIntegritySnapshot(
+      {
+        platform: "android",
+        packageName: EXPECTED_ANDROID_PACKAGE,
+        versionName: "1.0.110",
+        versionCode: 110,
+        signingCertSha256: "aabbcc",
+        installerPackage: null,
+        isDebuggable: false,
+        isEmulator: false,
+        playIntegrityApiAvailable: true,
+        playIntegrityToken: null,
+      },
+      { sessionKey: "player-uid-123", now: 12_000 }
+    );
+    assert.equal(sideloadReport.classification, "test_debug");
+    assert.equal(sideloadReport.playIntegrity?.googleApiVerified, false);
+    assert.equal(sideloadReport.playIntegrity?.status, "local_checks_only");
+    assert.equal(sideloadReport.playIntegrity?.recommendedDistribution, "play_console_aab");
+
+    // Valid Play Integrity decode response upgrades verification honestly
+    const mockFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          tokenPayloadExternal: {
+            requestDetails: {
+              requestPackageName: EXPECTED_ANDROID_PACKAGE,
+              nonce: issued.nonce,
+            },
+            appIntegrity: {
+              appRecognitionVerdict: "PLAY_RECOGNIZED",
+              packageName: EXPECTED_ANDROID_PACKAGE,
+            },
+            deviceIntegrity: {
+              deviceRecognitionVerdict: ["MEETS_DEVICE_INTEGRITY"],
+            },
+            accountDetails: {
+              appLicensingVerdict: "LICENSED",
+            },
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+
+    const officialReport = await verifier.verifyIntegritySnapshot(
+      {
+        platform: "android",
+        packageName: EXPECTED_ANDROID_PACKAGE,
+        versionName: "1.0.110",
+        versionCode: 110,
+        signingCertSha256: "aabbccdd",
+        installerPackage: PLAY_STORE_INSTALLER_PACKAGE,
+        isDebuggable: false,
+        isEmulator: false,
+        playIntegrityApiAvailable: true,
+        playIntegrityToken: "mock.play.integrity.jws.token",
+        playIntegrityNonce: issued.nonce,
+      },
+      {
+        sessionKey: "player-uid-123",
+        googleAccessToken: "mock-oauth-token",
+        fetchImpl: mockFetch,
+        now: 15_000,
+      }
+    );
+    assert.equal(officialReport.classification, "official_play");
+    assert.equal(officialReport.playIntegrity?.googleApiVerified, true);
+    assert.equal(officialReport.playIntegrity?.nonceVerified, true);
+    assert.equal(officialReport.playIntegrity?.status, "google_api_verified");
+
+    // Replay with exact same nonce MUST be rejected
+    const replayReport = await verifier.verifyIntegritySnapshot(
+      {
+        platform: "android",
+        packageName: EXPECTED_ANDROID_PACKAGE,
+        versionName: "1.0.110",
+        versionCode: 110,
+        signingCertSha256: "aabbccdd",
+        installerPackage: PLAY_STORE_INSTALLER_PACKAGE,
+        isDebuggable: false,
+        isEmulator: false,
+        playIntegrityApiAvailable: true,
+        playIntegrityToken: "mock.play.integrity.jws.token",
+        playIntegrityNonce: issued.nonce,
+      },
+      {
+        sessionKey: "player-uid-123",
+        googleAccessToken: "mock-oauth-token",
+        fetchImpl: mockFetch,
+        now: 16_000,
+      }
+    );
+    assert.equal(replayReport.classification, "unrecognized_or_tampered");
+    assert.equal(replayReport.playIntegrity?.status, "token_rejected");
+    assert.equal(replayReport.playIntegrity?.nonceVerified, false);
+  });
+});
+
+describe("8. Android 15 Multitasking, Floating Panel Bounds & Background CPU Gating", () => {
+  it("clamps floating panel inside small/split-screen/floating windows, gates background ticks, and reports real memory only", () => {
+    const clampedCompact = clampFloatingPanelPosition({
+      x: 900,
+      y: 900,
+      viewportWidth: 320,
+      viewportHeight: 410,
+      panelWidth: 232,
+      panelHeight: 236,
+      margin: 8,
+    });
+    assert.equal(clampedCompact.x, 80);
+    assert.equal(clampedCompact.y, 166);
+
+    assert.equal(
+      resolveWindowLayoutMode({ viewportWidth: 340, viewportHeight: 420, inMultiWindow: true }),
+      "compact_floating"
+    );
+    assert.equal(
+      resolveWindowLayoutMode({ viewportWidth: 540, viewportHeight: 720, inMultiWindow: true }),
+      "split_or_floating"
+    );
+    assert.equal(
+      resolveWindowLayoutMode({ viewportWidth: 412, viewportHeight: 915, inMultiWindow: false }),
+      "fullscreen"
+    );
+
+    assert.equal(shouldRunBackgroundTick({ isDocumentHidden: false, isAppBackgrounded: false }), true);
+    assert.equal(shouldRunBackgroundTick({ isDocumentHidden: true, isAppBackgrounded: false }), false);
+    assert.equal(shouldRunBackgroundTick({ isDocumentHidden: false, isAppBackgrounded: true }), false);
+
+    const realHeap = readRealMemoryTelemetry(
+      { usedJSHeapSize: 128 * 1024 * 1024, jsHeapSizeLimit: 512 * 1024 * 1024 },
+      6
+    );
+    assert.equal(realHeap.heapUsedMb, 128);
+    assert.equal(realHeap.heapLimitMb, 512);
+    assert.equal(realHeap.ramTierLabel, "6 GB");
+
+    const noHeapApi = readRealMemoryTelemetry(null, 4);
+    assert.equal(noHeapApi.heapUsedMb, null);
+    assert.equal(noHeapApi.displayText, "Disp. 4 GB");
+
+    const noMetricsAtAll = readRealMemoryTelemetry(null, null);
+    assert.equal(noMetricsAtAll.displayText, "N/D");
+  });
+});
+

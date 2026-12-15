@@ -72,9 +72,9 @@ import {
   setBoundOwnerUid,
 } from "./services/ownerAuthority";
 import {
-  classifyBuildIntegrity,
   NativeAppIntegritySnapshot,
 } from "./services/appIntegrityService";
+import { playIntegrityVerifier } from "./services/playIntegrityVerifier";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1514,7 +1514,23 @@ async function startServer() {
   });
 
   // --- APK & Play Integrity Verification ---
-  app.post("/api/security/verify-integrity", (req, res) => {
+  app.post("/api/security/play-integrity/nonce", (req, res) => {
+    const originCheck = verifyBrowserSameOrigin(req);
+    if (!originCheck.ok) return res.status(403).json({ ok: false, error: originCheck.reason || "Forbidden origin" });
+    const session = requireGameSession(req, res);
+    if (!session) return;
+
+    const sessionKey = String(session.sessionId || getClientIp(req) || "session");
+    const issued = playIntegrityVerifier.issueNonce(sessionKey);
+    return res.json({
+      ok: true,
+      nonce: issued.nonce,
+      expiresAt: issued.expiresAt,
+      cloudProjectNumber: process.env.PLAY_INTEGRITY_CLOUD_PROJECT_NUMBER || null,
+    });
+  });
+
+  const handleVerifyIntegrity = async (req: express.Request, res: express.Response) => {
     const originCheck = verifyBrowserSameOrigin(req);
     if (!originCheck.ok) return res.status(403).json({ ok: false, error: originCheck.reason || "Forbidden origin" });
     const session = requireGameSession(req, res);
@@ -1531,15 +1547,22 @@ async function startServer() {
       isDebuggable: Boolean(b.isDebuggable),
       isEmulator: Boolean(b.isEmulator),
       playIntegrityApiAvailable: Boolean(b.playIntegrityApiAvailable),
-      playIntegrityToken: typeof b.playIntegrityToken === "string" ? b.playIntegrityToken.slice(0, 2048) : null,
+      playIntegrityToken: typeof b.playIntegrityToken === "string" ? b.playIntegrityToken.slice(0, 4096) : null,
+      playIntegrityNonce: typeof b.playIntegrityNonce === "string" ? b.playIntegrityNonce.slice(0, 256) : null,
+      playIntegrityError: typeof b.playIntegrityError === "string" ? b.playIntegrityError.slice(0, 256) : null,
     };
 
-    const report = classifyBuildIntegrity(snapshot, process.env.OFFICIAL_PLAY_CERT_SHA256);
-    return res.json({
-      ...report,
-      serverVerified: true,
+    const sessionKey = String(session.sessionId || getClientIp(req) || "session");
+    const report = await playIntegrityVerifier.verifyIntegritySnapshot(snapshot, {
+      sessionKey,
+      expectedReleaseCertSha256: process.env.OFFICIAL_PLAY_CERT_SHA256,
+      googleAccessToken: process.env.GOOGLE_PLAY_INTEGRITY_ACCESS_TOKEN,
     });
-  });
+    return res.json(report);
+  };
+
+  app.post("/api/security/verify-integrity", handleVerifyIntegrity);
+  app.post("/api/security/play-integrity/verify", handleVerifyIntegrity);
 
   if (process.env.NODE_ENV !== "production") {
     const { createServer: createViteServer } = await import("vite");

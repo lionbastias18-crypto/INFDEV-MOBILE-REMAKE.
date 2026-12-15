@@ -48,10 +48,12 @@ import { CopitoMemorialModal } from "./components/CopitoMemorialModal";
 import { AddonsHubModal } from "./components/AddonsHubModal";
 import { DataRecoveryModal } from "./components/DataRecoveryModal";
 import { GoogleSearchModal } from "./components/GoogleSearchModal";
+import { FloatingStatsPanel } from "./components/FloatingStatsPanel";
 import { VoxelSubmenuHeader, VoxelMenuTile } from "./components/VoxelUiShell";
 import { ADDONS_CATALOG } from "./services/addonsCatalog";
 import { computeActiveAddonEffects, resolveAddonDependencies } from "./services/addonsRuntime";
 import { detectDeviceCapabilities, canUseTextureProfile, resolveGraphicsProfileConfig } from "./services/deviceCapabilities";
+import { shouldRunBackgroundTick } from "./services/multitaskingRuntime";
 import { createClientPacketTracker, validateBlockActionBounds } from "./services/multiplayerAuthority";
 import { isVerifiedOwnerEmailAsync, maskEmailForPublicDisplay, canAssignRole } from "./services/ownerAuthority";
 import { collectNativeIntegritySnapshot, classifyBuildIntegrity, VerifiedIntegrityReport } from "./services/appIntegrityService";
@@ -2637,11 +2639,30 @@ const App: React.FC = () => {
   const [isAppBackgrounded, setIsAppBackgrounded] = useState<boolean>(
     typeof document !== "undefined" ? document.visibilityState === "hidden" : false
   );
+  const isAppBackgroundedRef = useRef<boolean>(isAppBackgrounded);
+  isAppBackgroundedRef.current = isAppBackgrounded;
   const [multiWindowState, setMultiWindowState] = useState<{
     active: boolean;
     widthDp?: number;
     heightDp?: number;
+    windowMode?: string;
   }>({ active: false });
+  const [isFloatingPanelOpen, setIsFloatingPanelOpen] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("infdev_floating_panel_open_v1") === "true";
+    } catch {
+      return false;
+    }
+  });
+  const toggleFloatingPanel = useCallback((forced?: boolean) => {
+    setIsFloatingPanelOpen((prev) => {
+      const next = typeof forced === "boolean" ? forced : !prev;
+      try {
+        localStorage.setItem("infdev_floating_panel_open_v1", String(next));
+      } catch {}
+      return next;
+    });
+  }, []);
   const [isVerifiedOwner, setIsVerifiedOwner] = useState<boolean>(false);
   const [appIntegrityReport, setAppIntegrityReport] = useState<VerifiedIntegrityReport | null>(null);
   const mpPacketTrackerRef = useRef(createClientPacketTracker());
@@ -4196,11 +4217,26 @@ const App: React.FC = () => {
   useEffect(() => {
     let active = true;
     const verifyRuntimeIntegrity = async () => {
-      const snap = await collectNativeIntegritySnapshot();
+      let serverNonce: string | undefined;
+      let cloudProjectNumber: string | undefined;
+      try {
+        const nonceRes = await authorizedFetch("/api/security/play-integrity/nonce", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+        });
+        if (nonceRes.ok) {
+          const nonceData = await nonceRes.json();
+          if (typeof nonceData?.nonce === "string") serverNonce = nonceData.nonce;
+          if (nonceData?.cloudProjectNumber) cloudProjectNumber = String(nonceData.cloudProjectNumber);
+        }
+      } catch {}
+
+      const snap = await collectNativeIntegritySnapshot(serverNonce, cloudProjectNumber);
       const localReport = classifyBuildIntegrity(snap);
       if (active) setAppIntegrityReport(localReport);
       try {
-        const res = await authorizedFetch("/api/security/verify-integrity", {
+        const res = await authorizedFetch("/api/security/play-integrity/verify", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(snap),
@@ -4221,16 +4257,26 @@ const App: React.FC = () => {
 
   useEffect(() => {
     if (typeof window === "undefined") return;
-    const onBackground = () => {
-      setIsAppBackgrounded(true);
+    const clearHeldInputs = () => {
       moveVectorRef.current.x = 0;
       moveVectorRef.current.y = 0;
       if (placeHoldTimerRef.current) {
         clearInterval(placeHoldTimerRef.current);
+        clearTimeout(placeHoldTimerRef.current);
         placeHoldTimerRef.current = null;
       }
     };
+    const onBackground = () => {
+      isAppBackgroundedRef.current = true;
+      setIsAppBackgrounded(true);
+      clearHeldInputs();
+    };
+    const onMultiWindowBlur = () => {
+      // Split-screen/floating window lost focus while remaining visible: clear held inputs only
+      clearHeldInputs();
+    };
     const onForeground = () => {
+      isAppBackgroundedRef.current = false;
       setIsAppBackgrounded(false);
     };
     const onVisibility = () => {
@@ -4238,12 +4284,18 @@ const App: React.FC = () => {
       else onForeground();
     };
     const onMultiWindow = (ev: Event) => {
-      const detail = (ev as CustomEvent<{ inMultiWindow?: boolean; widthDp?: number; heightDp?: number }>)?.detail;
+      const detail = (ev as CustomEvent<{
+        inMultiWindow?: boolean;
+        widthDp?: number;
+        heightDp?: number;
+        windowMode?: string;
+      }>)?.detail;
       if (detail) {
         setMultiWindowState({
           active: Boolean(detail.inMultiWindow),
           widthDp: detail.widthDp,
           heightDp: detail.heightDp,
+          windowMode: detail.windowMode,
         });
       }
     };
@@ -4254,12 +4306,14 @@ const App: React.FC = () => {
     };
     window.addEventListener("app-background", onBackground);
     window.addEventListener("app-foreground", onForeground);
+    window.addEventListener("app-multiwindow-blur", onMultiWindowBlur);
     window.addEventListener("app-multiwindow", onMultiWindow);
     window.addEventListener("app-trim-memory", onTrimMemory);
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
       window.removeEventListener("app-background", onBackground);
       window.removeEventListener("app-foreground", onForeground);
+      window.removeEventListener("app-multiwindow-blur", onMultiWindowBlur);
       window.removeEventListener("app-multiwindow", onMultiWindow);
       window.removeEventListener("app-trim-memory", onTrimMemory);
       document.removeEventListener("visibilitychange", onVisibility);
@@ -7537,7 +7591,15 @@ const App: React.FC = () => {
     const updatePresence = async (force = false) => {
       if (isFirestoreWritePaused()) return;
       if (presenceInFlight && !force) return;
-      if (!force && typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      if (
+        !force &&
+        !shouldRunBackgroundTick({
+          isDocumentHidden: typeof document !== "undefined" && document.visibilityState === "hidden",
+          isAppBackgrounded: isAppBackgroundedRef.current,
+        })
+      ) {
+        return;
+      }
 
       try {
         const now = Date.now();
@@ -7684,14 +7746,32 @@ const App: React.FC = () => {
     let presenceDisposed = false;
     const schedulePresenceTick = () => {
       if (presenceDisposed) return;
+      if (presenceTimer) {
+        clearTimeout(presenceTimer);
+        presenceTimer = null;
+      }
+      const hiddenOrBg = !shouldRunBackgroundTick({
+        isDocumentHidden: typeof document !== "undefined" && document.visibilityState === "hidden",
+        isAppBackgrounded: isAppBackgroundedRef.current,
+      });
       const hasPeers = otherPlayersCountRef.current > 0 || Boolean(liveMultiplayerStateRef.current.activeRealmId);
-      const nextDelay = hasPeers ? 500 : 2500;
+      const nextDelay = hiddenOrBg ? 10000 : hasPeers ? 500 : 2500;
       presenceTimer = setTimeout(async () => {
         if (presenceDisposed) return;
         await updatePresence(false);
         schedulePresenceTick();
       }, nextDelay);
     };
+
+    const handleMpForegroundReconnect = () => {
+      if (presenceDisposed) return;
+      void updatePresence(true).finally(() => {
+        schedulePresenceTick();
+      });
+    };
+    if (typeof window !== "undefined") {
+      window.addEventListener("app-foreground", handleMpForegroundReconnect);
+    }
 
     void updatePresence(true).finally(() => {
       schedulePresenceTick();
@@ -7778,10 +7858,14 @@ const App: React.FC = () => {
     // Clean up presence on unmount / exit playing
     return () => {
       presenceDisposed = true;
-      if (presenceTimer) clearTimeout(presenceTimer);
+      if (presenceTimer) {
+        clearTimeout(presenceTimer);
+        presenceTimer = null;
+      }
       if (typeof window !== "undefined") {
         window.removeEventListener("online", handleOnline);
         window.removeEventListener("offline", handleOffline);
+        window.removeEventListener("app-foreground", handleMpForegroundReconnect);
       }
       setMpConnectionStatus("disconnected");
       unsubPlayers();
@@ -8701,6 +8785,14 @@ const App: React.FC = () => {
     if (appState !== "playing") return;
 
     const intervalId = setInterval(async () => {
+      if (
+        !shouldRunBackgroundTick({
+          isDocumentHidden: typeof document !== "undefined" && document.visibilityState === "hidden",
+          isAppBackgrounded: isAppBackgroundedRef.current,
+        })
+      ) {
+        return;
+      }
       const {
         currentWorld: activeWorld,
         survivalInventory: activeInv,
@@ -8770,6 +8862,14 @@ const App: React.FC = () => {
     if (appState !== "playing") return;
 
     const intervalId = setInterval(() => {
+      if (
+        !shouldRunBackgroundTick({
+          isDocumentHidden: typeof document !== "undefined" && document.visibilityState === "hidden",
+          isAppBackgrounded: isAppBackgroundedRef.current,
+        })
+      ) {
+        return;
+      }
       // 35% chance of weather shifting every 40 seconds
       if (Math.random() < 0.35) {
         const rand = Math.random();
@@ -11472,6 +11572,14 @@ const App: React.FC = () => {
     syncGamepadConnection(false);
 
     const pollInterval = setInterval(() => {
+      if (
+        !shouldRunBackgroundTick({
+          isDocumentHidden: typeof document !== "undefined" && document.visibilityState === "hidden",
+          isAppBackgrounded: isAppBackgroundedRef.current,
+        })
+      ) {
+        return;
+      }
       syncGamepadConnection(true);
     }, 1500);
 
@@ -20073,6 +20181,26 @@ const App: React.FC = () => {
         {renderRealmsModal()}
         {renderProgressionModal()}
         {renderInfDevOverlay()}
+        <FloatingStatsPanel
+          isOpen={isFloatingPanelOpen}
+          onClose={() => toggleFloatingPanel(false)}
+          onOpenSettings={() => {
+            setSettingsSection("performance");
+            setAppState("settings");
+          }}
+          fps={perfTelemetry?.fps ?? null}
+          targetFps={perfConfig.targetFps || 45}
+          qualityProfile={perfConfig.qualityProfile || "auto"}
+          thermalLevel={perfTelemetry?.thermalLevel ?? 0}
+          isEnginePaused={isAppBackgrounded}
+          isInWorld={false}
+          multiplayerStatus={mpConnectionStatus}
+          peerCount={activePlayers.length}
+          detectedRamTierGb={deviceCapabilities.ramTierGb}
+          heapMb={perfTelemetry?.heapMb ?? null}
+          multiWindowActive={multiWindowState.active}
+          lang={lang}
+        />
       </div>
     );
   }
@@ -20625,23 +20753,32 @@ const App: React.FC = () => {
                       </p>
                     )}
                     {appIntegrityReport && (
-                      <div className="voxel-inset p-3 flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono">
-                        <span className="text-zinc-300 font-bold">
-                          <i className="fas fa-shield-check mr-1.5 text-emerald-400" />
-                          {lang === "es" ? "Integridad APK / App:" : "App / APK Integrity:"}{" "}
-                          <strong className={
-                            appIntegrityReport.classification === "official_play"
-                              ? "text-emerald-300"
-                              : appIntegrityReport.classification === "test_debug"
-                                ? "text-amber-300"
-                                : "text-rose-300"
-                          }>
-                            {lang === "es" ? appIntegrityReport.labelEs : appIntegrityReport.labelEn}
-                          </strong>
-                        </span>
-                        <span className="text-zinc-400">
-                          {appIntegrityReport.packageName} ({appIntegrityReport.platform})
-                        </span>
+                      <div className="voxel-inset p-3 flex flex-col gap-1.5 text-[10px] font-mono">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-zinc-300 font-bold">
+                            <i className="fas fa-shield-check mr-1.5 text-emerald-400" />
+                            {lang === "es" ? "Integridad APK / App:" : "App / APK Integrity:"}{" "}
+                            <strong className={
+                              appIntegrityReport.classification === "official_play"
+                                ? "text-emerald-300"
+                                : appIntegrityReport.classification === "test_debug"
+                                  ? "text-amber-300"
+                                  : "text-rose-300"
+                            }>
+                              {lang === "es" ? appIntegrityReport.labelEs : appIntegrityReport.labelEn}
+                            </strong>
+                          </span>
+                          <span className="text-zinc-400">
+                            {appIntegrityReport.packageName} ({appIntegrityReport.platform})
+                          </span>
+                        </div>
+                        {appIntegrityReport.playIntegrity && (
+                          <p className="text-[9.5px] font-sans text-zinc-400 leading-snug">
+                            {lang === "es"
+                              ? appIntegrityReport.playIntegrity.playProtectNoteEs
+                              : appIntegrityReport.playIntegrity.playProtectNoteEn}
+                          </p>
+                        )}
                       </div>
                     )}
                   </div>
@@ -21629,6 +21766,30 @@ const App: React.FC = () => {
                         }}
                         className="w-full accent-emerald-400 h-2 bg-zinc-800 cursor-pointer"
                       />
+                    </div>
+
+                    <div className="voxel-inset p-3.5 flex items-center justify-between gap-3">
+                      <div className="flex flex-col min-w-0">
+                        <span className="text-zinc-100 font-bold text-xs">
+                          {lang === "es" ? "Panel Flotante INFDEV (In-App)" : "INFDEV Floating Monitor (In-App)"}
+                        </span>
+                        <span className="text-[10px] text-zinc-400 leading-snug mt-0.5">
+                          {lang === "es"
+                            ? "FPS, ping, memoria real, motor y red dentro de la app sin permiso invasivo."
+                            : "Live FPS, ping, memory, engine & network monitor inside INFDEV."}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          resumeAudio();
+                          playUiClickSound("tap");
+                          toggleFloatingPanel();
+                        }}
+                        className={`voxel-btn px-3.5 shrink-0 text-xs ${isFloatingPanelOpen ? "voxel-btn-primary" : ""}`}
+                      >
+                        {isFloatingPanelOpen ? (lang === "es" ? "ACTIVO" : "ON") : (lang === "es" ? "OCULTO" : "OFF")}
+                      </button>
                     </div>
                   </div>
 
@@ -24193,6 +24354,36 @@ const App: React.FC = () => {
                   </div>
                 </button>
 
+                {/* Panel Flotante INFDEV */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    resumeAudio();
+                    playUiClickSound("tap");
+                    toggleFloatingPanel();
+                    setHudUtilityDrawerOpen(false);
+                  }}
+                  className={`w-full min-h-[40px] px-3 py-1.5 rounded-xl border text-left flex items-center gap-2.5 transition active:scale-95 ${
+                    isFloatingPanelOpen
+                      ? "bg-emerald-950/80 border-emerald-400 text-emerald-200"
+                      : "bg-zinc-900/90 hover:bg-zinc-800 border-zinc-700/80 text-zinc-200"
+                  }`}
+                >
+                  <div className="w-7 h-7 rounded-lg bg-zinc-800 flex items-center justify-center shrink-0 border border-zinc-600">
+                    <i className={`fas fa-gauge-high text-xs ${isFloatingPanelOpen ? "text-emerald-300" : "text-sky-300"}`} />
+                  </div>
+                  <div className="flex flex-col min-w-0">
+                    <span className="text-[11px] font-black uppercase text-white truncate">
+                      {lang === "es" ? "Panel Flotante" : "Floating Monitor"}
+                    </span>
+                    <span className="text-[9px] text-zinc-400 truncate">
+                      {isFloatingPanelOpen
+                        ? (lang === "es" ? "FPS, ping y memoria activos" : "Live FPS, ping & memory")
+                        : (lang === "es" ? "Activar monitor compacto" : "Show compact monitor")}
+                    </span>
+                  </div>
+                </button>
+
                 {/* Rotar Pantalla (Touch devices) */}
                 {showTouchControls && (
                   <button
@@ -26595,6 +26786,32 @@ const App: React.FC = () => {
                       </p>
                     </div>
                   </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      resumeAudio();
+                      playUiClickSound("tap");
+                      toggleFloatingPanel();
+                    }}
+                    className={`voxel-btn p-3 text-left flex items-center gap-2.5 sm:col-span-2 ${
+                      isFloatingPanelOpen
+                        ? "bg-emerald-950/70 border-emerald-400 text-emerald-200"
+                        : "bg-zinc-900 border-zinc-700 text-zinc-300"
+                    }`}
+                  >
+                    <div className="w-8 h-8 rounded-lg bg-white/10 flex items-center justify-center text-xs shrink-0">
+                      <i className={`fas fa-gauge-high ${isFloatingPanelOpen ? "text-emerald-300" : "text-sky-300"}`} />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-xs font-black uppercase text-white truncate">
+                        {lang === "es" ? "Panel Flotante INFDEV" : "INFDEV Floating Monitor"}
+                      </p>
+                      <p className="text-[10px] font-mono text-zinc-300 truncate">
+                        {isFloatingPanelOpen ? (lang === "es" ? "VISIBLE EN PANTALLA" : "SHOWN ON SCREEN") : (lang === "es" ? "ACTIVAR TELEMETRÍA" : "ENABLE TELEMETRY")}
+                      </p>
+                    </div>
+                  </button>
                 </div>
 
                 {/* Unstuck & Exit Buttons */}
@@ -27200,6 +27417,27 @@ const App: React.FC = () => {
           saveWorlds(next);
         }}
         onExportFullRecoveryBundle={handleExportFullRecoveryBundle}
+      />
+      <FloatingStatsPanel
+        isOpen={isFloatingPanelOpen}
+        onClose={() => toggleFloatingPanel(false)}
+        onOpenSettings={() => {
+          setIsGameMenuOpen(false);
+          setSettingsSection("performance");
+          setAppState("settings");
+        }}
+        fps={perfTelemetry?.fps ?? null}
+        targetFps={perfConfig.targetFps || 45}
+        qualityProfile={perfConfig.qualityProfile || "auto"}
+        thermalLevel={perfTelemetry?.thermalLevel ?? 0}
+        isEnginePaused={isAppBackgrounded || isGameMenuOpen || appState !== "playing"}
+        isInWorld={appState === "playing" && Boolean(currentWorld)}
+        multiplayerStatus={mpConnectionStatus}
+        peerCount={activePlayers.length}
+        detectedRamTierGb={deviceCapabilities.ramTierGb}
+        heapMb={perfTelemetry?.heapMb ?? null}
+        multiWindowActive={multiWindowState.active}
+        lang={lang}
       />
     </div>
   );
