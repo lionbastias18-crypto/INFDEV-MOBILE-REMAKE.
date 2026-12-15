@@ -12,6 +12,7 @@ interface MenuPanorama3DProps {
   isCinemaMode?: boolean;
   christmasActive?: boolean;
   reduceVisualEffects?: boolean;
+  compactMode?: boolean;
 }
 
 // Pre-allocated math objects to guarantee ZERO GC allocations during animation loop
@@ -292,12 +293,15 @@ export const MenuPanorama3D: React.FC<MenuPanorama3DProps> = ({
   isCinemaMode = false,
   christmasActive = isChristmasEventActive(),
   reduceVisualEffects = false,
+  compactMode = false,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const [splashIndex, setSplashIndex] = useState(0);
   const [webglFailed, setWebglFailed] = useState(false);
   const isCinemaModeRef = useRef(isCinemaMode);
   isCinemaModeRef.current = isCinemaMode;
+  const compactModeRef = useRef(compactMode);
+  compactModeRef.current = compactMode;
 
   const splashes = christmasActive
     ? [
@@ -359,8 +363,13 @@ export const MenuPanorama3D: React.FC<MenuPanorama3DProps> = ({
       return;
     }
     setWebglFailed(false);
+    const computeMenuDpr = (w: number, h: number) => {
+      if (isSoftwareGl || reduceVisualEffects) return 0.65;
+      const isCompactWindow = compactModeRef.current || w < 460 || h < 480;
+      return Math.min(window.devicePixelRatio || 1, isCompactWindow ? 0.80 : 1.35);
+    };
     renderer.setSize(width, height);
-    renderer.setPixelRatio(isSoftwareGl ? 0.65 : Math.min(window.devicePixelRatio || 1, 1.35));
+    renderer.setPixelRatio(computeMenuDpr(width, height));
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     if (!isSoftwareGl) {
       renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -374,6 +383,10 @@ export const MenuPanorama3D: React.FC<MenuPanorama3DProps> = ({
     });
     renderer.domElement.addEventListener("webglcontextrestored", () => {
       setWebglFailed(false);
+      handleResize();
+      try {
+        renderer.render(scene, camera);
+      } catch {}
     });
 
     container.appendChild(renderer.domElement);
@@ -1140,11 +1153,12 @@ export const MenuPanorama3D: React.FC<MenuPanorama3DProps> = ({
     // 11. Responsive Resize
     const handleResize = () => {
       if (!container) return;
-      const newWidth = Math.max(1, container.clientWidth || window.innerWidth || 360);
-      const newHeight = Math.max(1, container.clientHeight || window.innerHeight || 640);
+      const newWidth = Math.max(1, container.clientWidth || window.visualViewport?.width || window.innerWidth || 360);
+      const newHeight = Math.max(1, container.clientHeight || window.visualViewport?.height || window.innerHeight || 640);
 
       camera.aspect = newWidth / newHeight;
       camera.updateProjectionMatrix();
+      renderer.setPixelRatio(computeMenuDpr(newWidth, newHeight));
       renderer.setSize(newWidth, newHeight);
 
       if (logo3DGroup) {
@@ -1158,6 +1172,8 @@ export const MenuPanorama3D: React.FC<MenuPanorama3DProps> = ({
     };
 
     window.addEventListener("resize", handleResize);
+    window.addEventListener("app-multiwindow", handleResize);
+    window.visualViewport?.addEventListener("resize", handleResize);
     let resizeObserver: ResizeObserver | null = null;
     if (typeof ResizeObserver !== "undefined") {
       resizeObserver = new ResizeObserver(() => handleResize());
@@ -1169,6 +1185,8 @@ export const MenuPanorama3D: React.FC<MenuPanorama3DProps> = ({
       cancelAnimationFrame(animationFrameId);
       resizeObserver?.disconnect();
       window.removeEventListener("resize", handleResize);
+      window.removeEventListener("app-multiwindow", handleResize);
+      window.visualViewport?.removeEventListener("resize", handleResize);
       window.removeEventListener("app-background", onMenuAppBg);
       window.removeEventListener("app-foreground", onMenuAppFg);
       container?.removeEventListener("pointerdown", onPointerDown);

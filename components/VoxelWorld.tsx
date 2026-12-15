@@ -24,6 +24,9 @@ import {
   createInitialThermalState,
   ThermalGovernorState,
 } from '../services/deviceCapabilities';
+import {
+  resolveMultiWindowRenderBudget,
+} from '../services/multitaskingRuntime';
 
 // High-performance bounded height cache (numeric keys avoid template string churn)
 const worldHeightCache = new Map<number, { h: number; biome: string }>();
@@ -1083,6 +1086,9 @@ interface VoxelWorldProps {
   interactTrigger?: number;
   localAnimStateRef?: React.MutableRefObject<PlayerAnimSyncState>;
   isAppBackgrounded?: boolean;
+  isMultiWindowActive?: boolean;
+  isCompactPopupWindow?: boolean;
+  ramTierGb?: number;
   onPerfTelemetry?: (telemetry: {
     fps: number;
     tier: 'high' | 'balanced' | 'low';
@@ -7566,23 +7572,37 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
     interactTrigger = 0,
     localAnimStateRef,
     isAppBackgrounded = false,
+    isMultiWindowActive = false,
+    isCompactPopupWindow = false,
+    ramTierGb = 6,
     onPerfTelemetry,
 }) => {
   const [isVisibilitySuspended, setIsVisibilitySuspended] = useState<boolean>(() =>
     typeof document !== 'undefined' ? Boolean(document.hidden) : false
   );
+  const [webglContextLost, setWebglContextLost] = useState<boolean>(false);
+  const webglCanvasCleanupRef = useRef<(() => void) | null>(null);
   useEffect(() => {
     if (typeof window === 'undefined' || typeof document === 'undefined') return;
     const onVisibilityChange = () => setIsVisibilitySuspended(Boolean(document.hidden));
     const onAppBg = () => setIsVisibilitySuspended(true);
     const onAppFg = () => setIsVisibilitySuspended(Boolean(document.hidden));
+    const onTrimMem = () => {
+      try {
+        clearNoiseCaches();
+      } catch {}
+    };
     document.addEventListener('visibilitychange', onVisibilityChange);
     window.addEventListener('app-background', onAppBg);
     window.addEventListener('app-foreground', onAppFg);
+    window.addEventListener('app-trim-memory', onTrimMem);
     return () => {
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('app-background', onAppBg);
       window.removeEventListener('app-foreground', onAppFg);
+      window.removeEventListener('app-trim-memory', onTrimMem);
+      webglCanvasCleanupRef.current?.();
+      webglCanvasCleanupRef.current = null;
     };
   }, []);
   const isRenderSuspended = Boolean(isAppBackgrounded || isVisibilitySuspended);
@@ -10293,7 +10313,13 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
     // generate only standing chunk (pcx, pcz) synchronously and stream all neighbors smoothly via time-sliced queue.
     const finalSyncRadius = 0;
 
-    const viewDist = ultraOptimization ? 1 : (perfConfig?.renderDistance ?? VIEW_DISTANCE);
+    const configuredDist = ultraOptimization ? 1 : (perfConfig?.renderDistance ?? VIEW_DISTANCE);
+    const viewDist =
+      isCompactPopupWindow
+        ? Math.max(1, Math.min(configuredDist, ramTierGb <= 6 ? 2 : 3))
+        : isMultiWindowActive
+          ? Math.max(1, Math.min(configuredDist, ramTierGb <= 6 ? 3 : 4))
+          : configuredDist;
 
     for (let x = -viewDist; x <= viewDist; x++) {
       for (let z = -viewDist; z <= viewDist; z++) {
@@ -13774,6 +13800,43 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
   }, [executeBreak, executePick, executePlace]);
 
   const isSoftwareGL = useMemo(() => detectSoftwareGL(), []);
+  const renderBudget = useMemo(() => {
+    const isPs4 = typeof navigator !== 'undefined' && /PlayStation\s*4|\bPS4\b/i.test(navigator.userAgent || '');
+    const baseDpr =
+      isSoftwareGL || ultraOptimization
+        ? 0.75
+        : isPs4
+          ? 1
+          : Math.max(0.65, Math.min(1.25, perfConfig?.resolutionScale ?? (perfConfig?.effectsQuality === 'high' ? 1.15 : 1)));
+    const baseDist = ultraOptimization ? 1 : (perfConfig?.renderDistance ?? VIEW_DISTANCE);
+    const baseWeather =
+      ultraOptimization || perfConfig?.reduceVisualEffects
+        ? 120
+        : perfConfig?.effectsQuality === 'high'
+          ? 600
+          : 280;
+    return resolveMultiWindowRenderBudget({
+      inMultiWindow: isMultiWindowActive,
+      isCompactPopup: isCompactPopupWindow,
+      baseRenderDistance: baseDist,
+      baseDpr,
+      ramTierGb,
+      baseMaxEntities: perfConfig?.maxEntities ?? 15,
+      baseMaxParticles: perfConfig?.reduceVisualEffects ? 64 : 150,
+      baseWeatherParticles: baseWeather,
+    });
+  }, [
+    isSoftwareGL,
+    ultraOptimization,
+    perfConfig?.resolutionScale,
+    perfConfig?.effectsQuality,
+    perfConfig?.renderDistance,
+    perfConfig?.maxEntities,
+    perfConfig?.reduceVisualEffects,
+    isMultiWindowActive,
+    isCompactPopupWindow,
+    ramTierGb,
+  ]);
 
   const visibleEntities = useMemo(() => {
     const allEntities: EntityData[] = [];
@@ -13796,15 +13859,22 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
         return Math.min(dpa, dca) - Math.min(dpb, dcb);
       });
     }
-    const maxEnts = perfConfig?.maxEntities ?? 15;
-    return allEntities.slice(0, maxEnts);
-  }, [entities, perfConfig?.maxEntities, geminiAgentConfig?.enabled, Math.floor(playerPos.x / CHUNK_SIZE), Math.floor(playerPos.z / CHUNK_SIZE)]);
+    return allEntities.slice(0, renderBudget.maxEntities);
+  }, [entities, renderBudget.maxEntities, geminiAgentConfig?.enabled, Math.floor(playerPos.x / CHUNK_SIZE), Math.floor(playerPos.z / CHUNK_SIZE)]);
 
   return (
     <div
       className="absolute inset-0 w-full h-full overflow-hidden"
       onContextMenu={(e) => e.preventDefault()}
     >
+      {webglContextLost && (
+        <div className="fixed inset-0 z-[135] bg-zinc-950/90 flex flex-col items-center justify-center gap-2 p-4 text-center pointer-events-none select-none">
+          <div className="w-7 h-7 border-2 border-amber-400 border-t-transparent rounded-full animate-spin" />
+          <p className="text-xs font-mono uppercase tracking-wider text-amber-300 font-bold">
+            {lang === 'en' ? 'Restoring 3D graphics context...' : 'Restaurando contexto gráfico 3D...'}
+          </p>
+        </div>
+      )}
       {Object.keys(chunks).length === 0 && (
         <div className="fixed inset-0 z-[130] bg-zinc-950/85 flex flex-col items-center justify-center gap-3 pointer-events-none select-none">
           <div className="w-8 h-8 border-2 border-emerald-400 border-t-transparent rounded-full animate-spin" />
@@ -13825,23 +13895,46 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
       <Canvas 
         id="voxel-canvas"
         frameloop={isRenderSuspended ? 'never' : 'always'}
-        shadows={!isRenderSuspended && perfConfig?.shadowQuality !== 'off' && dynamicThermalLevel < 2 && !isSoftwareGL && !ultraOptimization}
+        shadows={!isRenderSuspended && renderBudget.shadowsAllowed && perfConfig?.shadowQuality !== 'off' && dynamicThermalLevel < 2 && !isSoftwareGL && !ultraOptimization}
         resize={{ offsetSize: true }}
         style={{ width: '100%', height: '100%', display: 'block' }}
-        dpr={
-          isSoftwareGL || ultraOptimization
-            ? 0.75
-            : (typeof navigator !== 'undefined' && /PlayStation\s*4|\bPS4\b/i.test(navigator.userAgent || ''))
-              ? 1
-              : Math.max(0.65, Math.min(1.25, perfConfig?.resolutionScale ?? (perfConfig?.effectsQuality === 'high' ? 1.15 : 1)))
-        }
+        dpr={renderBudget.dpr}
         camera={{
           fov: fov,
           near: 0.1,
-          far: Math.max(96, (perfConfig?.renderDistance ?? VIEW_DISTANCE) * CHUNK_SIZE + 48),
+          far: Math.max(96, renderBudget.renderDistance * CHUNK_SIZE + 48),
           position: [playerPos.x !== undefined ? playerPos.x : 0, playerPos.y !== undefined ? playerPos.y : 80, playerPos.z !== undefined ? playerPos.z : 0],
         }} 
         gl={{ antialias: false, powerPreference: "high-performance", preserveDrawingBuffer: false, stencil: false }}
+        onCreated={({ gl, camera }) => {
+          webglCanvasCleanupRef.current?.();
+          const dom = gl.domElement;
+          const onLost = (ev: Event) => {
+            ev.preventDefault();
+            setWebglContextLost(true);
+          };
+          const onRestored = () => {
+            setWebglContextLost(false);
+            try {
+              const parent = dom.parentElement;
+              const w = Math.max(1, parent?.clientWidth || Math.round(window.visualViewport?.width || window.innerWidth));
+              const h = Math.max(1, parent?.clientHeight || Math.round(window.visualViewport?.height || window.innerHeight));
+              gl.setPixelRatio(renderBudget.dpr);
+              gl.setSize(w, h, false);
+              if ((camera as THREE.PerspectiveCamera).isPerspectiveCamera) {
+                const pCam = camera as THREE.PerspectiveCamera;
+                pCam.aspect = w / h;
+                pCam.updateProjectionMatrix();
+              }
+            } catch {}
+          };
+          dom.addEventListener('webglcontextlost', onLost, false);
+          dom.addEventListener('webglcontextrestored', onRestored, false);
+          webglCanvasCleanupRef.current = () => {
+            dom.removeEventListener('webglcontextlost', onLost);
+            dom.removeEventListener('webglcontextrestored', onRestored);
+          };
+        }}
         onContextMenu={(e) => e.preventDefault()}
         onPointerDown={resumeAudio}
         onPointerMove={(e) => {
@@ -13937,6 +14030,7 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
           ultraOptimization={ultraOptimization || isSoftwareGL}
           effectsQuality={perfConfig?.effectsQuality ?? 'low'}
           reduceVisualEffects={perfConfig?.reduceVisualEffects ?? false}
+          particleCountOverride={renderBudget.weatherParticles}
         />
 
         <NightMobSpawner 
@@ -14139,6 +14233,7 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
           ultraOptimization={ultraOptimization || isSoftwareGL}
           effectsQuality={perfConfig?.effectsQuality ?? 'low'}
           perfConfig={perfConfig}
+          dprCap={renderBudget.dpr}
           isSuspended={isRenderSuspended}
           onThermalLevelChange={setDynamicThermalLevel}
           adaptiveTierRef={adaptiveTierRef}
@@ -14150,14 +14245,14 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
           playerPosRef={playerPosRef}
           gameTimeRef={gameTimeRef}
           enabled={(perfConfig?.particlesEnabled ?? true) && (perfConfig?.ambientEffects ?? true)}
-          reduceVisualEffects={perfConfig?.reduceVisualEffects ?? false}
+          reduceVisualEffects={(perfConfig?.reduceVisualEffects ?? false) || isCompactPopupWindow}
           ultraOptimization={ultraOptimization || isSoftwareGL}
           adaptiveTierRef={adaptiveTierRef}
         />
         <ParticleSystem
           particlesRef={particlesRef}
           enabled={perfConfig?.particlesEnabled ?? true}
-          maxParticles={perfConfig?.reduceVisualEffects ? 64 : 150}
+          maxParticles={renderBudget.maxParticles}
         />
         <JukeboxEmitter playingJukeboxesRef={playingJukeboxesRef} particlesRef={particlesRef} />
         <fog attach="fog" args={['#87ceeb', ultraOptimization ? 8 : 15, ultraOptimization ? 28 : 45]} />
@@ -14251,6 +14346,9 @@ const ViewportResizeBridge: React.FC<{ virtualRotationDeg?: 0 | 90 | -90 }> = ({
       const h = parent?.clientHeight || Math.round(window.visualViewport?.height || window.innerHeight);
       if (w > 0 && h > 0) {
         setSize(w, h);
+        try {
+          gl.setViewport(0, 0, w, h);
+        } catch {}
         gl.domElement.style.width = '100%';
         gl.domElement.style.height = '100%';
         gl.domElement.style.display = 'block';
@@ -14278,6 +14376,9 @@ const ViewportResizeBridge: React.FC<{ virtualRotationDeg?: 0 | 90 | -90 }> = ({
     if (ro && resizeTarget) ro.observe(resizeTarget);
     window.addEventListener('resize', handleOrientationSync);
     window.addEventListener('orientationchange', handleOrientationSync);
+    window.addEventListener('app-multiwindow', handleOrientationSync);
+    window.addEventListener('app-multiwindow-focus', handleOrientationSync);
+    window.addEventListener('app-foreground', handleOrientationSync);
     window.visualViewport?.addEventListener('resize', handleOrientationSync);
     try {
       (window.screen as any)?.orientation?.addEventListener?.('change', handleOrientationSync);
@@ -14289,6 +14390,9 @@ const ViewportResizeBridge: React.FC<{ virtualRotationDeg?: 0 | 90 | -90 }> = ({
       ro?.disconnect();
       window.removeEventListener('resize', handleOrientationSync);
       window.removeEventListener('orientationchange', handleOrientationSync);
+      window.removeEventListener('app-multiwindow', handleOrientationSync);
+      window.removeEventListener('app-multiwindow-focus', handleOrientationSync);
+      window.removeEventListener('app-foreground', handleOrientationSync);
       window.visualViewport?.removeEventListener('resize', handleOrientationSync);
       try {
         (window.screen as any)?.orientation?.removeEventListener?.('change', handleOrientationSync);
@@ -14304,11 +14408,15 @@ interface WeatherSystemProps {
   ultraOptimization: boolean;
   effectsQuality?: 'low' | 'high';
   reduceVisualEffects?: boolean;
+  particleCountOverride?: number;
 }
 
-const WeatherSystem: React.FC<WeatherSystemProps> = ({ playerPosRef, weatherRef, ultraOptimization, effectsQuality = 'low', reduceVisualEffects = false }) => {
+const WeatherSystem: React.FC<WeatherSystemProps> = ({ playerPosRef, weatherRef, ultraOptimization, effectsQuality = 'low', reduceVisualEffects = false, particleCountOverride }) => {
   const pointsRef = useRef<THREE.Points>(null);
-  const particleCount = ultraOptimization || reduceVisualEffects ? 120 : (effectsQuality === 'high' ? 600 : 280);
+  const particleCount = Math.min(
+    ultraOptimization || reduceVisualEffects ? 120 : (effectsQuality === 'high' ? 600 : 280),
+    particleCountOverride ?? 600
+  );
   const lastAppliedWeatherRef = useRef<string>('');
   
   // Create buffers for particle positions and metadata
@@ -15280,6 +15388,7 @@ const AdaptiveQualityController: React.FC<{
   ultraOptimization: boolean;
   effectsQuality: 'high' | 'low';
   perfConfig?: PerformanceConfig;
+  dprCap?: number;
   isSuspended?: boolean;
   onThermalLevelChange?: (level: 0 | 1 | 2 | 3) => void;
   adaptiveTierRef: React.MutableRefObject<'high' | 'balanced' | 'low'>;
@@ -15303,6 +15412,7 @@ const AdaptiveQualityController: React.FC<{
   ultraOptimization,
   effectsQuality,
   perfConfig,
+  dprCap = 1.25,
   isSuspended = false,
   onThermalLevelChange,
   adaptiveTierRef,
@@ -15332,14 +15442,17 @@ const AdaptiveQualityController: React.FC<{
   const thermalRef = useRef<ThermalGovernorState>(createInitialThermalState(effectiveConfig));
 
   useEffect(() => {
-    const baseScale = ultraOptimization ? 0.75 : Math.max(0.65, Math.min(1.25, effectiveConfig.resolutionScale ?? 1));
+    const baseScale = Math.min(
+      dprCap,
+      ultraOptimization ? 0.75 : Math.max(0.65, Math.min(1.25, effectiveConfig.resolutionScale ?? 1))
+    );
     if (Math.abs(baseScale - lastDprRef.current) > 0.01) {
       lastDprRef.current = baseScale;
       try {
         gl.setPixelRatio(baseScale);
       } catch {}
     }
-  }, [gl, ultraOptimization, effectiveConfig.resolutionScale]);
+  }, [gl, ultraOptimization, effectiveConfig.resolutionScale, dprCap]);
 
   useFrame((_, delta) => {
     if (isSuspended) return;
@@ -15368,10 +15481,13 @@ const AdaptiveQualityController: React.FC<{
     adaptiveTierRef.current = nextTier;
     lastTierRef.current = nextTier;
 
-    const targetDpr = ultraOptimization
-      ? 0.75
-      : Math.max(0.65, Math.min(1.25, nextThermal.effectiveResolutionScale));
-    if ((autoQuality || effectiveConfig.thermalProtection !== false) && Math.abs(targetDpr - lastDprRef.current) > 0.03) {
+    const targetDpr = Math.min(
+      dprCap,
+      ultraOptimization
+        ? 0.75
+        : Math.max(0.65, Math.min(1.25, nextThermal.effectiveResolutionScale))
+    );
+    if ((autoQuality || effectiveConfig.thermalProtection !== false || Math.abs(targetDpr - lastDprRef.current) > 0.03) && Math.abs(targetDpr - lastDprRef.current) > 0.03) {
       lastDprRef.current = targetDpr;
       try {
         gl.setPixelRatio(targetDpr);

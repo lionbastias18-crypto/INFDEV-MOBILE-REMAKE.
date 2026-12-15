@@ -5,10 +5,12 @@ import android.app.Dialog;
 import android.content.Intent;
 import android.content.res.Configuration;
 import android.graphics.Color;
+import android.graphics.Rect;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Message;
+import android.util.DisplayMetrics;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -30,6 +32,8 @@ import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 import androidx.webkit.WebSettingsCompat;
 import androidx.webkit.WebViewFeature;
+import androidx.window.layout.WindowMetrics;
+import androidx.window.layout.WindowMetricsCalculator;
 import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.BridgeWebChromeClient;
 import com.getcapacitor.BridgeWebViewClient;
@@ -468,6 +472,20 @@ public class MainActivity extends BridgeActivity {
     }
 
     @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        if (intent != null) {
+            setIntent(intent);
+        }
+        resumeWebViewFromBackground();
+        dispatchMultiWindowStateToWebView(
+            isInMultiWindowModeCompat(),
+            getResources() != null ? getResources().getConfiguration() : null
+        );
+        applyImmersiveMode();
+    }
+
+    @Override
     public void onMultiWindowModeChanged(boolean isInMultiWindowMode, Configuration newConfig) {
         super.onMultiWindowModeChanged(isInMultiWindowMode, newConfig);
         dispatchMultiWindowStateToWebView(isInMultiWindowMode, newConfig);
@@ -484,21 +502,60 @@ public class MainActivity extends BridgeActivity {
     private void dispatchMultiWindowStateToWebView(boolean inMultiWindow, Configuration config) {
         if (getBridge() == null || getBridge().getWebView() == null) return;
         final WebView webView = getBridge().getWebView();
-        final int widthDp = config != null ? config.screenWidthDp : 0;
-        final int heightDp = config != null ? config.screenHeightDp : 0;
+        DisplayMetrics dm = getResources() != null ? getResources().getDisplayMetrics() : null;
+        float density = (dm != null && dm.density > 0f) ? dm.density : 1f;
+
+        int resolvedBoundsW = dm != null ? dm.widthPixels : 0;
+        int resolvedBoundsH = dm != null ? dm.heightPixels : 0;
+        try {
+            WindowMetrics currentMetrics = WindowMetricsCalculator.getOrCreate().computeCurrentWindowMetrics(this);
+            Rect bounds = currentMetrics.getBounds();
+            if (bounds.width() > 0 && bounds.height() > 0) {
+                resolvedBoundsW = bounds.width();
+                resolvedBoundsH = bounds.height();
+            }
+        } catch (Throwable ignored) {}
+
+        final int boundsWidthPx = resolvedBoundsW;
+        final int boundsHeightPx = resolvedBoundsH;
+        final int widthDp = boundsWidthPx > 0
+            ? Math.round(boundsWidthPx / density)
+            : (config != null ? config.screenWidthDp : 0);
+        final int heightDp = boundsHeightPx > 0
+            ? Math.round(boundsHeightPx / density)
+            : (config != null ? config.screenHeightDp : 0);
+        final String orientation = boundsWidthPx > 0 && boundsHeightPx > 0
+            ? (boundsWidthPx > boundsHeightPx ? "landscape" : "portrait")
+            : ((config != null && config.orientation == Configuration.ORIENTATION_LANDSCAPE) ? "landscape" : "portrait");
+
         final String windowMode;
         if (inMultiWindow) {
-            windowMode = (widthDp > 0 && (widthDp < 420 || heightDp < 440))
+            windowMode = (widthDp > 0 && (widthDp < 440 || heightDp < 460))
                 ? "compact_floating"
                 : "split_or_floating";
         } else {
             windowMode = "fullscreen";
         }
-        webView.post(() -> webView.evaluateJavascript(
-            "window.dispatchEvent(new CustomEvent('app-multiwindow', { detail: { inMultiWindow: " + inMultiWindow + ", widthDp: " + widthDp + ", heightDp: " + heightDp + ", windowMode: '" + windowMode + "' } }));" +
-            "window.dispatchEvent(new Event('resize'));",
-            null
-        ));
+
+        PluginHandle mwHandle = getBridge().getPlugin("InfdevMultiWindow");
+        if (mwHandle != null && mwHandle.getInstance() instanceof InfdevMultiWindowPlugin) {
+            ((InfdevMultiWindowPlugin) mwHandle.getInstance()).emitWindowStateUpdate();
+        }
+
+        webView.post(() -> {
+            webView.requestLayout();
+            webView.evaluateJavascript(
+                "window.dispatchEvent(new CustomEvent('app-multiwindow', { detail: { inMultiWindow: " + inMultiWindow +
+                ", widthDp: " + widthDp +
+                ", heightDp: " + heightDp +
+                ", boundsWidthPx: " + boundsWidthPx +
+                ", boundsHeightPx: " + boundsHeightPx +
+                ", orientation: '" + orientation + "'" +
+                ", windowMode: '" + windowMode + "' } }));" +
+                "window.dispatchEvent(new Event('resize'));",
+                null
+            );
+        });
     }
 
     @Override

@@ -57,6 +57,7 @@ import {
   shouldRunBackgroundTick,
   computePopupAwareHudMetrics,
   queryNativeWindowModeState,
+  subscribeNativeWindowChanges,
   requestNativeFullscreenRestore,
   NativeWindowModeState,
 } from "./services/multitaskingRuntime";
@@ -4379,6 +4380,21 @@ const App: React.FC = () => {
       } catch {}
     };
     syncNativeWindowState();
+    let disposeNativeWindowListener: (() => void) | null = null;
+    let disposed = false;
+    void subscribeNativeWindowChanges((info) => {
+      if (disposed) return;
+      setNativeWindowInfo(info);
+      setMultiWindowState({
+        active: info.inMultiWindow,
+        widthDp: info.widthDp,
+        heightDp: info.heightDp,
+        windowMode: info.windowMode,
+      });
+    }).then((unsub) => {
+      if (disposed) unsub();
+      else disposeNativeWindowListener = unsub;
+    });
     window.addEventListener("app-background", onBackground);
     window.addEventListener("app-foreground", onForeground);
     window.addEventListener("app-multiwindow-blur", onMultiWindowBlur);
@@ -4386,6 +4402,8 @@ const App: React.FC = () => {
     window.addEventListener("app-trim-memory", onTrimMemory);
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
+      disposed = true;
+      disposeNativeWindowListener?.();
       window.removeEventListener("app-background", onBackground);
       window.removeEventListener("app-foreground", onForeground);
       window.removeEventListener("app-multiwindow-blur", onMultiWindowBlur);
@@ -12303,6 +12321,7 @@ const App: React.FC = () => {
           isCinemaMode={isCinemaMode}
           christmasActive={christmasActive}
           reduceVisualEffects={perfConfig.reduceVisualEffects}
+          compactMode={multiWindowState.active || isPopupCompact}
         />
 
         <div className={`relative z-10 w-full h-full safe-area-inset overflow-y-auto overscroll-contain flex ${compactSideBySide ? "flex-row items-center justify-center gap-4 px-3 py-2 pt-12" : "flex-col items-center justify-between px-4 sm:px-6 pt-14 pb-4 sm:py-8"} transition-all duration-700 transform ${infDevMenuState !== "hidden" ? "translate-y-[120vh] rotate-12 opacity-0 pointer-events-none" : "translate-y-0 opacity-100 scale-100"}`}>
@@ -12421,6 +12440,7 @@ const App: React.FC = () => {
           isCinemaMode={isCinemaMode}
           christmasActive={christmasActive}
           reduceVisualEffects={perfConfig.reduceVisualEffects}
+          compactMode={multiWindowState.active || isPopupCompact}
         />
 
         <div
@@ -18412,7 +18432,12 @@ const App: React.FC = () => {
     return (
       <div className="w-full h-full bg-slate-950 flex flex-col items-center justify-start sm:justify-center safe-area-inset p-2 sm:p-4 md:p-6 relative overflow-y-auto overscroll-contain select-none voxel-enter">
         {/* 3D Rotating Voxel Panorama */}
-        <MenuPanorama3D showLogo={false} christmasActive={christmasActive} reduceVisualEffects={perfConfig.reduceVisualEffects} />
+        <MenuPanorama3D
+          showLogo={false}
+          christmasActive={christmasActive}
+          reduceVisualEffects={perfConfig.reduceVisualEffects}
+          compactMode={multiWindowState.active || isPopupCompact}
+        />
 
         <div className="z-10 voxel-panel bg-zinc-950/95 p-3.5 sm:p-6 rounded-[24px] border-2 border-zinc-700 shadow-2xl flex flex-col w-full max-w-[min(64rem,calc(100vw-1rem))] max-h-[calc(100dvh-1rem)] overflow-y-auto my-auto">
           {/* Submenu Header */}
@@ -19400,6 +19425,7 @@ const App: React.FC = () => {
           isCinemaMode={isCinemaMode}
           christmasActive={christmasActive}
           reduceVisualEffects={perfConfig.reduceVisualEffects}
+          compactMode={multiWindowState.active || isPopupCompact}
         />
 
         {/* Spacious Non-Overlapping Voxel Menu Layer */}
@@ -20331,7 +20357,14 @@ const App: React.FC = () => {
         onMouseUp={asOverlay ? (e) => e.stopPropagation() : undefined}
       >
         {/* 3D Rotating Voxel Panorama only in menu mode */}
-        {!asOverlay && <MenuPanorama3D showLogo={false} christmasActive={christmasActive} reduceVisualEffects={perfConfig.reduceVisualEffects} />}
+        {!asOverlay && (
+          <MenuPanorama3D
+            showLogo={false}
+            christmasActive={christmasActive}
+            reduceVisualEffects={perfConfig.reduceVisualEffects}
+            compactMode={multiWindowState.active || isPopupCompact}
+          />
+        )}
 
         <div className="z-10 voxel-panel voxel-enter p-3.5 sm:p-6 flex flex-col max-w-[min(68rem,calc(100vw-1rem))] w-full max-h-[calc(100dvh-1rem)] my-auto overflow-hidden">
           <VoxelSubmenuHeader
@@ -23483,6 +23516,9 @@ const App: React.FC = () => {
         interactTrigger={interactTrigger}
         localAnimStateRef={localAnimStateRef}
         isAppBackgrounded={isAppBackgrounded || appState !== "playing"}
+        isMultiWindowActive={multiWindowState.active}
+        isCompactPopupWindow={isPopupCompact}
+        ramTierGb={deviceCapabilities.ramTierGb}
         onPerfTelemetry={setPerfTelemetry}
         geminiAgentConfig={geminiAgentConfig}
         geminiAgentPosRef={geminiAgentPosRef}

@@ -650,8 +650,8 @@ describe("9. Android Pop-up Mode, Multi-Window Layout & Emergency Save Contracts
     assert.ok(manifest.includes('android:resizeableActivity="true"'));
     assert.ok(manifest.includes('android:supportsPictureInPicture="false"'));
     assert.ok(manifest.includes('android:name="android.allow_multiple_resumed_activities"'));
-    assert.ok(manifest.includes('android:minWidth="260dp"'));
-    assert.ok(manifest.includes('android:minHeight="320dp"'));
+    assert.ok(manifest.includes('android:minWidth="220dp"'));
+    assert.ok(manifest.includes('android:minHeight="280dp"'));
     assert.ok(manifest.includes("screenSize") && manifest.includes("smallestScreenSize") && manifest.includes("screenLayout") && manifest.includes("fontScale"));
     assert.ok(!manifest.includes("SYSTEM_ALERT_WINDOW"));
     assert.ok(!manifest.includes("android:screenOrientation"));
@@ -700,5 +700,148 @@ describe("9. Android Pop-up Mode, Multi-Window Layout & Emergency Save Contracts
     assert.equal(phoneFullscreen.topLeftMaxWidthClass, "max-w-[calc(100%-72px)]");
   });
 });
+
+import { resolveMultiWindowRenderBudget } from "../services/multitaskingRuntime";
+
+describe("10. AndroidX WindowManager, Resize/Multi-Window Transitions & GPU/RAM Render Budgets", () => {
+  it("integrates AndroidX WindowManager cleanly, keeps singleTask onNewIntent sync, and avoids OEM spoofing", () => {
+    const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+    const variablesGradle = fs.readFileSync(path.join(repoRoot, "android/variables.gradle"), "utf8");
+    const buildGradle = fs.readFileSync(path.join(repoRoot, "android/app/build.gradle"), "utf8");
+    const manifest = fs.readFileSync(path.join(repoRoot, "android/app/src/main/AndroidManifest.xml"), "utf8");
+    const mainActivity = fs.readFileSync(
+      path.join(repoRoot, "android/app/src/main/java/com/infdev/voxelengine/MainActivity.java"),
+      "utf8"
+    );
+    const multiWindowPlugin = fs.readFileSync(
+      path.join(repoRoot, "android/app/src/main/java/com/infdev/voxelengine/InfdevMultiWindowPlugin.java"),
+      "utf8"
+    );
+    const voxelWorld = fs.readFileSync(path.join(repoRoot, "components/VoxelWorld.tsx"), "utf8");
+    const menuPanorama = fs.readFileSync(path.join(repoRoot, "components/MenuPanorama3D.tsx"), "utf8");
+
+    assert.ok(variablesGradle.includes("androidxWindowVersion = '1.3.0'"));
+    assert.ok(buildGradle.includes('applicationId "com.infdev.voxelengine"'));
+    assert.ok(buildGradle.includes('implementation "androidx.window:window:$androidxWindowVersion"'));
+    assert.ok(buildGradle.includes('implementation "androidx.window:window-java:$androidxWindowVersion"'));
+
+    assert.ok(manifest.includes('android:launchMode="singleTask"'));
+    assert.ok(manifest.includes('android:hardwareAccelerated="true"'));
+    assert.ok(manifest.includes('android:defaultWidth="360dp"'));
+    assert.ok(manifest.includes('android:defaultHeight="560dp"'));
+    assert.ok(!manifest.includes("com.vivo."));
+
+    assert.ok(multiWindowPlugin.includes("WindowMetricsCalculator"));
+    assert.ok(multiWindowPlugin.includes("WindowInfoTrackerCallbackAdapter"));
+    assert.ok(multiWindowPlugin.includes('"windowStateChanged"'));
+    assert.ok(mainActivity.includes("protected void onNewIntent(Intent intent)"));
+    assert.ok(mainActivity.includes("WindowMetricsCalculator.getOrCreate().computeCurrentWindowMetrics(this)"));
+
+    // WebGL viewport resize & context-lost recovery without black-screen freeze
+    assert.ok(voxelWorld.includes("webglcontextlost"));
+    assert.ok(voxelWorld.includes("webglcontextrestored"));
+    assert.ok(voxelWorld.includes("gl.setViewport(0, 0, w, h)"));
+    assert.ok(voxelWorld.includes("app-trim-memory"));
+    assert.ok(menuPanorama.includes("webglcontextrestored"));
+  });
+
+  it("handles small-window enter -> resize -> fullscreen exit cleanly and scales GPU/RAM budgets for 6 GB devices", () => {
+    // 1. Compact Smart Sidebar floating portrait window (vivo Y31 5G class: 6 GB RAM)
+    const compactBudget = resolveMultiWindowRenderBudget({
+      inMultiWindow: true,
+      isCompactPopup: true,
+      baseDpr: 1.25,
+      baseRenderDistance: 6,
+      baseMaxEntities: 18,
+      ramTierGb: 6,
+    });
+    assert.equal(compactBudget.dpr, 0.78);
+    assert.equal(compactBudget.shadowsAllowed, false);
+    assert.equal(compactBudget.renderDistance, 2);
+    assert.equal(compactBudget.maxEntities, 8);
+    assert.equal(compactBudget.maxParticles, 60);
+    assert.equal(compactBudget.weatherParticles, 96);
+
+    const hudEnter = computePopupAwareHudMetrics({
+      width: 300,
+      height: 440,
+      inMultiWindow: true,
+      isPortrait: true,
+      touchHudScale: 1,
+    });
+    assert.equal(hudEnter.isPopupCompact, true);
+    assert.equal(
+      resolveWindowLayoutMode({ viewportWidth: 300, viewportHeight: 440, inMultiWindow: true }),
+      "compact_floating"
+    );
+
+    // 2. User drags floating window to larger split/floating size (520x540 -> not compact) on 6 GB vs 8 GB
+    const splitBudget6Gb = resolveMultiWindowRenderBudget({
+      inMultiWindow: true,
+      isCompactPopup: false,
+      baseDpr: 1.25,
+      baseRenderDistance: 6,
+      baseMaxEntities: 18,
+      ramTierGb: 6,
+    });
+    assert.equal(splitBudget6Gb.dpr, 0.85);
+    assert.equal(splitBudget6Gb.shadowsAllowed, false);
+    assert.equal(splitBudget6Gb.renderDistance, 3);
+    assert.equal(splitBudget6Gb.maxEntities, 11);
+
+    const splitBudget8Gb = resolveMultiWindowRenderBudget({
+      inMultiWindow: true,
+      isCompactPopup: false,
+      baseDpr: 1.25,
+      baseRenderDistance: 6,
+      baseMaxEntities: 18,
+      ramTierGb: 8,
+    });
+    assert.equal(splitBudget8Gb.dpr, 0.95);
+    assert.equal(splitBudget8Gb.shadowsAllowed, true);
+    assert.equal(splitBudget8Gb.renderDistance, 4);
+
+    const hudResize = computePopupAwareHudMetrics({
+      width: 520,
+      height: 540,
+      inMultiWindow: true,
+      isPortrait: false,
+      touchHudScale: 1,
+    });
+    assert.equal(hudResize.isPopupCompact, false);
+    assert.equal(
+      resolveWindowLayoutMode({ viewportWidth: 520, viewportHeight: 540, inMultiWindow: true }),
+      "split_or_floating"
+    );
+
+    // 3. Return to fullscreen preserves 100% normal mode fidelity
+    const fullscreenBudget = resolveMultiWindowRenderBudget({
+      inMultiWindow: false,
+      isCompactPopup: false,
+      baseDpr: 1.25,
+      baseRenderDistance: 6,
+      baseMaxEntities: 18,
+      ramTierGb: 6,
+    });
+    assert.equal(fullscreenBudget.dpr, 1.25);
+    assert.equal(fullscreenBudget.shadowsAllowed, true);
+    assert.equal(fullscreenBudget.renderDistance, 6);
+    assert.equal(fullscreenBudget.maxEntities, 18);
+
+    const hudExit = computePopupAwareHudMetrics({
+      width: 412,
+      height: 915,
+      inMultiWindow: false,
+      isPortrait: true,
+      touchHudScale: 1,
+    });
+    assert.equal(hudExit.isPopupCompact, false);
+    assert.equal(
+      resolveWindowLayoutMode({ viewportWidth: 412, viewportHeight: 915, inMultiWindow: false }),
+      "fullscreen"
+    );
+  });
+});
+
 
 

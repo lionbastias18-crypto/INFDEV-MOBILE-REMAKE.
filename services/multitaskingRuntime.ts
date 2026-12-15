@@ -1,4 +1,4 @@
-import { Capacitor, registerPlugin } from "@capacitor/core";
+import { Capacitor, PluginListenerHandle, registerPlugin } from "@capacitor/core";
 
 export type WindowLayoutMode = "fullscreen" | "split_or_floating" | "compact_floating";
 
@@ -8,9 +8,18 @@ export interface NativeWindowModeState {
   supportsMultiWindow: boolean;
   supportsPictureInPicture: boolean;
   windowMode: WindowLayoutMode;
+  launchMode?: string;
+  boundsWidthPx?: number;
+  boundsHeightPx?: number;
+  maxBoundsWidthPx?: number;
+  maxBoundsHeightPx?: number;
   widthDp: number;
   heightDp: number;
   smallestWidthDp: number;
+  density?: number;
+  aspectRatio?: number;
+  orientation?: "portrait" | "landscape";
+  displayFeaturesCount?: number;
   androidSdkInt: number;
   manufacturer: string;
   isVivoFuntouchDevice: boolean;
@@ -26,11 +35,119 @@ export interface NativeFullscreenRestoreResult extends NativeWindowModeState {
 interface InfdevMultiWindowPluginInterface {
   getWindowModeState(): Promise<Partial<NativeWindowModeState>>;
   requestFullscreenMode(): Promise<Partial<NativeFullscreenRestoreResult>>;
+  addListener(
+    eventName: "windowStateChanged",
+    listenerFunc: (state: Partial<NativeWindowModeState>) => void
+  ): Promise<PluginListenerHandle>;
 }
 
 const InfdevMultiWindowPlugin = registerPlugin<InfdevMultiWindowPluginInterface>(
   "InfdevMultiWindow"
 );
+
+function normalizeNativeWindowState(raw: Partial<NativeWindowModeState> | null | undefined): NativeWindowModeState {
+  const inMultiWindow = Boolean(raw?.inMultiWindow);
+  const widthDp = typeof raw?.widthDp === "number" ? raw.widthDp : 0;
+  const heightDp = typeof raw?.heightDp === "number" ? raw.heightDp : 0;
+  const boundsWidthPx = typeof raw?.boundsWidthPx === "number" ? raw.boundsWidthPx : undefined;
+  const boundsHeightPx = typeof raw?.boundsHeightPx === "number" ? raw.boundsHeightPx : undefined;
+  const orientation: "portrait" | "landscape" =
+    raw?.orientation === "landscape" || raw?.orientation === "portrait"
+      ? raw.orientation
+      : (boundsWidthPx && boundsHeightPx
+          ? (boundsWidthPx > boundsHeightPx ? "landscape" : "portrait")
+          : (widthDp > heightDp ? "landscape" : "portrait"));
+
+  return {
+    inMultiWindow,
+    isInPictureInPicture: Boolean(raw?.isInPictureInPicture),
+    supportsMultiWindow: raw?.supportsMultiWindow !== false,
+    supportsPictureInPicture: Boolean(raw?.supportsPictureInPicture),
+    windowMode:
+      raw?.windowMode === "compact_floating" ||
+      raw?.windowMode === "split_or_floating" ||
+      raw?.windowMode === "fullscreen"
+        ? raw.windowMode
+        : resolveWindowLayoutMode({
+            viewportWidth: widthDp || (typeof window !== "undefined" ? window.innerWidth : 360) || 360,
+            viewportHeight: heightDp || (typeof window !== "undefined" ? window.innerHeight : 640) || 640,
+            inMultiWindow,
+          }),
+    launchMode: typeof raw?.launchMode === "string" ? raw.launchMode : "singleTask",
+    boundsWidthPx,
+    boundsHeightPx,
+    maxBoundsWidthPx: typeof raw?.maxBoundsWidthPx === "number" ? raw.maxBoundsWidthPx : undefined,
+    maxBoundsHeightPx: typeof raw?.maxBoundsHeightPx === "number" ? raw.maxBoundsHeightPx : undefined,
+    widthDp,
+    heightDp,
+    smallestWidthDp: typeof raw?.smallestWidthDp === "number" ? raw.smallestWidthDp : 0,
+    density: typeof raw?.density === "number" ? raw.density : undefined,
+    aspectRatio: typeof raw?.aspectRatio === "number" ? raw.aspectRatio : undefined,
+    orientation,
+    displayFeaturesCount: typeof raw?.displayFeaturesCount === "number" ? raw.displayFeaturesCount : 0,
+    androidSdkInt: typeof raw?.androidSdkInt === "number" ? raw.androidSdkInt : 0,
+    manufacturer: typeof raw?.manufacturer === "string" ? raw.manufacturer : "unknown",
+    isVivoFuntouchDevice: Boolean(raw?.isVivoFuntouchDevice),
+  };
+}
+
+export interface MultiWindowRenderBudget {
+  dpr: number;
+  shadowsAllowed: boolean;
+  renderDistance: number;
+  maxEntities: number;
+  maxParticles: number;
+  weatherParticles: number;
+}
+
+export function resolveMultiWindowRenderBudget(params: {
+  inMultiWindow: boolean;
+  isCompactPopup: boolean;
+  baseRenderDistance: number;
+  baseDpr: number;
+  ramTierGb?: number | null;
+  baseMaxEntities?: number;
+  baseMaxParticles?: number;
+  baseWeatherParticles?: number;
+}): MultiWindowRenderBudget {
+  const safeBaseDpr = Math.max(0.65, Math.min(1.25, Number.isFinite(params.baseDpr) ? params.baseDpr : 1));
+  const safeDist = Math.max(1, Math.round(params.baseRenderDistance || 4));
+  const safeEnts = Math.max(4, Math.round(params.baseMaxEntities ?? 15));
+  const safeParticles = Math.max(24, Math.round(params.baseMaxParticles ?? 150));
+  const safeWeather = Math.max(60, Math.round(params.baseWeatherParticles ?? 280));
+
+  if (!params.inMultiWindow && !params.isCompactPopup) {
+    return {
+      dpr: safeBaseDpr,
+      shadowsAllowed: true,
+      renderDistance: safeDist,
+      maxEntities: safeEnts,
+      maxParticles: safeParticles,
+      weatherParticles: safeWeather,
+    };
+  }
+
+  const lowOrMidRam = typeof params.ramTierGb === "number" && params.ramTierGb <= 6;
+  if (params.isCompactPopup) {
+    return {
+      dpr: Math.max(0.65, Math.min(safeBaseDpr, lowOrMidRam ? 0.78 : 0.85)),
+      shadowsAllowed: false,
+      renderDistance: Math.max(2, Math.min(safeDist, lowOrMidRam ? 2 : 3)),
+      maxEntities: Math.min(safeEnts, 8),
+      maxParticles: Math.min(safeParticles, 60),
+      weatherParticles: Math.min(safeWeather, 96),
+    };
+  }
+
+  return {
+    dpr: Math.max(0.65, Math.min(safeBaseDpr, lowOrMidRam ? 0.85 : 0.95)),
+    shadowsAllowed: !lowOrMidRam,
+    renderDistance: Math.max(2, Math.min(safeDist, lowOrMidRam ? 3 : 4)),
+    maxEntities: Math.min(safeEnts, 11),
+    maxParticles: Math.min(safeParticles, 96),
+    weatherParticles: Math.min(safeWeather, 160),
+  };
+}
 
 export interface FloatingPanelBoundsInput {
   x: number;
@@ -64,7 +181,7 @@ export function resolveWindowLayoutMode(params: {
   inMultiWindow: boolean;
 }): WindowLayoutMode {
   if (!params.inMultiWindow) return "fullscreen";
-  if (params.viewportWidth < 420 || params.viewportHeight < 440) {
+  if (params.viewportWidth < 440 || params.viewportHeight < 460) {
     return "compact_floating";
   }
   return "split_or_floating";
@@ -153,33 +270,28 @@ export async function queryNativeWindowModeState(): Promise<NativeWindowModeStat
       return null;
     }
     const raw = await InfdevMultiWindowPlugin.getWindowModeState();
-    const inMultiWindow = Boolean(raw?.inMultiWindow);
-    const widthDp = typeof raw?.widthDp === "number" ? raw.widthDp : 0;
-    const heightDp = typeof raw?.heightDp === "number" ? raw.heightDp : 0;
-    return {
-      inMultiWindow,
-      isInPictureInPicture: Boolean(raw?.isInPictureInPicture),
-      supportsMultiWindow: raw?.supportsMultiWindow !== false,
-      supportsPictureInPicture: Boolean(raw?.supportsPictureInPicture),
-      windowMode:
-        raw?.windowMode === "compact_floating" ||
-        raw?.windowMode === "split_or_floating" ||
-        raw?.windowMode === "fullscreen"
-          ? raw.windowMode
-          : resolveWindowLayoutMode({
-              viewportWidth: widthDp || window.innerWidth || 360,
-              viewportHeight: heightDp || window.innerHeight || 640,
-              inMultiWindow,
-            }),
-      widthDp,
-      heightDp,
-      smallestWidthDp: typeof raw?.smallestWidthDp === "number" ? raw.smallestWidthDp : 0,
-      androidSdkInt: typeof raw?.androidSdkInt === "number" ? raw.androidSdkInt : 0,
-      manufacturer: typeof raw?.manufacturer === "string" ? raw.manufacturer : "unknown",
-      isVivoFuntouchDevice: Boolean(raw?.isVivoFuntouchDevice),
-    };
+    return normalizeNativeWindowState(raw);
   } catch {
     return null;
+  }
+}
+
+export async function subscribeNativeWindowChanges(
+  onChange: (state: NativeWindowModeState) => void
+): Promise<() => void> {
+  if (typeof window === "undefined") return () => {};
+  try {
+    if (!Capacitor.isNativePlatform() || Capacitor.getPlatform() !== "android") {
+      return () => {};
+    }
+    const handle = await InfdevMultiWindowPlugin.addListener("windowStateChanged", (raw) => {
+      onChange(normalizeNativeWindowState(raw));
+    });
+    return () => {
+      void handle.remove().catch(() => {});
+    };
+  } catch {
+    return () => {};
   }
 }
 
@@ -190,28 +302,11 @@ export async function requestNativeFullscreenRestore(): Promise<NativeFullscreen
       return null;
     }
     const raw = await InfdevMultiWindowPlugin.requestFullscreenMode();
-    const inMultiWindow = Boolean(raw?.inMultiWindow);
+    const base = normalizeNativeWindowState(raw);
     return {
-      inMultiWindow,
-      isInPictureInPicture: Boolean(raw?.isInPictureInPicture),
-      supportsMultiWindow: raw?.supportsMultiWindow !== false,
-      supportsPictureInPicture: Boolean(raw?.supportsPictureInPicture),
-      windowMode:
-        raw?.windowMode === "compact_floating" ||
-        raw?.windowMode === "split_or_floating" ||
-        raw?.windowMode === "fullscreen"
-          ? raw.windowMode
-          : inMultiWindow
-            ? "split_or_floating"
-            : "fullscreen",
-      widthDp: typeof raw?.widthDp === "number" ? raw.widthDp : 0,
-      heightDp: typeof raw?.heightDp === "number" ? raw.heightDp : 0,
-      smallestWidthDp: typeof raw?.smallestWidthDp === "number" ? raw.smallestWidthDp : 0,
-      androidSdkInt: typeof raw?.androidSdkInt === "number" ? raw.androidSdkInt : 0,
-      manufacturer: typeof raw?.manufacturer === "string" ? raw.manufacturer : "unknown",
-      isVivoFuntouchDevice: Boolean(raw?.isVivoFuntouchDevice),
-      fullscreenActive: Boolean(raw?.fullscreenActive ?? !inMultiWindow),
-      requiresSystemWindowControl: Boolean(raw?.requiresSystemWindowControl ?? inMultiWindow),
+      ...base,
+      fullscreenActive: Boolean(raw?.fullscreenActive ?? !base.inMultiWindow),
+      requiresSystemWindowControl: Boolean(raw?.requiresSystemWindowControl ?? base.inMultiWindow),
       messageEs:
         typeof raw?.messageEs === "string"
           ? raw.messageEs

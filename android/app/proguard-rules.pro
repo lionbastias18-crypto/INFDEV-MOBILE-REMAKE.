@@ -18,5 +18,9 @@
 -keep class com.google.android.play.core.integrity.** { *; }
 -dontwarn com.google.android.play.core.integrity.**
 
+# Jetpack WindowManager (Multi-Window & Display Features)
+-keep class androidx.window.** { *; }
+-dontwarn androidx.window.**
+
 # Keep attributes for WebView / diagnostic stack traces
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod,SourceFile,LineNumberTable
