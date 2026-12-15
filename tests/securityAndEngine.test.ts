@@ -646,12 +646,12 @@ describe("9. Android Pop-up Mode, Multi-Window Layout & Emergency Save Contracts
     );
     const appTsx = fs.readFileSync(path.join(repoRoot, "App.tsx"), "utf8");
 
-    // 1. Real Android Multi-Window / Pop-up manifest (no SYSTEM_ALERT_WINDOW, no PiP lock, no orientation lock)
+    // 1. Real Android Multi-Window / Pop-up manifest (no SYSTEM_ALERT_WINDOW, no PiP lock, no orientation lock, no restrictive minHeight)
     assert.ok(manifest.includes('android:resizeableActivity="true"'));
     assert.ok(manifest.includes('android:supportsPictureInPicture="false"'));
     assert.ok(manifest.includes('android:name="android.allow_multiple_resumed_activities"'));
-    assert.ok(manifest.includes('android:minWidth="220dp"'));
-    assert.ok(manifest.includes('android:minHeight="280dp"'));
+    assert.ok(!manifest.includes('android:minHeight="280dp"'));
+    assert.ok(!manifest.includes('android:minWidth="220dp"'));
     assert.ok(manifest.includes("screenSize") && manifest.includes("smallestScreenSize") && manifest.includes("screenLayout") && manifest.includes("fontScale"));
     assert.ok(!manifest.includes("SYSTEM_ALERT_WINDOW"));
     assert.ok(!manifest.includes("android:screenOrientation"));
@@ -669,6 +669,7 @@ describe("9. Android Pop-up Mode, Multi-Window Layout & Emergency Save Contracts
     assert.ok(mainActivity.includes("app-multiwindow-focus"));
     assert.ok(multiWindowPlugin.includes("public void getWindowModeState(PluginCall call)"));
     assert.ok(multiWindowPlugin.includes("public void requestFullscreenMode(PluginCall call)"));
+    assert.ok(multiWindowPlugin.includes("public void openAppSettings(PluginCall call)"));
 
     // 3. Emergency local save preserves progress when pop-up loses focus without interrupting visible multiplayer
     assert.ok(appTsx.includes('window.addEventListener("app-multiwindow-blur", handleMultiWindowBlurSave)'));
@@ -704,7 +705,7 @@ describe("9. Android Pop-up Mode, Multi-Window Layout & Emergency Save Contracts
 import { resolveMultiWindowRenderBudget } from "../services/multitaskingRuntime";
 
 describe("10. AndroidX WindowManager, Resize/Multi-Window Transitions & GPU/RAM Render Budgets", () => {
-  it("integrates AndroidX WindowManager cleanly, keeps singleTask onNewIntent sync, and avoids OEM spoofing", () => {
+  it("integrates AndroidX WindowManager cleanly, uses singleTop without blocking <layout> bounds, and avoids OEM spoofing", () => {
     const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
     const variablesGradle = fs.readFileSync(path.join(repoRoot, "android/variables.gradle"), "utf8");
     const buildGradle = fs.readFileSync(path.join(repoRoot, "android/app/build.gradle"), "utf8");
@@ -725,11 +726,14 @@ describe("10. AndroidX WindowManager, Resize/Multi-Window Transitions & GPU/RAM 
     assert.ok(buildGradle.includes('implementation "androidx.window:window:$androidxWindowVersion"'));
     assert.ok(buildGradle.includes('implementation "androidx.window:window-java:$androidxWindowVersion"'));
 
-    assert.ok(manifest.includes('android:launchMode="singleTask"'));
+    assert.ok(manifest.includes('android:launchMode="singleTop"'));
+    assert.ok(!manifest.includes('android:launchMode="singleTask"'));
     assert.ok(manifest.includes('android:hardwareAccelerated="true"'));
-    assert.ok(manifest.includes('android:defaultWidth="360dp"'));
-    assert.ok(manifest.includes('android:defaultHeight="560dp"'));
+    assert.ok(!manifest.includes("<layout"));
     assert.ok(!manifest.includes("com.vivo."));
+    assert.ok(!multiWindowPlugin.includes("com.vivo."));
+    assert.ok(multiWindowPlugin.includes("Settings.ACTION_APPLICATION_DETAILS_SETTINGS"));
+    assert.ok(multiWindowPlugin.includes("resolveActivityLaunchMode"));
 
     assert.ok(multiWindowPlugin.includes("WindowMetricsCalculator"));
     assert.ok(multiWindowPlugin.includes("WindowInfoTrackerCallbackAdapter"));

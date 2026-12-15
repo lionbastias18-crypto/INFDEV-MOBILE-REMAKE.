@@ -1,9 +1,14 @@
 package com.infdev.voxelengine;
 
 import android.app.Activity;
+import android.content.Intent;
+import android.content.pm.ActivityInfo;
+import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Rect;
+import android.net.Uri;
 import android.os.Build;
+import android.provider.Settings;
 import android.util.DisplayMetrics;
 import android.view.View;
 import androidx.core.content.ContextCompat;
@@ -138,6 +143,25 @@ public class InfdevMultiWindowPlugin extends Plugin {
         });
     }
 
+    @PluginMethod
+    public void openAppSettings(PluginCall call) {
+        Activity activity = getActivity();
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
+            call.reject("Android activity unavailable");
+            return;
+        }
+        try {
+            Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+            intent.setData(Uri.fromParts("package", activity.getPackageName(), null));
+            activity.startActivity(intent);
+            JSObject out = new JSObject();
+            out.put("opened", true);
+            call.resolve(out);
+        } catch (Exception ex) {
+            call.reject("Unable to open system app settings: " + ex.getMessage(), ex);
+        }
+    }
+
     public JSObject buildWindowStateSnapshot(Activity activity) {
         boolean inMultiWindow = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && activity.isInMultiWindowMode();
         boolean inPictureInPicture = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && activity.isInPictureInPictureMode();
@@ -201,13 +225,15 @@ public class InfdevMultiWindowPlugin extends Plugin {
         String mfgLower = manufacturer.toLowerCase(Locale.ROOT);
         boolean isVivoFuntouch = mfgLower.contains("vivo") || mfgLower.contains("iqoo");
 
+        String resolvedLaunchMode = resolveActivityLaunchMode(activity);
+
         JSObject ret = new JSObject();
         ret.put("inMultiWindow", inMultiWindow);
         ret.put("isInPictureInPicture", inPictureInPicture);
         ret.put("supportsMultiWindow", true);
         ret.put("supportsPictureInPicture", false);
         ret.put("windowMode", windowMode);
-        ret.put("launchMode", "singleTask");
+        ret.put("launchMode", resolvedLaunchMode);
         ret.put("boundsWidthPx", boundsWidthPx);
         ret.put("boundsHeightPx", boundsHeightPx);
         ret.put("maxBoundsWidthPx", maxBoundsWidthPx);
@@ -223,6 +249,27 @@ public class InfdevMultiWindowPlugin extends Plugin {
         ret.put("manufacturer", manufacturer);
         ret.put("isVivoFuntouchDevice", isVivoFuntouch);
         return ret;
+    }
+
+    private String resolveActivityLaunchMode(Activity activity) {
+        try {
+            PackageManager pm = activity.getPackageManager();
+            ActivityInfo info = pm.getActivityInfo(activity.getComponentName(), 0);
+            switch (info.launchMode) {
+                case ActivityInfo.LAUNCH_SINGLE_TOP:
+                    return "singleTop";
+                case ActivityInfo.LAUNCH_SINGLE_TASK:
+                    return "singleTask";
+                case ActivityInfo.LAUNCH_SINGLE_INSTANCE:
+                    return "singleInstance";
+                case ActivityInfo.LAUNCH_SINGLE_INSTANCE_PER_TASK:
+                    return "singleInstancePerTask";
+                default:
+                    return "standard";
+            }
+        } catch (Throwable ignored) {
+            return "singleTop";
+        }
     }
 
     private JSObject buildFullscreenResponse(Activity activity) {

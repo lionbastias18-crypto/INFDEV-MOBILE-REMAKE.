@@ -127,6 +127,12 @@ jobs:
           fi
           if [ -n "$AAPT2" ]; then
             "$AAPT2" dump badging "$APK_PATH" | head -n 5
+            echo "=== VERIFYING MERGED ANDROID MANIFEST MULTI-WINDOW FLAGS ==="
+            "$AAPT2" dump xmltree "$APK_PATH" --file AndroidManifest.xml | grep -E "resizeableActivity|launchMode|supportsPictureInPicture|SYSTEM_ALERT_WINDOW|MainActivity" || true
+          fi
+          if [ -f "app/build/intermediates/merged_manifests/debug/processDebugManifest/AndroidManifest.xml" ]; then
+            echo "=== MERGED DEBUG MANIFEST ==="
+            cat app/build/intermediates/merged_manifests/debug/processDebugManifest/AndroidManifest.xml
           fi
           sha256sum "$APK_PATH" > "${APK_PATH}.sha256"
           cat "${APK_PATH}.sha256"

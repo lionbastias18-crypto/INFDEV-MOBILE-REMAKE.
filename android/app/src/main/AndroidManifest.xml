@@ -20,17 +20,10 @@
             android:name=".MainActivity"
             android:label="@string/title_activity_main"
             android:theme="@style/AppTheme.NoActionBarLaunch"
-            android:launchMode="singleTask"
+            android:launchMode="singleTop"
             android:resizeableActivity="true"
             android:supportsPictureInPicture="false"
             android:exported="true">
-
-            <layout
-                android:defaultWidth="360dp"
-                android:defaultHeight="560dp"
-                android:gravity="center"
-                android:minWidth="220dp"
-                android:minHeight="280dp" />
 
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

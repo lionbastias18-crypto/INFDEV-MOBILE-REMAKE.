@@ -35,6 +35,7 @@ export interface NativeFullscreenRestoreResult extends NativeWindowModeState {
 interface InfdevMultiWindowPluginInterface {
   getWindowModeState(): Promise<Partial<NativeWindowModeState>>;
   requestFullscreenMode(): Promise<Partial<NativeFullscreenRestoreResult>>;
+  openAppSettings(): Promise<{ opened: boolean }>;
   addListener(
     eventName: "windowStateChanged",
     listenerFunc: (state: Partial<NativeWindowModeState>) => void
@@ -73,7 +74,7 @@ function normalizeNativeWindowState(raw: Partial<NativeWindowModeState> | null |
             viewportHeight: heightDp || (typeof window !== "undefined" ? window.innerHeight : 640) || 640,
             inMultiWindow,
           }),
-    launchMode: typeof raw?.launchMode === "string" ? raw.launchMode : "singleTask",
+    launchMode: typeof raw?.launchMode === "string" ? raw.launchMode : "singleTop",
     boundsWidthPx,
     boundsHeightPx,
     maxBoundsWidthPx: typeof raw?.maxBoundsWidthPx === "number" ? raw.maxBoundsWidthPx : undefined,
@@ -318,6 +319,19 @@ export async function requestNativeFullscreenRestore(): Promise<NativeFullscreen
     };
   } catch {
     return null;
+  }
+}
+
+export async function openNativeAppSettings(): Promise<boolean> {
+  if (typeof window === "undefined") return false;
+  try {
+    if (!Capacitor.isNativePlatform() || Capacitor.getPlatform() !== "android") {
+      return false;
+    }
+    const res = await InfdevMultiWindowPlugin.openAppSettings();
+    return Boolean(res?.opened);
+  } catch {
+    return false;
   }
 }
 
