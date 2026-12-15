@@ -1,5 +1,6 @@
 package com.infdev.voxelengine;
 
+import android.app.ActivityOptions;
 import android.app.Dialog;
 import android.content.Intent;
 import android.content.res.Configuration;
@@ -22,6 +23,8 @@ import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
@@ -42,6 +45,7 @@ public class MainActivity extends BridgeActivity {
     protected void onCreate(Bundle savedInstanceState) {
         registerPlugin(InfdevWebViewerPlugin.class);
         registerPlugin(InfdevAppIntegrityPlugin.class);
+        registerPlugin(InfdevMultiWindowPlugin.class);
         super.onCreate(savedInstanceState);
 
         if (getWindow() != null) {
@@ -60,6 +64,18 @@ public class MainActivity extends BridgeActivity {
             final WebView mainWebView = getBridge().getWebView();
             mainWebView.setBackgroundColor(Color.parseColor("#09090b"));
             mainWebView.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+
+            ViewCompat.setOnApplyWindowInsetsListener(mainWebView, (view, windowInsets) -> {
+                if (isInMultiWindowModeCompat()) {
+                    Insets sysBars = windowInsets.getInsets(
+                        WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout()
+                    );
+                    view.setPadding(sysBars.left, sysBars.top, sysBars.right, sysBars.bottom);
+                } else {
+                    view.setPadding(0, 0, 0, 0);
+                }
+                return windowInsets;
+            });
 
             configureOAuthFriendlyWebView(mainWebView, true);
 
@@ -372,6 +388,30 @@ public class MainActivity extends BridgeActivity {
     public void onStart() {
         super.onStart();
         resumeWebViewFromBackground();
+        dispatchMultiWindowStateToWebView(
+            isInMultiWindowModeCompat(),
+            getResources() != null ? getResources().getConfiguration() : null
+        );
+    }
+
+    @Override
+    public void onTopResumedActivityChanged(boolean isTopResumedActivity) {
+        super.onTopResumedActivityChanged(isTopResumedActivity);
+        if (getBridge() == null || getBridge().getWebView() == null) return;
+        final WebView webView = getBridge().getWebView();
+        if (isTopResumedActivity) {
+            resumeWebViewFromBackground();
+            webView.post(() -> webView.evaluateJavascript(
+                "window.dispatchEvent(new Event('app-multiwindow-focus'));",
+                null
+            ));
+            applyImmersiveMode();
+        } else if (isInMultiWindowModeCompat()) {
+            webView.post(() -> webView.evaluateJavascript(
+                "window.dispatchEvent(new Event('app-multiwindow-blur'));",
+                null
+            ));
+        }
     }
 
     @Override
@@ -463,6 +503,14 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onDestroy() {
+        if (!isWebViewSuspended && getBridge() != null && getBridge().getWebView() != null) {
+            try {
+                getBridge().getWebView().evaluateJavascript(
+                    "window.dispatchEvent(new Event('app-background'));",
+                    null
+                );
+            } catch (Exception ignored) {}
+        }
         dismissAuthPopupDialog();
         super.onDestroy();
     }
@@ -473,6 +521,28 @@ public class MainActivity extends BridgeActivity {
         if (hasFocus) {
             applyImmersiveMode();
         }
+    }
+
+    public void applyImmersiveModePublic() {
+        applyImmersiveMode();
+    }
+
+    public boolean tryRequestFullscreenExitMultiWindow() {
+        applyImmersiveMode();
+        if (!isInMultiWindowModeCompat()) {
+            return true;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            try {
+                Intent intent = new Intent(this, MainActivity.class);
+                intent.addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                ActivityOptions options = ActivityOptions.makeBasic();
+                options.setLaunchBounds(null);
+                startActivity(intent, options.toBundle());
+                return true;
+            } catch (Exception ignored) {}
+        }
+        return false;
     }
 
     private void applyImmersiveMode() {
@@ -489,6 +559,9 @@ public class MainActivity extends BridgeActivity {
                 );
                 controller.hide(WindowInsetsCompat.Type.systemBars());
             }
+        }
+        if (getBridge() != null && getBridge().getWebView() != null) {
+            ViewCompat.requestApplyInsets(getBridge().getWebView());
         }
     }
 }

@@ -53,7 +53,13 @@ import { VoxelSubmenuHeader, VoxelMenuTile } from "./components/VoxelUiShell";
 import { ADDONS_CATALOG } from "./services/addonsCatalog";
 import { computeActiveAddonEffects, resolveAddonDependencies } from "./services/addonsRuntime";
 import { detectDeviceCapabilities, canUseTextureProfile, resolveGraphicsProfileConfig } from "./services/deviceCapabilities";
-import { shouldRunBackgroundTick } from "./services/multitaskingRuntime";
+import {
+  shouldRunBackgroundTick,
+  computePopupAwareHudMetrics,
+  queryNativeWindowModeState,
+  requestNativeFullscreenRestore,
+  NativeWindowModeState,
+} from "./services/multitaskingRuntime";
 import { createClientPacketTracker, validateBlockActionBounds } from "./services/multiplayerAuthority";
 import { isVerifiedOwnerEmailAsync, maskEmailForPublicDisplay, canAssignRole } from "./services/ownerAuthority";
 import { collectNativeIntegritySnapshot, classifyBuildIntegrity, VerifiedIntegrityReport } from "./services/appIntegrityService";
@@ -2647,6 +2653,48 @@ const App: React.FC = () => {
     heightDp?: number;
     windowMode?: string;
   }>({ active: false });
+  const [nativeWindowInfo, setNativeWindowInfo] = useState<NativeWindowModeState | null>(null);
+  const [windowActionNotice, setWindowActionNotice] = useState<string>("");
+  const windowActionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const showWindowActionNotice = useCallback((msg: string) => {
+    setWindowActionNotice(msg);
+    if (windowActionTimerRef.current) clearTimeout(windowActionTimerRef.current);
+    windowActionTimerRef.current = setTimeout(() => {
+      setWindowActionNotice("");
+    }, 5200);
+  }, []);
+  const handleRestoreOrToggleFullscreen = useCallback(async () => {
+    try {
+      if (multiWindowState.active) {
+        const nativeRes = await requestNativeFullscreenRestore();
+        if (nativeRes) {
+          setNativeWindowInfo(nativeRes);
+          setMultiWindowState({
+            active: nativeRes.inMultiWindow,
+            widthDp: nativeRes.widthDp,
+            heightDp: nativeRes.heightDp,
+            windowMode: nativeRes.windowMode,
+          });
+          if (nativeRes.requiresSystemWindowControl) {
+            showWindowActionNotice(lang === "es" ? nativeRes.messageEs : nativeRes.messageEn);
+            return;
+          }
+          if (nativeRes.fullscreenActive) {
+            showWindowActionNotice(lang === "es" ? nativeRes.messageEs : nativeRes.messageEn);
+            return;
+          }
+        }
+      }
+      if (!document.fullscreenElement) {
+        const fsRes = document.documentElement.requestFullscreen?.({ navigationUI: "hide" });
+        if (fsRes && typeof (fsRes as Promise<void>).catch === "function") {
+          (fsRes as Promise<void>).catch(() => {});
+        }
+      } else {
+        document.exitFullscreen?.().catch(() => {});
+      }
+    } catch {}
+  }, [multiWindowState.active, lang, showWindowActionNotice]);
   const [isFloatingPanelOpen, setIsFloatingPanelOpen] = useState<boolean>(() => {
     try {
       return localStorage.getItem("infdev_floating_panel_open_v1") === "true";
@@ -3825,9 +3873,15 @@ const App: React.FC = () => {
   const useCompactUI = isCompactHeight || isCompactWidth;
   const isUltraWide = screenSize.aspectRatio >= 1.92 || screenSize.aspectRatio <= 0.52;
   const autoMinDim = Math.min(screenSize.width, screenSize.height);
-  const autoJoystickPx = Math.round(
-    Math.max(72, Math.min(168, autoMinDim * (isPortrait ? 0.215 : 0.225) * touchHudScale))
-  );
+  const popupMetrics = computePopupAwareHudMetrics({
+    width: screenSize.width,
+    height: screenSize.height,
+    inMultiWindow: multiWindowState.active,
+    isPortrait,
+    touchHudScale,
+  });
+  const isPopupCompact = popupMetrics.isPopupCompact;
+  const autoJoystickPx = popupMetrics.joystickPx;
 
   // Automatic TV detection & adaptive safe-area / living-room scaling
   const isTvEnvironment =
@@ -3859,45 +3913,52 @@ const App: React.FC = () => {
     return () => {
       document.removeEventListener("fullscreenchange", syncFs);
       if (tvBorderGuideTimerRef.current) clearTimeout(tvBorderGuideTimerRef.current);
+      if (windowActionTimerRef.current) clearTimeout(windowActionTimerRef.current);
     };
   }, []);
 
-  // Automatic zero-footprint continuous responsive UI scaling (adapts seamlessly to phones, tablets, PC, and TVs)
+  // Automatic zero-footprint continuous responsive UI scaling (adapts seamlessly to phones, tablets, PC, TVs, and Android Pop-up Windows)
   const uiScaleConfig = (() => {
     const isLargeScreen = autoMinDim >= 720 && screenSize.width >= 960;
     const isFourKTv = isTvModeActive && (screenSize.width >= 2500 || screenSize.height >= 1400);
-    const hotbarScale = isPortrait
-      ? (screenSize.width < 365 ? "scale-[0.80] origin-bottom" : screenSize.width < 430 ? "scale-[0.88] origin-bottom" : "scale-[0.94] origin-bottom")
-      : (isVeryCompactHeight
-          ? "scale-[0.76] origin-bottom"
-          : useCompactUI
-            ? "scale-[0.85] origin-bottom"
-            : isFourKTv
-              ? "scale-[1.18] origin-bottom"
-              : isTvModeActive || isLargeScreen
-                ? "scale-[1.08] origin-bottom"
-                : "scale-100 origin-bottom");
+    const hotbarScale = isPopupCompact
+      ? popupMetrics.hotbarScaleClass
+      : isPortrait
+        ? (screenSize.width < 365 ? "scale-[0.80] origin-bottom" : screenSize.width < 430 ? "scale-[0.88] origin-bottom" : "scale-[0.94] origin-bottom")
+        : (isVeryCompactHeight
+            ? "scale-[0.76] origin-bottom"
+            : useCompactUI
+              ? "scale-[0.85] origin-bottom"
+              : isFourKTv
+                ? "scale-[1.18] origin-bottom"
+                : isTvModeActive || isLargeScreen
+                  ? "scale-[1.08] origin-bottom"
+                  : "scale-100 origin-bottom");
 
-    const controlPadding = isPortrait
-      ? "px-2.5 pb-2 pt-0.5"
-      : isUltraWide
-        ? (useCompactUI ? "px-4 pb-1.5 pt-0.5" : "px-8 pb-4 pt-1.5")
-        : (useCompactUI ? "px-3 pb-1.5 pt-0.5" : isTvModeActive ? "px-8 pb-5 pt-2" : "px-6 pb-4 pt-2");
+    const controlPadding = isPopupCompact
+      ? "px-1.5 pb-1.5 pt-0.5"
+      : isPortrait
+        ? "px-2.5 pb-2 pt-0.5"
+        : isUltraWide
+          ? (useCompactUI ? "px-4 pb-1.5 pt-0.5" : "px-8 pb-4 pt-1.5")
+          : (useCompactUI ? "px-3 pb-1.5 pt-0.5" : isTvModeActive ? "px-8 pb-5 pt-2" : "px-6 pb-4 pt-2");
 
     return {
       joystickSize: autoJoystickPx,
-      jumpButtonSize: isPortrait || isVeryCompactHeight
-        ? (autoMinDim < 360 ? "w-9.5 h-9.5" : "w-10.5 h-10.5")
-        : (useCompactUI ? "w-11 h-11" : isLargeScreen ? "w-16 h-16" : "w-14 h-14"),
+      jumpButtonSize: isPopupCompact
+        ? popupMetrics.jumpButtonSizeClass
+        : isPortrait || isVeryCompactHeight
+          ? (autoMinDim < 360 ? "w-9.5 h-9.5" : "w-10.5 h-10.5")
+          : (useCompactUI ? "w-11 h-11" : isLargeScreen ? "w-16 h-16" : "w-14 h-14"),
       hotbarScale,
       controlPadding,
-      gapClass: isPortrait ? "gap-1.5" : (useCompactUI ? "gap-2" : "gap-4"),
-      containerPadding: useCompactUI ? "p-1.5 sm:p-2.5" : isTvModeActive ? "p-5 md:p-6" : "p-4 md:p-5",
-      statsPadding: isVeryCompactHeight ? "p-1.5" : useCompactUI ? "p-2" : isTvModeActive ? "p-3.5" : "p-3",
-      statsTitle: useCompactUI ? "text-xs sm:text-sm" : isTvModeActive ? "text-lg sm:text-xl" : "text-base sm:text-lg",
-      statsText: useCompactUI ? "text-[8px]" : isTvModeActive ? "text-[10.5px]" : "text-[9px]",
-      btnSize: isVeryCompactHeight ? "w-8 h-8" : useCompactUI ? "w-8.5 h-8.5 sm:w-9.5 sm:h-9.5" : isTvModeActive ? "w-12 h-12" : "w-11 h-11",
-      btnIcon: useCompactUI ? "text-xs" : isTvModeActive ? "text-lg" : "text-base",
+      gapClass: isPopupCompact ? popupMetrics.gapClass : isPortrait ? "gap-1.5" : (useCompactUI ? "gap-2" : "gap-4"),
+      containerPadding: isPopupCompact ? "p-1" : useCompactUI ? "p-1.5 sm:p-2.5" : isTvModeActive ? "p-5 md:p-6" : "p-4 md:p-5",
+      statsPadding: isPopupCompact || isVeryCompactHeight ? "p-1.5" : useCompactUI ? "p-2" : isTvModeActive ? "p-3.5" : "p-3",
+      statsTitle: isPopupCompact ? "text-[11px]" : useCompactUI ? "text-xs sm:text-sm" : isTvModeActive ? "text-lg sm:text-xl" : "text-base sm:text-lg",
+      statsText: isPopupCompact ? "text-[7.5px]" : useCompactUI ? "text-[8px]" : isTvModeActive ? "text-[10.5px]" : "text-[9px]",
+      btnSize: isPopupCompact ? popupMetrics.btnSizeClass : isVeryCompactHeight ? "w-8 h-8" : useCompactUI ? "w-8.5 h-8.5 sm:w-9.5 sm:h-9.5" : isTvModeActive ? "w-12 h-12" : "w-11 h-11",
+      btnIcon: isPopupCompact ? "text-[11px]" : useCompactUI ? "text-xs" : isTvModeActive ? "text-lg" : "text-base",
     };
   })();
 
@@ -4283,6 +4344,18 @@ const App: React.FC = () => {
       if (document.visibilityState === "hidden") onBackground();
       else onForeground();
     };
+    const syncNativeWindowState = () => {
+      void queryNativeWindowModeState().then((info) => {
+        if (!info) return;
+        setNativeWindowInfo(info);
+        setMultiWindowState({
+          active: info.inMultiWindow,
+          widthDp: info.widthDp,
+          heightDp: info.heightDp,
+          windowMode: info.windowMode,
+        });
+      });
+    };
     const onMultiWindow = (ev: Event) => {
       const detail = (ev as CustomEvent<{
         inMultiWindow?: boolean;
@@ -4298,12 +4371,14 @@ const App: React.FC = () => {
           windowMode: detail.windowMode,
         });
       }
+      syncNativeWindowState();
     };
     const onTrimMemory = () => {
       try {
         clearNoiseCaches();
       } catch {}
     };
+    syncNativeWindowState();
     window.addEventListener("app-background", onBackground);
     window.addEventListener("app-foreground", onForeground);
     window.addEventListener("app-multiwindow-blur", onMultiWindowBlur);
@@ -8945,10 +9020,17 @@ const App: React.FC = () => {
       }
     };
 
+    let lastBlurSaveAt = 0;
     const handleVisibility = () => {
       if (document.visibilityState === "hidden") {
         flushEmergencyLocalSave();
       }
+    };
+    const handleMultiWindowBlurSave = () => {
+      const now = Date.now();
+      if (now - lastBlurSaveAt < 1500) return;
+      lastBlurSaveAt = now;
+      flushEmergencyLocalSave();
     };
     const handleAppBackgroundSave = () => {
       flushEmergencyLocalSave();
@@ -8972,11 +9054,13 @@ const App: React.FC = () => {
     window.addEventListener("beforeunload", flushEmergencyLocalSave);
     window.addEventListener("pagehide", flushEmergencyLocalSave);
     window.addEventListener("app-background", handleAppBackgroundSave);
+    window.addEventListener("app-multiwindow-blur", handleMultiWindowBlurSave);
     document.addEventListener("visibilitychange", handleVisibility);
     return () => {
       window.removeEventListener("beforeunload", flushEmergencyLocalSave);
       window.removeEventListener("pagehide", flushEmergencyLocalSave);
       window.removeEventListener("app-background", handleAppBackgroundSave);
+      window.removeEventListener("app-multiwindow-blur", handleMultiWindowBlurSave);
       document.removeEventListener("visibilitychange", handleVisibility);
     };
   }, [appState, googleUser]);
@@ -19328,8 +19412,8 @@ const App: React.FC = () => {
               : "translate-y-0 opacity-100 scale-100"
           }`}
         >
-          {/* Clean Top Bar (Leaves right padding clear for Panorama Cinema Toggle) */}
-          <div className={`w-full pr-40 sm:pr-44 flex flex-wrap items-center justify-between gap-2.5 shrink-0 ${isCinemaMode ? "pointer-events-none" : "pointer-events-auto"}`}>
+          {/* Clean Top Bar (Leaves right padding clear for Panorama Cinema Toggle and adapts in compact pop-up mode) */}
+          <div className={`w-full ${popupMetrics.menuTopBarPaddingClass} flex flex-wrap items-center justify-between gap-2.5 shrink-0 ${isCinemaMode ? "pointer-events-none" : "pointer-events-auto"}`}>
             <div className="flex items-center gap-2.5 min-w-0">
               <button
                 type="button"
@@ -20632,21 +20716,17 @@ const App: React.FC = () => {
                       type="button"
                       onClick={() => {
                         resumeAudio();
-                        try {
-                          if (!document.fullscreenElement) {
-                            document.documentElement.requestFullscreen?.().catch(() => {});
-                          } else {
-                            document.exitFullscreen?.().catch(() => {});
-                          }
-                        } catch {}
+                        void handleRestoreOrToggleFullscreen();
                       }}
                       className="voxel-btn w-full px-4 text-xs"
                     >
-                      <i className={`fas ${isFullscreen ? "fa-compress" : "fa-expand"} text-emerald-400`} />
+                      <i className={`fas ${isFullscreen && !multiWindowState.active ? "fa-compress" : "fa-expand"} text-emerald-400`} />
                       <span>
-                        {isFullscreen
-                          ? (lang === "es" ? "Salir de Pantalla Completa" : "Exit Fullscreen")
-                          : (lang === "es" ? "Activar Pantalla Completa" : "Enable Fullscreen Mode")}
+                        {multiWindowState.active
+                          ? (lang === "es" ? "Volver a Pantalla Completa" : "Return to Fullscreen")
+                          : isFullscreen
+                            ? (lang === "es" ? "Salir de Pantalla Completa" : "Exit Fullscreen")
+                            : (lang === "es" ? "Activar Pantalla Completa" : "Enable Fullscreen Mode")}
                       </span>
                     </button>
                   </div>
@@ -21790,6 +21870,49 @@ const App: React.FC = () => {
                       >
                         {isFloatingPanelOpen ? (lang === "es" ? "ACTIVO" : "ON") : (lang === "es" ? "OCULTO" : "OFF")}
                       </button>
+                    </div>
+
+                    <div className="voxel-inset p-3.5 flex flex-col gap-2">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <div className="flex flex-col min-w-0">
+                          <span className="text-zinc-100 font-bold text-xs flex items-center gap-1.5">
+                            <i className="fas fa-window-restore text-sky-300" />
+                            <span>
+                              {lang === "es"
+                                ? "Ventana Emergente Android (Multi-Window)"
+                                : "Android Pop-up Window (Multi-Window)"}
+                            </span>
+                          </span>
+                          <span className="text-[10px] text-zinc-400 leading-snug mt-0.5">
+                            {multiWindowState.active
+                              ? (lang === "es"
+                                  ? `Ventana emergente / dividida activa (${screenSize.width}×${screenSize.height}px). Mantiene mundo, inventario y sesión.`
+                                  : `Active floating/split window (${screenSize.width}×${screenSize.height}px). Preserves world, inventory & session.`)
+                              : (lang === "es"
+                                  ? "Modo predeterminado: Pantalla completa. Compatible con Android Freeform/Ventana Emergente cuando el sistema lo permita."
+                                  : "Default mode: Fullscreen. Ready for Android Freeform/Multi-Window when supported by OS.")}
+                          </span>
+                          {nativeWindowInfo?.isVivoFuntouchDevice && (
+                            <span className="text-[9.5px] text-amber-300/90 mt-1">
+                              {lang === "es"
+                                ? "Dispositivo Vivo/Funtouch detectado: la inclusión en la lista automática de Ventanas Pequeñas depende de la política del sistema/fabricante."
+                                : "Vivo/Funtouch device detected: automatic Small Window app list visibility depends on OEM system policy."}
+                            </span>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            resumeAudio();
+                            playUiClickSound("tap");
+                            void handleRestoreOrToggleFullscreen();
+                          }}
+                          className={`voxel-btn px-3 shrink-0 text-xs ${multiWindowState.active ? "voxel-btn-primary" : ""}`}
+                        >
+                          <i className="fas fa-expand mr-1" />
+                          <span>{lang === "es" ? "Pantalla Completa" : "Fullscreen"}</span>
+                        </button>
+                      </div>
                     </div>
                   </div>
 
@@ -23438,7 +23561,7 @@ const App: React.FC = () => {
       <div className="fixed inset-0 z-20 pointer-events-none overflow-hidden select-none safe-area-inset">
         <div className="relative w-full h-full">
         {/* Top-Left: Stats + Chat */}
-        <div className={`absolute top-0 left-0 flex flex-col gap-1.5 items-start ${isPortrait ? "max-w-[calc(100%-72px)]" : "max-w-[230px] sm:max-w-[280px]"} pointer-events-none ${uiScaleConfig.containerPadding}`}>
+        <div className={`absolute top-0 left-0 flex flex-col gap-1.5 items-start ${popupMetrics.topLeftMaxWidthClass} pointer-events-none ${uiScaleConfig.containerPadding}`}>
           <div
             className={`bg-black/80 rounded-xl border border-white/15 shadow-lg pointer-events-auto transition-all duration-300 ${uiScaleConfig.statsPadding}`}
             onPointerDown={(e) => e.stopPropagation()}
@@ -24383,6 +24506,38 @@ const App: React.FC = () => {
                     </span>
                   </div>
                 </button>
+
+                {/* Pantalla Completa / Salir de Ventana */}
+                {(multiWindowState.active || isPopupCompact || isFullscreen) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      resumeAudio();
+                      playUiClickSound("tap");
+                      void handleRestoreOrToggleFullscreen();
+                      setHudUtilityDrawerOpen(false);
+                    }}
+                    className="w-full min-h-[40px] px-3 py-1.5 rounded-xl border border-emerald-500/45 bg-emerald-950/60 hover:bg-emerald-900/75 text-emerald-100 text-left flex items-center gap-2.5 transition active:scale-95"
+                  >
+                    <div className="w-7 h-7 rounded-lg bg-emerald-900/70 flex items-center justify-center shrink-0 border border-emerald-400/50">
+                      <i className={`fas ${multiWindowState.active || !isFullscreen ? "fa-expand" : "fa-compress"} text-emerald-300 text-xs`} />
+                    </div>
+                    <div className="flex flex-col min-w-0">
+                      <span className="text-[11px] font-black uppercase text-white truncate">
+                        {multiWindowState.active
+                          ? (lang === "es" ? "Pantalla Completa" : "Return Fullscreen")
+                          : isFullscreen
+                            ? (lang === "es" ? "Salir Pant. Completa" : "Exit Fullscreen")
+                            : (lang === "es" ? "Pantalla Completa" : "Fullscreen")}
+                      </span>
+                      <span className="text-[9px] text-emerald-200/80 truncate">
+                        {multiWindowState.active
+                          ? (lang === "es" ? "Expandir ventana emergente" : "Expand pop-up window")
+                          : (lang === "es" ? "Ajustar modo inmersivo" : "Toggle immersive display")}
+                      </span>
+                    </div>
+                  </button>
+                )}
 
                 {/* Rotar Pantalla (Touch devices) */}
                 {showTouchControls && (
@@ -26787,6 +26942,36 @@ const App: React.FC = () => {
                     </div>
                   </button>
 
+                  {(multiWindowState.active || isPopupCompact || isFullscreen) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        resumeAudio();
+                        playUiClickSound("tap");
+                        void handleRestoreOrToggleFullscreen();
+                      }}
+                      className="voxel-btn bg-emerald-950/70 border-emerald-400/70 hover:border-emerald-300 p-3 text-left flex items-center gap-2.5 sm:col-span-2"
+                    >
+                      <div className="w-8 h-8 rounded-lg bg-emerald-500/20 border border-emerald-400/40 flex items-center justify-center text-emerald-300 shrink-0">
+                        <i className={`fas ${multiWindowState.active || !isFullscreen ? "fa-expand" : "fa-compress"} text-xs`} />
+                      </div>
+                      <div className="min-w-0">
+                        <p className="text-xs font-black uppercase text-white truncate">
+                          {multiWindowState.active
+                            ? (lang === "es" ? "Volver a Pantalla Completa" : "Return to Fullscreen")
+                            : isFullscreen
+                              ? (lang === "es" ? "Salir de Pantalla Completa" : "Exit Fullscreen")
+                              : (lang === "es" ? "Activar Pantalla Completa" : "Enable Fullscreen")}
+                        </p>
+                        <p className="text-[10px] text-emerald-200/80 truncate">
+                          {multiWindowState.active
+                            ? (lang === "es" ? "Expandir ventana emergente sin perder tu mundo" : "Expand pop-up without losing your world")
+                            : (lang === "es" ? "Alternar visualización inmersiva" : "Toggle immersive mode")}
+                        </p>
+                      </div>
+                    </button>
+                  )}
+
                   <button
                     type="button"
                     onClick={() => {
@@ -27439,6 +27624,23 @@ const App: React.FC = () => {
         multiWindowActive={multiWindowState.active}
         lang={lang}
       />
+      {windowActionNotice && (
+        <div
+          role="status"
+          className="fixed bottom-4 left-1/2 -translate-x-1/2 z-[10060] max-w-[min(92vw,420px)] bg-zinc-950/95 border border-emerald-400/60 text-zinc-100 text-[11px] font-sans px-3.5 py-2 rounded-xl shadow-2xl flex items-center gap-2"
+        >
+          <i className="fas fa-window-restore text-emerald-400 shrink-0" />
+          <span className="leading-snug">{windowActionNotice}</span>
+          <button
+            type="button"
+            onClick={() => setWindowActionNotice("")}
+            className="text-zinc-400 hover:text-white ml-1 shrink-0"
+            aria-label={lang === "es" ? "Cerrar aviso" : "Close notice"}
+          >
+            <i className="fas fa-times text-[10px]" />
+          </button>
+        </div>
+      )}
     </div>
   );
 };

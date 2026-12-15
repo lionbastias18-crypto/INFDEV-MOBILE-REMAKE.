@@ -414,6 +414,8 @@ describe("5. Android Package & Play Integrity Classification", () => {
 import { PlayIntegrityVerifierService } from "../services/playIntegrityVerifier";
 import {
   clampFloatingPanelPosition,
+  computePopupAwareHudMetrics,
+  isCompactPopupViewport,
   readRealMemoryTelemetry,
   resolveWindowLayoutMode,
   shouldRunBackgroundTick,
@@ -629,4 +631,74 @@ describe("8. Android 15 Multitasking, Floating Panel Bounds & Background CPU Gat
     assert.equal(noMetricsAtAll.displayText, "N/D");
   });
 });
+
+describe("9. Android Pop-up Mode, Multi-Window Layout & Emergency Save Contracts", () => {
+  it("configures real Android Freeform/Multi-Window manifest, <layout> bounds, lifecycle hooks, and compact pop-up HUD scaling", () => {
+    const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+    const manifest = fs.readFileSync(path.join(repoRoot, "android/app/src/main/AndroidManifest.xml"), "utf8");
+    const mainActivity = fs.readFileSync(
+      path.join(repoRoot, "android/app/src/main/java/com/infdev/voxelengine/MainActivity.java"),
+      "utf8"
+    );
+    const multiWindowPlugin = fs.readFileSync(
+      path.join(repoRoot, "android/app/src/main/java/com/infdev/voxelengine/InfdevMultiWindowPlugin.java"),
+      "utf8"
+    );
+    const appTsx = fs.readFileSync(path.join(repoRoot, "App.tsx"), "utf8");
+
+    // 1. Real Android Multi-Window / Pop-up manifest (no SYSTEM_ALERT_WINDOW, no PiP lock, no orientation lock)
+    assert.ok(manifest.includes('android:resizeableActivity="true"'));
+    assert.ok(manifest.includes('android:supportsPictureInPicture="false"'));
+    assert.ok(manifest.includes('android:name="android.allow_multiple_resumed_activities"'));
+    assert.ok(manifest.includes('android:minWidth="260dp"'));
+    assert.ok(manifest.includes('android:minHeight="320dp"'));
+    assert.ok(manifest.includes("screenSize") && manifest.includes("smallestScreenSize") && manifest.includes("screenLayout") && manifest.includes("fontScale"));
+    assert.ok(!manifest.includes("SYSTEM_ALERT_WINDOW"));
+    assert.ok(!manifest.includes("android:screenOrientation"));
+
+    // 2. Native MainActivity lifecycle + plugin registration + non-privileged fullscreen helper
+    assert.ok(mainActivity.includes("registerPlugin(InfdevMultiWindowPlugin.class)"));
+    assert.ok(mainActivity.includes("public void onStart()"));
+    assert.ok(mainActivity.includes("public void onTopResumedActivityChanged(boolean isTopResumedActivity)"));
+    assert.ok(mainActivity.includes("public void onPause()"));
+    assert.ok(mainActivity.includes("public void onResume()"));
+    assert.ok(mainActivity.includes("public void onStop()"));
+    assert.ok(mainActivity.includes("public void onDestroy()"));
+    assert.ok(mainActivity.includes("public void onMultiWindowModeChanged("));
+    assert.ok(mainActivity.includes("app-multiwindow-blur"));
+    assert.ok(mainActivity.includes("app-multiwindow-focus"));
+    assert.ok(multiWindowPlugin.includes("public void getWindowModeState(PluginCall call)"));
+    assert.ok(multiWindowPlugin.includes("public void requestFullscreenMode(PluginCall call)"));
+
+    // 3. Emergency local save preserves progress when pop-up loses focus without interrupting visible multiplayer
+    assert.ok(appTsx.includes('window.addEventListener("app-multiwindow-blur", handleMultiWindowBlurSave)'));
+
+    // 4. Compact pop-up HUD scaling prevents top-left/top-right overlap while preserving fullscreen defaults
+    assert.equal(isCompactPopupViewport({ width: 280, height: 360, inMultiWindow: true }), true);
+    assert.equal(isCompactPopupViewport({ width: 412, height: 915, inMultiWindow: false }), false);
+
+    const popup280 = computePopupAwareHudMetrics({
+      width: 280,
+      height: 360,
+      inMultiWindow: true,
+      isPortrait: true,
+      touchHudScale: 1,
+    });
+    assert.equal(popup280.isPopupCompact, true);
+    assert.ok(popup280.joystickPx >= 58 && popup280.joystickPx <= 108);
+    assert.equal(popup280.topLeftMaxWidthClass, "max-w-[calc(100%-148px)]");
+    assert.ok(popup280.hotbarScaleClass.includes("scale-[0.70]"));
+
+    const phoneFullscreen = computePopupAwareHudMetrics({
+      width: 412,
+      height: 915,
+      inMultiWindow: false,
+      isPortrait: true,
+      touchHudScale: 1,
+    });
+    assert.equal(phoneFullscreen.isPopupCompact, false);
+    assert.equal(phoneFullscreen.topLeftMaxWidthClass, "max-w-[calc(100%-72px)]");
+  });
+});
+
 
