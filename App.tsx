@@ -40,6 +40,7 @@ import {
   AddonManifest,
   InstalledAddonState,
   RecoveryReport,
+  VillagerPersistedState,
 } from "./types";
 import { CharacterModel, CHARACTER_SKINS, DEFAULT_CUSTOM_SKIN } from "./components/CharacterModel";
 import { CharacterPreviewCard } from "./components/CharacterPreviewCard";
@@ -87,6 +88,26 @@ import {
   createWorldBackup,
   normalizeGameModeValue,
 } from "./services/storageEngine";
+import {
+  EMPTY_FURNACE_STATE,
+  SMELTING_RECIPES,
+  canFurnaceSmelt,
+  collectFurnaceOutput,
+  computeChestLootIfUnopened as computeChestLootFromEdits,
+  extractChestContentsOnBreak,
+  extractFurnaceContentsOnBreak,
+  getFuelBurnPower,
+  getSmeltingResult,
+  isFurnaceFuel,
+  loadFurnaceFuel,
+  loadFurnaceInput,
+  quickStackMatchingToChest,
+  takeFurnaceFuel,
+  takeFurnaceInput,
+  tickAllFurnaces,
+  transferChestToInventory,
+  transferInventoryToChest,
+} from "./services/containerEngine";
 import {
   AccountConnectionModal,
   ConnectedChatModal,
@@ -1535,41 +1556,10 @@ const CRAFTING_RECIPES: CraftingRecipe[] = [
       [BlockType.GOLD_INGOT, BlockType.GLOWSTONE, BlockType.GOLD_INGOT],
       [null, BlockType.GOLD_INGOT, null],
     ],
-    requiresCraftingTable: true,
+      requiresCraftingTable: true,
     category: "building",
     name: "Estrella Polar Dorada",
   },
-];
-
-interface SmeltingRecipe {
-  id: string;
-  input: BlockType;
-  output: BlockType;
-  name: string;
-  category: "ores" | "food" | "blocks";
-}
-
-const SMELTING_RECIPES: SmeltingRecipe[] = [
-  { id: "smelt_raw_iron", input: BlockType.RAW_IRON, output: BlockType.IRON_INGOT, name: "Lingote de Hierro", category: "ores" },
-  { id: "smelt_iron_ore", input: BlockType.IRON_ORE, output: BlockType.IRON_INGOT, name: "Lingote de Hierro (Mena)", category: "ores" },
-  { id: "smelt_raw_gold", input: BlockType.RAW_GOLD, output: BlockType.GOLD_INGOT, name: "Lingote de Oro", category: "ores" },
-  { id: "smelt_gold_ore", input: BlockType.GOLD_ORE, output: BlockType.GOLD_INGOT, name: "Lingote de Oro (Mena)", category: "ores" },
-  { id: "smelt_raw_copper", input: BlockType.RAW_COPPER, output: BlockType.COPPER_INGOT, name: "Lingote de Cobre", category: "ores" },
-  { id: "smelt_copper_ore", input: BlockType.COPPER_ORE, output: BlockType.COPPER_INGOT, name: "Lingote de Cobre (Mena)", category: "ores" },
-  { id: "smelt_pork", input: BlockType.RAW_PORK, output: BlockType.COOKED_PORK, name: "Chuleta Cocida", category: "food" },
-  { id: "smelt_mutton", input: BlockType.RAW_MUTTON, output: BlockType.COOKED_MUTTON, name: "Cordero Cocido", category: "food" },
-  { id: "smelt_chicken", input: BlockType.RAW_CHICKEN, output: BlockType.COOKED_CHICKEN, name: "Pollo Cocido", category: "food" },
-  { id: "smelt_cobble", input: BlockType.COBBLESTONE, output: BlockType.STONE, name: "Piedra Lisa", category: "blocks" },
-  { id: "smelt_sand", input: BlockType.SAND, output: BlockType.GLASS, name: "Cristal", category: "blocks" },
-  { id: "smelt_log", input: BlockType.LOG, output: BlockType.CHARCOAL, name: "Carbón Vegetal", category: "blocks" },
-  { id: "smelt_cherry_log", input: BlockType.CHERRY_LOG, output: BlockType.CHARCOAL, name: "Carbón Vegetal (Cerezo)", category: "blocks" },
-  { id: "smelt_dark_log", input: BlockType.DARK_LOG, output: BlockType.CHARCOAL, name: "Carbón Vegetal (Oscuro)", category: "blocks" },
-  { id: "smelt_grey_log", input: BlockType.GREY_LOG, output: BlockType.CHARCOAL, name: "Carbón Vegetal (Gris)", category: "blocks" },
-  { id: "smelt_sugar_cane", input: BlockType.SUGAR_CANE, output: BlockType.SUGAR, name: "Azúcar", category: "food" },
-  { id: "smelt_netherrack", input: BlockType.NETHERRACK, output: BlockType.NETHER_BRICKS, name: "Ladrillos del Nether", category: "blocks" },
-  { id: "smelt_soul_sand", input: BlockType.SOUL_SAND, output: BlockType.GLASS, name: "Cristal de Almas", category: "blocks" },
-  { id: "smelt_pine_log", input: BlockType.PINE_LOG, output: BlockType.CHARCOAL, name: "Carbón Vegetal (Pino)", category: "blocks" },
-  { id: "smelt_frost_ice", input: BlockType.FROST_ICE, output: BlockType.ICE, name: "Hielo Fundido", category: "blocks" },
 ];
 
 const matchCraftingGrid = (grid: (BlockType | null)[], gridSize: 2 | 3): CraftingRecipe | null => {
@@ -3671,19 +3661,10 @@ const App: React.FC = () => {
   const [chestInventories, setChestInventories] = useState<Record<string, Record<number, number>>>({});
 
   // Per-furnace coordinate smelting states (persisted on currentWorld.furnaceStates)
-  const EMPTY_FURNACE_STATE: FurnaceStateSnapshot = {
-    input: null,
-    inputCount: 0,
-    fuel: null,
-    fuelCount: 0,
-    output: null,
-    outputCount: 0,
-    progress: 0,
-    burnLeft: 0,
-    burnMax: 1,
-  };
   const [activeFurnaceKey, setActiveFurnaceKey] = useState<string | null>(null);
   const [furnaceStates, setFurnaceStates] = useState<Record<string, FurnaceStateSnapshot>>({});
+  // Per-villager persistent states (coordinates, village anchors, bed bindings, routines)
+  const [villagerStates, setVillagerStates] = useState<Record<string, VillagerPersistedState>>({});
 
   const currentFurnaceKey = activeFurnaceKey || "default";
   const activeFurnace = furnaceStates[currentFurnaceKey] || EMPTY_FURNACE_STATE;
@@ -3696,22 +3677,6 @@ const App: React.FC = () => {
   const furnaceProgress = activeFurnace.progress || 0;
   const furnaceBurnLeft = activeFurnace.burnLeft || 0;
   const furnaceBurnMax = activeFurnace.burnMax || 1;
-
-  const getSmeltingResult = (input: BlockType): BlockType | null => {
-    const found = SMELTING_RECIPES.find((r) => r.input === input);
-    return found ? found.output : null;
-  };
-
-  const getFuelBurnPower = (fuel: BlockType): number => {
-    if (fuel === BlockType.COAL || fuel === BlockType.CHARCOAL) return 8;
-    if (fuel === BlockType.COAL_ORE) return 6;
-    if (fuel === BlockType.BUCKET_LAVA || fuel === BlockType.LAVA) return 20;
-    if (fuel === BlockType.LOG || fuel === BlockType.CHERRY_LOG || fuel === BlockType.DARK_LOG || fuel === BlockType.GREY_LOG || fuel === BlockType.WOOD || fuel === BlockType.CHERRY_WOOD) return 2;
-    if (fuel === BlockType.STICK || fuel === BlockType.SOUL_SAND) return 1;
-    return 0;
-  };
-
-  const isFurnaceFuel = (fuel: BlockType): boolean => getFuelBurnPower(fuel) > 0;
   const [selectedRecipeId, setSelectedRecipeId] = useState<string>("wood_planks");
   const [worldSearchQuery, setWorldSearchQuery] = useState("");
 
@@ -5445,30 +5410,8 @@ const App: React.FC = () => {
           return null;
         };
 
-        const computeChestLootIfUnopened = (key: string, worldObj: World | null): Record<number, number> => {
-          const colonIdx = key.indexOf(":");
-          const rawCoord = colonIdx >= 0 ? key.slice(colonIdx + 1) : key;
-          const dimPrefix = colonIdx >= 0 ? key.slice(0, colonIdx) : "overworld";
-          const editKey = dimPrefix === "nether" ? `nether:${rawCoord}` : rawCoord;
-          if (worldObj?.edits?.[editKey] === BlockType.CHEST) return {};
-          let h = 2166136261;
-          for (let i = 0; i < key.length; i++) {
-            h ^= key.charCodeAt(i);
-            h = Math.imul(h, 16777619);
-          }
-          const u = (n: number) => Math.abs((h >>> n) & 0xffff);
-          const loot: Record<number, number> = {
-            [BlockType.BREAD]: 1 + (u(0) % 3),
-            [BlockType.APPLE]: 1 + (u(2) % 3),
-            [BlockType.TORCH]: 2 + (u(4) % 5),
-            [BlockType.COAL]: 2 + (u(6) % 4),
-            [BlockType.STICK]: 2 + (u(8) % 4),
-          };
-          if (u(10) % 3 === 0) loot[BlockType.IRON_INGOT] = 1 + (u(12) % 3);
-          if (u(14) % 4 === 0) loot[BlockType.GOLD_INGOT] = 1 + (u(1) % 2);
-          if (u(3) % 6 === 0) loot[BlockType.ENDER_PEARL] = 1;
-          return loot;
-        };
+        const computeChestLootIfUnopened = (key: string, worldObj: World | null): Record<number, number> =>
+          computeChestLootFromEdits(key, worldObj?.edits);
 
         const formatItemMap = (map: Record<number, number>) =>
           Object.entries(map || {})
@@ -5886,20 +5829,22 @@ const App: React.FC = () => {
 
         // --- MCP 2.7 FURNACE & COOKING TOOLS (6) ---
         const applyFurnaceUpdateSync = (fKey: string, updater: (cur: FurnaceStateSnapshot) => FurnaceStateSnapshot): FurnaceStateSnapshot => {
-          const prevMap = mcpStorageContextRef.current.furnaceStates || {};
+          const prevMap = latestSaveDataRef.current.furnaceStates || mcpStorageContextRef.current.furnaceStates || {};
           const current = prevMap[fKey] || { ...EMPTY_FURNACE_STATE };
           const updated = { ...updater(current), updatedAt: Date.now() };
           const nextMap = { ...prevMap, [fKey]: updated };
           mcpStorageContextRef.current.furnaceStates = nextMap;
+          latestSaveDataRef.current.furnaceStates = nextMap;
           if (mcpInventoryContextRef.current.currentWorld) {
             (mcpInventoryContextRef.current.currentWorld as any).furnaceStates = nextMap;
           }
           setFurnaceStates(nextMap);
+          persistCurrentWorldState({ furnaceStates: nextMap });
           return updated;
         };
 
         const applySurvivalDeltaSync = (deltas: Record<number, number>): Record<number, number> => {
-          const next = { ...(mcpInventoryContextRef.current.survivalInventory || {}) };
+          const next = { ...(latestSaveDataRef.current.survivalInventory || mcpInventoryContextRef.current.survivalInventory || {}) };
           for (const [idStr, delta] of Object.entries(deltas)) {
             const idNum = Number(idStr);
             const val = (next[idNum] || 0) + delta;
@@ -5907,10 +5852,12 @@ const App: React.FC = () => {
             else next[idNum] = val;
           }
           mcpInventoryContextRef.current.survivalInventory = next;
+          latestSaveDataRef.current.survivalInventory = next;
           if (mcpInventoryContextRef.current.currentWorld) {
             (mcpInventoryContextRef.current.currentWorld as any).survivalInventory = next;
           }
           setSurvivalInventory(next);
+          persistCurrentWorldState({ survivalInventory: next });
           return next;
         };
 
@@ -6226,15 +6173,17 @@ const App: React.FC = () => {
 
         // --- MCP 2.7 CHEST TOOLS (7) ---
         const ensureChestBucketSync = (cKey: string): Record<number, number> => {
-          const prevChests = mcpStorageContextRef.current.chestInventories || {};
+          const prevChests = latestSaveDataRef.current.chestInventories || mcpStorageContextRef.current.chestInventories || {};
           if (prevChests[cKey]) return prevChests[cKey];
           const initialized = computeChestLootIfUnopened(cKey, mcpInventoryContextRef.current.currentWorld);
           const nextChests = { ...prevChests, [cKey]: initialized };
           mcpStorageContextRef.current.chestInventories = nextChests;
+          latestSaveDataRef.current.chestInventories = nextChests;
           if (mcpInventoryContextRef.current.currentWorld) {
             (mcpInventoryContextRef.current.currentWorld as any).chestInventories = nextChests;
           }
           setChestInventories(nextChests);
+          persistCurrentWorldState({ chestInventories: nextChests });
           return initialized;
         };
 
@@ -6244,12 +6193,17 @@ const App: React.FC = () => {
             const numV = Math.trunc(Number(v));
             if (numV > 0) cleaned[Number(k)] = numV;
           }
-          const nextChests = { ...(mcpStorageContextRef.current.chestInventories || {}), [cKey]: cleaned };
+          const nextChests = {
+            ...(latestSaveDataRef.current.chestInventories || mcpStorageContextRef.current.chestInventories || {}),
+            [cKey]: cleaned,
+          };
           mcpStorageContextRef.current.chestInventories = nextChests;
+          latestSaveDataRef.current.chestInventories = nextChests;
           if (mcpInventoryContextRef.current.currentWorld) {
             (mcpInventoryContextRef.current.currentWorld as any).chestInventories = nextChests;
           }
           setChestInventories(nextChests);
+          persistCurrentWorldState({ chestInventories: nextChests });
           return cleaned;
         };
 
@@ -8235,13 +8189,7 @@ const App: React.FC = () => {
   }, [appState, activeSession, currentUser, googleUser, lang]);
 
   const hasAnyActiveSmelting = useMemo(() => {
-    return Object.values(furnaceStates).some((f) => {
-      if (!f || !f.input || f.inputCount <= 0) return false;
-      const out = getSmeltingResult(f.input as BlockType);
-      if (!out) return false;
-      if (f.output && f.output !== out) return false;
-      return f.burnLeft > 0 || Boolean(f.fuel && f.fuelCount > 0 && isFurnaceFuel(f.fuel as BlockType));
-    });
+    return Object.values(furnaceStates).some((f) => canFurnaceSmelt(f));
   }, [furnaceStates]);
 
   // Furnace auto-smelting background tick loop across all persistent furnaces
@@ -8249,86 +8197,36 @@ const App: React.FC = () => {
     if (appState !== "playing" || !hasAnyActiveSmelting) return;
 
     const interval = setInterval(() => {
-      let emptyBucketsEarned = 0;
-      setFurnaceStates((prevMap) => {
-        let anyChanged = false;
-        const nextMap: Record<string, FurnaceStateSnapshot> = { ...prevMap };
+      const prevMap = latestSaveDataRef.current.furnaceStates || {};
+      const tickRes = tickAllFurnaces(prevMap, Date.now());
+      if (!tickRes.changed) return;
 
-        for (const [fKey, f] of Object.entries(prevMap)) {
-          if (!f || !f.input || f.inputCount <= 0) {
-            if (f && f.progress !== 0) {
-              nextMap[fKey] = { ...f, progress: 0 };
-              anyChanged = true;
-            }
-            continue;
-          }
-          const outType = getSmeltingResult(f.input as BlockType);
-          if (!outType || (f.output && f.output !== outType)) {
-            if (f.progress !== 0) {
-              nextMap[fKey] = { ...f, progress: 0 };
-              anyChanged = true;
-            }
-            continue;
-          }
+      latestSaveDataRef.current.furnaceStates = tickRes.nextMap;
+      mcpStorageContextRef.current.furnaceStates = tickRes.nextMap;
+      if (latestSaveDataRef.current.currentWorld) {
+        (latestSaveDataRef.current.currentWorld as any).furnaceStates = tickRes.nextMap;
+      }
+      setFurnaceStates(tickRes.nextMap);
 
-          let cur = { ...f };
-          if (cur.burnLeft <= 0) {
-            if (!cur.fuel || cur.fuelCount <= 0) {
-              if (cur.progress !== 0) {
-                cur.progress = 0;
-                nextMap[fKey] = cur;
-                anyChanged = true;
-              }
-              continue;
-            }
-            const power = getFuelBurnPower(cur.fuel as BlockType);
-            if (power <= 0) continue;
-            const consumedFuel = cur.fuel;
-            cur.burnLeft = power;
-            cur.burnMax = power;
-            cur.fuelCount = Math.max(0, cur.fuelCount - 1);
-            if (cur.fuelCount <= 0) {
-              if (consumedFuel === BlockType.BUCKET_LAVA) {
-                emptyBucketsEarned += 1;
-              }
-              cur.fuel = null;
-            }
-            cur.updatedAt = Date.now();
-            nextMap[fKey] = cur;
-            anyChanged = true;
-            continue;
-          }
-
-          const nextProg = (cur.progress || 0) + 25;
-          if (nextProg >= 100) {
-            cur.inputCount = Math.max(0, cur.inputCount - 1);
-            if (cur.inputCount <= 0) cur.input = null;
-            cur.output = outType;
-            cur.outputCount = (cur.outputCount || 0) + 1;
-            cur.burnLeft = Math.max(0, cur.burnLeft - 1);
-            cur.progress = 0;
-          } else {
-            cur.progress = nextProg;
-          }
-          cur.updatedAt = Date.now();
-          nextMap[fKey] = cur;
-          anyChanged = true;
+      let nextInvForSave: Record<number, number> | undefined;
+      if (tickRes.emptyBucketsEarned > 0) {
+        const curInv = latestSaveDataRef.current.survivalInventory || {};
+        nextInvForSave = {
+          ...curInv,
+          [BlockType.BUCKET_EMPTY]: (curInv[BlockType.BUCKET_EMPTY] || 0) + tickRes.emptyBucketsEarned,
+        };
+        latestSaveDataRef.current.survivalInventory = nextInvForSave;
+        mcpInventoryContextRef.current.survivalInventory = nextInvForSave;
+        if (latestSaveDataRef.current.currentWorld) {
+          (latestSaveDataRef.current.currentWorld as any).survivalInventory = nextInvForSave;
         }
+        setSurvivalInventory(nextInvForSave);
+      }
 
-        if (anyChanged && latestSaveDataRef.current.currentWorld) {
-          (latestSaveDataRef.current.currentWorld as any).furnaceStates = nextMap;
-        }
-        return anyChanged ? nextMap : prevMap;
-      });
-
-      if (emptyBucketsEarned > 0) {
-        setSurvivalInventory((inv) => {
-          const next = { ...inv, [BlockType.BUCKET_EMPTY]: (inv[BlockType.BUCKET_EMPTY] || 0) + emptyBucketsEarned };
-          mcpInventoryContextRef.current.survivalInventory = next;
-          if (latestSaveDataRef.current.currentWorld) {
-            (latestSaveDataRef.current.currentWorld as any).survivalInventory = next;
-          }
-          return next;
+      if (tickRes.completedCount > 0 || tickRes.emptyBucketsEarned > 0) {
+        persistCurrentWorldState({
+          furnaceStates: tickRes.nextMap,
+          ...(nextInvForSave ? { survivalInventory: nextInvForSave } : {}),
         });
       }
     }, 650);
@@ -8388,6 +8286,7 @@ const App: React.FC = () => {
     survivalInventory,
     chestInventories,
     furnaceStates,
+    villagerStates,
     equippedArmor,
     toolEnchantments,
     worldDrops,
@@ -8401,6 +8300,7 @@ const App: React.FC = () => {
     survivalInventory,
     chestInventories,
     furnaceStates,
+    villagerStates,
     equippedArmor,
     toolEnchantments,
     worldDrops,
@@ -8442,7 +8342,7 @@ const App: React.FC = () => {
       .catch(() => {});
   }, []);
 
-  // Unified local + ref state persistence for inventory/chest/furnace/armor/drops/waypoints
+  // Unified local + ref state persistence for inventory/chest/furnace/villagers/armor/drops/waypoints
   const persistCurrentWorldState = useCallback((partial: Partial<World>) => {
     const activeW = latestSaveDataRef.current.currentWorld;
     if (!activeW || activeW.worldType === "debug") return;
@@ -8455,6 +8355,10 @@ const App: React.FC = () => {
     };
     latestSaveDataRef.current = {
       ...latestSaveDataRef.current,
+      ...(partial.survivalInventory ? { survivalInventory: partial.survivalInventory } : {}),
+      ...(partial.chestInventories ? { chestInventories: partial.chestInventories } : {}),
+      ...(partial.furnaceStates ? { furnaceStates: partial.furnaceStates } : {}),
+      ...(partial.villagerStates ? { villagerStates: partial.villagerStates } : {}),
       currentWorld: updated,
     };
     setCurrentWorld(updated);
@@ -8464,6 +8368,14 @@ const App: React.FC = () => {
       return next;
     });
   }, []);
+
+  const handleVillagerStatesChange = useCallback(
+    (nextStates: Record<string, VillagerPersistedState>) => {
+      setVillagerStates(nextStates);
+      persistCurrentWorldState({ villagerStates: nextStates });
+    },
+    [persistCurrentWorldState]
+  );
 
   // Compute active addon effects from per-world + global installed addons
   const allAddonManifests = useMemo(
@@ -8891,6 +8803,7 @@ const App: React.FC = () => {
         survivalInventory: activeInv,
         chestInventories: activeChests,
         furnaceStates: activeFurnaces,
+        villagerStates: activeVillagers,
         equippedArmor: activeArmor,
         toolEnchantments: activeEnchants,
         worldDrops: activeDrops,
@@ -8906,6 +8819,7 @@ const App: React.FC = () => {
         survivalInventory: activeInv,
         chestInventories: activeChests,
         furnaceStates: activeFurnaces,
+        villagerStates: activeVillagers,
         equippedArmor: activeArmor,
         toolEnchantments: activeEnchants,
         worldDrops: activeDrops,
@@ -8914,7 +8828,7 @@ const App: React.FC = () => {
         revision: (activeWorld.revision || 1) + 1,
       };
 
-      const sig = `${activeWorld.id}|${curPos.x.toFixed(1)},${curPos.y.toFixed(1)},${curPos.z.toFixed(1)}|${JSON.stringify(activeInv || {})}|${JSON.stringify(activeChests || {})}|${JSON.stringify(activeFurnaces || {})}|${JSON.stringify(activeArmor || {})}|${JSON.stringify(activeEnchants || {})}|${activeDrops.length}|${activeWps.length}|${Object.keys(activeWorld.edits || {}).length}`;
+      const sig = `${activeWorld.id}|${curPos.x.toFixed(1)},${curPos.y.toFixed(1)},${curPos.z.toFixed(1)}|${JSON.stringify(activeInv || {})}|${JSON.stringify(activeChests || {})}|${JSON.stringify(activeFurnaces || {})}|${Object.keys(activeVillagers || {}).length}|${JSON.stringify(activeArmor || {})}|${JSON.stringify(activeEnchants || {})}|${activeDrops.length}|${activeWps.length}|${Object.keys(activeWorld.edits || {}).length}`;
       const isDirty = sig !== lastAutoSaveSignatureRef.current;
       if (!isDirty && blocksPlacedRef.current === 0 && blocksBrokenRef.current === 0) {
         return;
@@ -9014,6 +8928,7 @@ const App: React.FC = () => {
         survivalInventory: activeInv,
         chestInventories: activeChests,
         furnaceStates: activeFurnaces,
+        villagerStates: activeVillagers,
         equippedArmor: activeArmor,
         toolEnchantments: activeEnchants,
         worldDrops: activeDrops,
@@ -9026,6 +8941,7 @@ const App: React.FC = () => {
           survivalInventory: activeInv,
           chestInventories: activeChests,
           furnaceStates: activeFurnaces,
+          villagerStates: activeVillagers,
           equippedArmor: activeArmor,
           toolEnchantments: activeEnchants,
           worldDrops: activeDrops,
@@ -9060,6 +8976,7 @@ const App: React.FC = () => {
           survivalInventory: latestSaveDataRef.current.survivalInventory,
           chestInventories: latestSaveDataRef.current.chestInventories,
           furnaceStates: latestSaveDataRef.current.furnaceStates,
+          villagerStates: latestSaveDataRef.current.villagerStates,
           equippedArmor: latestSaveDataRef.current.equippedArmor,
           toolEnchantments: latestSaveDataRef.current.toolEnchantments,
           worldDrops: latestSaveDataRef.current.worldDrops,
@@ -9180,6 +9097,7 @@ const App: React.FC = () => {
       setSurvivalInventory(cleanInv);
       setChestInventories(world.chestInventories || {});
       setFurnaceStates(world.furnaceStates || {});
+      setVillagerStates(world.villagerStates || {});
       setEquippedArmor(resolvedArmor);
       setToolEnchantments(world.toolEnchantments || {});
       setWorldDrops(Array.isArray(world.worldDrops) ? world.worldDrops : []);
@@ -10685,46 +10603,63 @@ const App: React.FC = () => {
         const isSurvival = !effectiveRules.infiniteItems;
         if (blockType === BlockType.AIR && oldBlockType === BlockType.CHEST) {
           const brokenChestKey = `${dimension}:${x},${y},${z}`;
-          const stored = latestSaveDataRef.current.chestInventories[brokenChestKey];
-          if (stored) {
-            if (isSurvival) {
-              setSurvivalInventory((prev) => {
-                const next = { ...prev };
-                Object.entries(stored).forEach(([idStr, qty]) => {
-                  const idNum = Number(idStr);
-                  if (qty > 0) next[idNum] = (next[idNum] || 0) + qty;
-                });
-                (currentWorld as any).survivalInventory = next;
-                return next;
-              });
+          const currentChests = latestSaveDataRef.current.chestInventories || {};
+          const chestSnapshot = currentChests[brokenChestKey]
+            ? currentChests
+            : {
+                ...currentChests,
+                [brokenChestKey]: computeChestLootFromEdits(
+                  brokenChestKey,
+                  latestSaveDataRef.current.currentWorld?.edits
+                ),
+              };
+          const { recoveredItems, nextChests } = extractChestContentsOnBreak(chestSnapshot, brokenChestKey);
+          latestSaveDataRef.current.chestInventories = nextChests;
+          mcpStorageContextRef.current.chestInventories = nextChests;
+          setChestInventories(nextChests);
+          if (currentWorld) (currentWorld as any).chestInventories = nextChests;
+          if (isSurvival && Object.keys(recoveredItems).length > 0) {
+            const curInv = { ...(latestSaveDataRef.current.survivalInventory || {}) };
+            for (const [idStr, qty] of Object.entries(recoveredItems)) {
+              const idNum = Number(idStr);
+              if (qty > 0) curInv[idNum] = (curInv[idNum] || 0) + qty;
             }
-            setChestInventories((prev) => {
-              const nextChests = { ...prev };
-              delete nextChests[brokenChestKey];
-              if (currentWorld) (currentWorld as any).chestInventories = nextChests;
-              return nextChests;
-            });
+            latestSaveDataRef.current.survivalInventory = curInv;
+            mcpInventoryContextRef.current.survivalInventory = curInv;
+            if (currentWorld) (currentWorld as any).survivalInventory = curInv;
+            setSurvivalInventory(curInv);
+          }
+          if (mcpStorageContextRef.current.activeChestKey === brokenChestKey) {
+            setIsChestOpen(false);
+            setActiveChestKey(null);
           }
         } else if (blockType === BlockType.AIR && oldBlockType === BlockType.FURNACE) {
           const brokenFurnaceKey = `${dimension}:${x},${y},${z}`;
-          const storedF = latestSaveDataRef.current.furnaceStates[brokenFurnaceKey];
-          if (storedF) {
-            if (isSurvival) {
-              setSurvivalInventory((prev) => {
-                const next = { ...prev };
-                if (storedF.input && storedF.inputCount > 0) next[storedF.input] = (next[storedF.input] || 0) + storedF.inputCount;
-                if (storedF.fuel && storedF.fuelCount > 0) next[storedF.fuel] = (next[storedF.fuel] || 0) + storedF.fuelCount;
-                if (storedF.output && storedF.outputCount > 0) next[storedF.output] = (next[storedF.output] || 0) + storedF.outputCount;
-                (currentWorld as any).survivalInventory = next;
-                return next;
-              });
+          const currentFurnaces = latestSaveDataRef.current.furnaceStates || {};
+          const { recoveredItems, nextFurnaces } = extractFurnaceContentsOnBreak(
+            currentFurnaces,
+            brokenFurnaceKey
+          );
+          if (currentFurnaces[brokenFurnaceKey]) {
+            latestSaveDataRef.current.furnaceStates = nextFurnaces;
+            mcpStorageContextRef.current.furnaceStates = nextFurnaces;
+            setFurnaceStates(nextFurnaces);
+            if (currentWorld) (currentWorld as any).furnaceStates = nextFurnaces;
+          }
+          if (isSurvival && Object.keys(recoveredItems).length > 0) {
+            const curInv = { ...(latestSaveDataRef.current.survivalInventory || {}) };
+            for (const [idStr, qty] of Object.entries(recoveredItems)) {
+              const idNum = Number(idStr);
+              if (qty > 0) curInv[idNum] = (curInv[idNum] || 0) + qty;
             }
-            setFurnaceStates((prev) => {
-              const nextF = { ...prev };
-              delete nextF[brokenFurnaceKey];
-              if (currentWorld) (currentWorld as any).furnaceStates = nextF;
-              return nextF;
-            });
+            latestSaveDataRef.current.survivalInventory = curInv;
+            mcpInventoryContextRef.current.survivalInventory = curInv;
+            if (currentWorld) (currentWorld as any).survivalInventory = curInv;
+            setSurvivalInventory(curInv);
+          }
+          if (mcpStorageContextRef.current.activeFurnaceKey === brokenFurnaceKey) {
+            setIsFurnaceOpen(false);
+            setActiveFurnaceKey(null);
           }
         }
         if (isSurvival) {
@@ -10856,9 +10791,10 @@ const App: React.FC = () => {
         ...baseWorld,
         edits: updatedEdits,
         blockColors: updatedBlockColors,
-        survivalInventory: (baseWorld as any).survivalInventory,
-        chestInventories: (baseWorld as any).chestInventories ?? chestInventories,
-        furnaceStates: (baseWorld as any).furnaceStates ?? furnaceStates,
+        survivalInventory: latestSaveDataRef.current.survivalInventory,
+        chestInventories: latestSaveDataRef.current.chestInventories ?? (baseWorld as any).chestInventories ?? chestInventories,
+        furnaceStates: latestSaveDataRef.current.furnaceStates ?? (baseWorld as any).furnaceStates ?? furnaceStates,
+        villagerStates: latestSaveDataRef.current.villagerStates ?? (baseWorld as any).villagerStates ?? villagerStates,
         equippedArmor: (baseWorld as any).equippedArmor ?? equippedArmor,
         toolEnchantments: (baseWorld as any).toolEnchantments ?? toolEnchantments,
         worldDrops: (baseWorld as any).worldDrops ?? worldDrops,
@@ -11200,6 +11136,7 @@ const App: React.FC = () => {
         survivalInventory: latestSnap.survivalInventory,
         chestInventories: latestSnap.chestInventories,
         furnaceStates: latestSnap.furnaceStates,
+        villagerStates: latestSnap.villagerStates,
         equippedArmor: latestSnap.equippedArmor,
         toolEnchantments: latestSnap.toolEnchantments,
         worldDrops: latestSnap.worldDrops,
@@ -11398,6 +11335,14 @@ const App: React.FC = () => {
   inventoryItemsRef.current = inventoryItems;
   const isInventoryOpenRef = useRef(isInventoryOpen);
   isInventoryOpenRef.current = isInventoryOpen;
+  const isFurnaceOpenRef = useRef(isFurnaceOpen);
+  isFurnaceOpenRef.current = isFurnaceOpen;
+  const isChestOpenRef = useRef(isChestOpen);
+  isChestOpenRef.current = isChestOpen;
+  const isCartographyOpenRef = useRef(isCartographyOpen);
+  isCartographyOpenRef.current = isCartographyOpen;
+  const isMapOpenRef = useRef(isMapOpen);
+  isMapOpenRef.current = isMapOpen;
   mcpInventoryContextRef.current = {
     inventoryItems,
     survivalInventory,
@@ -11510,9 +11455,17 @@ const App: React.FC = () => {
         return;
       }
 
-      // Escape key to exit inventory or open in-game menu
+      // Escape key to exit open modals/inventory or toggle in-game menu
       if (e.key === "Escape") {
-        if (isInventoryOpenRef.current) {
+        if (isFurnaceOpenRef.current) {
+          setIsFurnaceOpen(false);
+        } else if (isChestOpenRef.current) {
+          setIsChestOpen(false);
+        } else if (isCartographyOpenRef.current) {
+          setIsCartographyOpen(false);
+        } else if (isMapOpenRef.current) {
+          setIsMapOpen(false);
+        } else if (isInventoryOpenRef.current) {
           setIsInventoryOpen(false);
         } else {
           resumeAudio();
@@ -12153,51 +12106,47 @@ const App: React.FC = () => {
     setInventoryTab("crafting");
     setIsInventoryOpen(true);
   }, []);
-  const handleOpenFurnace = useCallback((furnaceKey?: string) => {
-    const key = furnaceKey || "default";
-    setActiveFurnaceKey(key);
-    setFurnaceStates((prev) => {
-      if (prev[key]) return prev;
-      const next = { ...prev, [key]: { ...EMPTY_FURNACE_STATE } };
-      if (currentWorld) (currentWorld as any).furnaceStates = next;
-      return next;
-    });
-    setIsFurnaceOpen(true);
-  }, [currentWorld]);
+  const handleOpenFurnace = useCallback(
+    (furnaceKey?: string) => {
+      const key = furnaceKey || "default";
+      setActiveFurnaceKey(key);
+      mcpStorageContextRef.current.activeFurnaceKey = key;
+      mcpStorageContextRef.current.isFurnaceOpen = true;
+
+      const prev = latestSaveDataRef.current.furnaceStates || {};
+      if (!prev[key]) {
+        const nextMap = { ...prev, [key]: { ...EMPTY_FURNACE_STATE, updatedAt: Date.now() } };
+        latestSaveDataRef.current.furnaceStates = nextMap;
+        mcpStorageContextRef.current.furnaceStates = nextMap;
+        setFurnaceStates(nextMap);
+        persistCurrentWorldState({ furnaceStates: nextMap });
+      }
+      setIsFurnaceOpen(true);
+    },
+    [persistCurrentWorldState]
+  );
   const handleOpenCartographyTable = useCallback(() => setIsCartographyOpen(true), []);
-  const handleOpenChest = useCallback((chestKey?: string) => {
-    const key = chestKey || "default";
-    setActiveChestKey(key);
-    setChestInventories((prev) => {
-      if (prev[key]) return prev;
-      const colonIdx = key.indexOf(":");
-      const rawCoord = colonIdx >= 0 ? key.slice(colonIdx + 1) : key;
-      const dimPrefix = colonIdx >= 0 ? key.slice(0, colonIdx) : "overworld";
-      const editKey = dimPrefix === "nether" ? `nether:${rawCoord}` : rawCoord;
-      const wasPlayerPlaced = currentWorld?.edits?.[editKey] === BlockType.CHEST;
-      if (wasPlayerPlaced) {
-        return { ...prev, [key]: {} };
+  const handleOpenChest = useCallback(
+    (chestKey?: string) => {
+      const key = chestKey || "default";
+      setActiveChestKey(key);
+      mcpStorageContextRef.current.activeChestKey = key;
+      mcpStorageContextRef.current.isChestOpen = true;
+
+      const prev = latestSaveDataRef.current.chestInventories || {};
+      if (!prev[key]) {
+        const edits = (latestSaveDataRef.current.currentWorld || currentWorld)?.edits;
+        const loot = computeChestLootFromEdits(key, edits);
+        const nextChests = { ...prev, [key]: loot };
+        latestSaveDataRef.current.chestInventories = nextChests;
+        mcpStorageContextRef.current.chestInventories = nextChests;
+        setChestInventories(nextChests);
+        persistCurrentWorldState({ chestInventories: nextChests });
       }
-      let h = 2166136261;
-      for (let i = 0; i < key.length; i++) {
-        h ^= key.charCodeAt(i);
-        h = Math.imul(h, 16777619);
-      }
-      const u = (n: number) => Math.abs((h >>> n) & 0xffff);
-      const loot: Record<number, number> = {
-        [BlockType.BREAD]: 1 + (u(0) % 3),
-        [BlockType.APPLE]: 1 + (u(2) % 3),
-        [BlockType.TORCH]: 2 + (u(4) % 5),
-        [BlockType.COAL]: 2 + (u(6) % 4),
-        [BlockType.STICK]: 2 + (u(8) % 4),
-      };
-      if (u(10) % 3 === 0) loot[BlockType.IRON_INGOT] = 1 + (u(12) % 3);
-      if (u(14) % 4 === 0) loot[BlockType.GOLD_INGOT] = 1 + (u(1) % 2);
-      if (u(3) % 6 === 0) loot[BlockType.ENDER_PEARL] = 1;
-      return { ...prev, [key]: loot };
-    });
-    setIsChestOpen(true);
-  }, [currentWorld]);
+      setIsChestOpen(true);
+    },
+    [currentWorld, persistCurrentWorldState]
+  );
   const handleUseMap = useCallback(() => setIsMapOpen(true), []);
 
   const t = dict[lang];
@@ -22450,121 +22399,94 @@ const App: React.FC = () => {
     if (!isFurnaceOpen) return null;
 
     const fKey = activeFurnaceKey || "default";
-    const updateActiveFurnace = (updater: (cur: FurnaceStateSnapshot) => FurnaceStateSnapshot) => {
-      setFurnaceStates((prev) => {
-        const current = prev[fKey] || { ...EMPTY_FURNACE_STATE };
-        const updated = { ...updater(current), updatedAt: Date.now() };
-        const nextMap = { ...prev, [fKey]: updated };
-        persistCurrentWorldState({ furnaceStates: nextMap });
-        return nextMap;
-      });
+
+    const commitFurnaceTransaction = (nextInv: Record<number, number>, nextFurnace: FurnaceStateSnapshot) => {
+      const prevMap = latestSaveDataRef.current.furnaceStates || {};
+      const nextMap = { ...prevMap, [fKey]: nextFurnace };
+      latestSaveDataRef.current.furnaceStates = nextMap;
+      latestSaveDataRef.current.survivalInventory = nextInv;
+      mcpStorageContextRef.current.furnaceStates = nextMap;
+      mcpInventoryContextRef.current.survivalInventory = nextInv;
+      setFurnaceStates(nextMap);
+      setSurvivalInventory(nextInv);
+      persistCurrentWorldState({ furnaceStates: nextMap, survivalInventory: nextInv });
     };
 
     const handleSelectInput = (type: BlockType, amount = 1) => {
-      if (!getSmeltingResult(type)) return;
-      if (furnaceInput && furnaceInput !== type) {
-        setHudToast(lang === "es" ? "Retira el objeto actual de la entrada primero" : "Remove current input item first");
-        setTimeout(() => setHudToast(null), 1800);
+      const curInv = latestSaveDataRef.current.survivalInventory || {};
+      const curFurnace = (latestSaveDataRef.current.furnaceStates || {})[fKey] || EMPTY_FURNACE_STATE;
+      const res = loadFurnaceInput(curInv, curFurnace, type, amount, isCreativeMode);
+      if (!res.ok) {
+        if (res.reason === "slot_occupied") {
+          setHudToast(lang === "es" ? "Retira el objeto actual de la entrada primero" : "Remove current input item first");
+          setTimeout(() => setHudToast(null), 1800);
+        }
         return;
       }
-      const avail = survivalInventory[type] || 0;
-      const take = Math.min(avail, amount);
-      if (take <= 0) return;
-      updateActiveFurnace((cur) => ({
-        ...cur,
-        input: type,
-        inputCount: (cur.inputCount || 0) + take,
-      }));
-      setSurvivalInventory((inv) => {
-        const next = { ...inv };
-        const rem = (next[type] || 0) - take;
-        if (rem <= 0) delete next[type];
-        else next[type] = rem;
-        persistCurrentWorldState({ survivalInventory: next });
-        return next;
-      });
+      commitFurnaceTransaction(res.nextInv, res.nextFurnace);
     };
 
     const handleSelectFuel = (type: BlockType, amount = 1) => {
-      if (!isFurnaceFuel(type)) return;
-      if (furnaceFuel && furnaceFuel !== type) {
-        setHudToast(lang === "es" ? "Retira el combustible actual primero" : "Remove current fuel first");
-        setTimeout(() => setHudToast(null), 1800);
+      const curInv = latestSaveDataRef.current.survivalInventory || {};
+      const curFurnace = (latestSaveDataRef.current.furnaceStates || {})[fKey] || EMPTY_FURNACE_STATE;
+      const res = loadFurnaceFuel(curInv, curFurnace, type, amount, isCreativeMode);
+      if (!res.ok) {
+        if (res.reason === "slot_occupied") {
+          setHudToast(lang === "es" ? "Retira el combustible actual primero" : "Remove current fuel first");
+          setTimeout(() => setHudToast(null), 1800);
+        }
         return;
       }
-      const avail = survivalInventory[type] || 0;
-      const take = Math.min(avail, amount);
-      if (take <= 0) return;
-      updateActiveFurnace((cur) => ({
-        ...cur,
-        fuel: type,
-        fuelCount: (cur.fuelCount || 0) + take,
-      }));
-      setSurvivalInventory((inv) => {
-        const next = { ...inv };
-        const rem = (next[type] || 0) - take;
-        if (rem <= 0) delete next[type];
-        else next[type] = rem;
-        persistCurrentWorldState({ survivalInventory: next });
-        return next;
-      });
+      commitFurnaceTransaction(res.nextInv, res.nextFurnace);
     };
 
     const handleTakeBackInput = () => {
-      if (!furnaceInput || furnaceInputCount <= 0) return;
-      const item = furnaceInput;
-      const qty = furnaceInputCount;
-      updateActiveFurnace((cur) => ({
-        ...cur,
-        input: null,
-        inputCount: 0,
-        progress: 0,
-      }));
-      setSurvivalInventory((inv) => {
-        const next = { ...inv, [item]: (inv[item] || 0) + qty };
-        persistCurrentWorldState({ survivalInventory: next });
-        return next;
-      });
+      const curInv = latestSaveDataRef.current.survivalInventory || {};
+      const curFurnace = (latestSaveDataRef.current.furnaceStates || {})[fKey] || EMPTY_FURNACE_STATE;
+      const res = takeFurnaceInput(curInv, curFurnace);
+      if (!res.ok) return;
+      commitFurnaceTransaction(res.nextInv, res.nextFurnace);
     };
 
     const handleTakeBackFuel = () => {
-      if (!furnaceFuel || furnaceFuelCount <= 0) return;
-      const item = furnaceFuel;
-      const qty = furnaceFuelCount;
-      updateActiveFurnace((cur) => ({
-        ...cur,
-        fuel: null,
-        fuelCount: 0,
-      }));
-      setSurvivalInventory((inv) => {
-        const next = { ...inv, [item]: (inv[item] || 0) + qty };
-        persistCurrentWorldState({ survivalInventory: next });
-        return next;
-      });
+      const curInv = latestSaveDataRef.current.survivalInventory || {};
+      const curFurnace = (latestSaveDataRef.current.furnaceStates || {})[fKey] || EMPTY_FURNACE_STATE;
+      const res = takeFurnaceFuel(curInv, curFurnace);
+      if (!res.ok) return;
+      commitFurnaceTransaction(res.nextInv, res.nextFurnace);
     };
 
     const handleCollectOutput = () => {
-      if (furnaceOutput && furnaceOutputCount > 0) {
-        const outItem = furnaceOutput;
-        const outQty = furnaceOutputCount;
-        setSurvivalInventory((inv) => {
-          const next = { ...inv, [outItem]: (inv[outItem] || 0) + outQty };
-          persistCurrentWorldState({ survivalInventory: next });
-          return next;
-        });
-        updateActiveFurnace((cur) => ({
-          ...cur,
-          output: null,
-          outputCount: 0,
-        }));
-        awardXpAndNotify(6 * outQty, { itemsCrafted: outQty });
-        playPlaceSound(outItem);
-      }
+      const curInv = latestSaveDataRef.current.survivalInventory || {};
+      const curFurnace = (latestSaveDataRef.current.furnaceStates || {})[fKey] || EMPTY_FURNACE_STATE;
+      const res = collectFurnaceOutput(curInv, curFurnace);
+      if (!res.ok || !res.item || res.collected <= 0) return;
+      commitFurnaceTransaction(res.nextInv, res.nextFurnace);
+      awardXpAndNotify(6 * res.collected, { itemsCrafted: res.collected });
+      playPlaceSound(res.item);
     };
 
-    const smeltableAndFuelItems = Object.keys(survivalInventory)
+    const ownedSmeltableAndFuel = Object.keys(survivalInventory)
       .map(Number)
       .filter((k) => k > 0 && (survivalInventory[k] || 0) > 0 && (Boolean(getSmeltingResult(k)) || isFurnaceFuel(k)));
+
+    const smeltableAndFuelItems =
+      ownedSmeltableAndFuel.length > 0
+        ? ownedSmeltableAndFuel
+        : isCreativeMode
+          ? [
+              BlockType.RAW_IRON,
+              BlockType.RAW_GOLD,
+              BlockType.RAW_COPPER,
+              BlockType.RAW_PORK,
+              BlockType.COBBLESTONE,
+              BlockType.SAND,
+              BlockType.COAL,
+              BlockType.CHARCOAL,
+              BlockType.LOG,
+              BlockType.BUCKET_LAVA,
+            ]
+          : [];
 
     return (
       <div
@@ -22732,6 +22654,7 @@ const App: React.FC = () => {
                     const isSmeltable = Boolean(getSmeltingResult(type));
                     const isFuel = isFurnaceFuel(type);
                     const qty = survivalInventory[type] || 0;
+                    const displayQty = qty > 0 ? qty : isCreativeMode ? 64 : 0;
 
                     return (
                       <div key={type} className="bg-zinc-900 border border-zinc-800 rounded-xl p-2 flex flex-col items-center justify-between text-center relative gap-1.5">
@@ -22740,7 +22663,7 @@ const App: React.FC = () => {
                           {BLOCK_NAMES[type]}
                         </span>
                         <span className="absolute top-1.5 right-1.5 bg-zinc-950 text-white text-[10px] px-1.5 py-0.5 rounded font-mono font-bold tabular-nums border border-white/10">
-                          {qty}
+                          {qty > 0 ? qty : isCreativeMode ? "∞" : 0}
                         </span>
 
                         <div className="flex flex-col gap-1 w-full">
@@ -22753,10 +22676,10 @@ const App: React.FC = () => {
                               >
                                 +1 Horno
                               </button>
-                              {qty > 1 && (
+                              {displayQty > 1 && (
                                 <button
                                   type="button"
-                                  onClick={() => handleSelectInput(type, qty)}
+                                  onClick={() => handleSelectInput(type, displayQty)}
                                   className="px-2 min-h-[30px] bg-orange-800 hover:bg-orange-700 text-orange-100 font-bold text-[10px] py-1 rounded-lg cursor-pointer"
                                 >
                                   Todo
@@ -22773,10 +22696,10 @@ const App: React.FC = () => {
                               >
                                 +1 Comb.
                               </button>
-                              {qty > 1 && (
+                              {displayQty > 1 && (
                                 <button
                                   type="button"
-                                  onClick={() => handleSelectFuel(type, qty)}
+                                  onClick={() => handleSelectFuel(type, displayQty)}
                                   className="px-2 min-h-[30px] bg-amber-700 hover:bg-amber-600 text-white font-bold text-[10px] py-1 rounded-lg cursor-pointer"
                                 >
                                   Todo
@@ -22810,7 +22733,7 @@ const App: React.FC = () => {
                         key={r.id}
                         type="button"
                         onClick={() => {
-                          if (owned > 0) handleSelectInput(r.input, 1);
+                          if (owned > 0 || isCreativeMode) handleSelectInput(r.input, 1);
                           else {
                             setHudToast(`Necesitas ${BLOCK_NAMES[r.input]} en tu mochila`);
                             setTimeout(() => setHudToast(null), 1800);
@@ -22860,46 +22783,33 @@ const App: React.FC = () => {
     const chestKey = activeChestKey || "default";
     const activeChest = chestInventories[chestKey] || {};
 
-    const updateActiveChest = (updater: (cur: Record<number, number>) => Record<number, number>) => {
-      setChestInventories((prev) => {
-        const currentBucket = prev[chestKey] || {};
-        const nextBucket = updater(currentBucket);
-        const cleaned: Record<number, number> = {};
-        Object.entries(nextBucket).forEach(([k, v]) => {
-          if (v > 0) cleaned[Number(k)] = v;
-        });
-        const nextChests = { ...prev, [chestKey]: cleaned };
-        persistCurrentWorldState({ chestInventories: nextChests });
-        return nextChests;
-      });
+    const commitChestTransaction = (nextInv: Record<number, number>, nextBucket: Record<number, number>) => {
+      const prevChests = latestSaveDataRef.current.chestInventories || {};
+      const nextChests = { ...prevChests, [chestKey]: nextBucket };
+      latestSaveDataRef.current.chestInventories = nextChests;
+      latestSaveDataRef.current.survivalInventory = nextInv;
+      mcpStorageContextRef.current.chestInventories = nextChests;
+      mcpInventoryContextRef.current.survivalInventory = nextInv;
+      setChestInventories(nextChests);
+      setSurvivalInventory(nextInv);
+      persistCurrentWorldState({ chestInventories: nextChests, survivalInventory: nextInv });
     };
 
     const handleStoreItem = (type: BlockType, amount = 1) => {
-      const qty = survivalInventory[type] || 0;
-      const move = Math.min(qty, amount);
-      if (move <= 0) return;
-      setSurvivalInventory((inv) => {
-        const next = { ...inv };
-        const rem = (next[type] || 0) - move;
-        if (rem <= 0) delete next[type];
-        else next[type] = rem;
-        persistCurrentWorldState({ survivalInventory: next });
-        return next;
-      });
-      updateActiveChest((chest) => ({ ...chest, [type]: (chest[type] || 0) + move }));
+      const curInv = latestSaveDataRef.current.survivalInventory || {};
+      const curChest = (latestSaveDataRef.current.chestInventories || {})[chestKey] || {};
+      const res = transferInventoryToChest(curInv, curChest, type, amount, isCreativeMode);
+      if (res.moved <= 0) return;
+      commitChestTransaction(res.nextInv, res.nextChest);
       playPlaceSound(type);
     };
 
     const handleRetrieveItem = (type: BlockType, amount = 1) => {
-      const qty = activeChest[type] || 0;
-      const move = Math.min(qty, amount);
-      if (move <= 0) return;
-      updateActiveChest((chest) => ({ ...chest, [type]: Math.max(0, (chest[type] || 0) - move) }));
-      setSurvivalInventory((inv) => {
-        const next = { ...inv, [type]: (inv[type] || 0) + move };
-        persistCurrentWorldState({ survivalInventory: next });
-        return next;
-      });
+      const curInv = latestSaveDataRef.current.survivalInventory || {};
+      const curChest = (latestSaveDataRef.current.chestInventories || {})[chestKey] || {};
+      const res = transferChestToInventory(curInv, curChest, type, amount);
+      if (res.moved <= 0) return;
+      commitChestTransaction(res.nextInv, res.nextChest);
       playPlaceSound(type);
     };
 
@@ -22913,33 +22823,17 @@ const App: React.FC = () => {
       .sort((a, b) => (chestSortByName ? (BLOCK_NAMES[a] || "").localeCompare(BLOCK_NAMES[b] || "") : 0));
 
     const handleQuickStackMatching = () => {
-      const matchingTypes = playerOwnedTypes.filter((t) => (activeChest[t] || 0) > 0);
-      if (matchingTypes.length === 0) {
+      const curInv = latestSaveDataRef.current.survivalInventory || {};
+      const curChest = (latestSaveDataRef.current.chestInventories || {})[chestKey] || {};
+      const res = quickStackMatchingToChest(curInv, curChest);
+      if (res.movedTypesCount === 0) {
         setHudToast(lang === "es" ? "No hay objetos coincidentes para apilar" : "No matching items to quick-stack");
         setTimeout(() => setHudToast(null), 1800);
         return;
       }
-      const nextInv = { ...survivalInventory };
-      const movedEntries: Record<number, number> = {};
-      for (const t of matchingTypes) {
-        const q = nextInv[t] || 0;
-        if (q > 0) {
-          movedEntries[t] = q;
-          delete nextInv[t];
-        }
-      }
-      setSurvivalInventory(nextInv);
-      persistCurrentWorldState({ survivalInventory: nextInv });
-      updateActiveChest((chest) => {
-        const nextC = { ...chest };
-        Object.entries(movedEntries).forEach(([k, v]) => {
-          const numK = Number(k);
-          nextC[numK] = (nextC[numK] || 0) + v;
-        });
-        return nextC;
-      });
+      commitChestTransaction(res.nextInv, res.nextChest);
       playDropPickupSound();
-      setHudToast(`📦 ${matchingTypes.length} ${lang === "es" ? "tipos apilados al cofre" : "stacks moved to chest"}`);
+      setHudToast(`📦 ${res.movedTypesCount} ${lang === "es" ? "tipos apilados al cofre" : "stacks moved to chest"}`);
       setTimeout(() => setHudToast(null), 1800);
     };
 
@@ -23544,6 +23438,8 @@ const App: React.FC = () => {
         onFrozenZombieDefeated={handleFrozenZombieDefeated}
         onVisitFrozenBiome={handleVisitFrozenBiome}
         onAimedBlockChange={currentWorld?.worldType === "debug" ? setAimedBlockInfo : undefined}
+        initialVillagerStates={currentWorld?.villagerStates}
+        onVillagerStatesChange={handleVillagerStatesChange}
       />
 
       {/* Hardcore Permanent Death Overlay */}

@@ -272,6 +272,7 @@ service cloud.firestore {
              (!('survivalInventory' in data) || data.survivalInventory is map) &&
              (!('chestInventories' in data) || data.chestInventories is map) &&
              (!('furnaceStates' in data) || data.furnaceStates is map) &&
+             (!('villagerStates' in data) || data.villagerStates is map) &&
              (!('seed' in data) || data.seed is number) &&
              (!('activeAddons' in data) || (data.activeAddons is list && data.activeAddons.size() <= 64)) &&
              (!('worldDrops' in data) || (data.worldDrops is list && data.worldDrops.size() <= 128)) &&
@@ -347,6 +348,7 @@ service cloud.firestore {
                            'netherBlockColors',
                            'chestInventories',
                            'furnaceStates',
+                           'villagerStates',
                            'worldDrops',
                            'waypoints',
                            'updatedAt',

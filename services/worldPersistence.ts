@@ -5,6 +5,7 @@ import {
   MinigameConfig,
   OfficialGameMode,
   Vector3D,
+  VillagerPersistedState,
   WorldDifficulty,
   WorldDropData,
   WorldTemplateId,
@@ -51,6 +52,7 @@ export interface World {
   survivalInventory?: Record<number, number>;
   chestInventories?: Record<string, Record<number, number>>;
   furnaceStates?: Record<string, FurnaceStateSnapshot>;
+  villagerStates?: Record<string, VillagerPersistedState>;
   worldDrops?: WorldDropData[];
   toolEnchantments?: Record<number, EnchantmentId[]>;
   equippedArmor?: EquippedArmorState;

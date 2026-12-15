@@ -4,7 +4,7 @@ import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import { Stars, Html } from '@react-three/drei';
 import * as THREE from 'three';
 import { CHUNK_SIZE, WORLD_HEIGHT, BLOCK_COLORS, VIEW_DISTANCE, BLOCK_NAMES, SPAWN_EGG_BY_BLOCK, SPAWN_EGG_LIST, FOOD_STATS, isNonPlaceableItem } from '../constants';
-import { BlockType, EntityType, EntityData, Vector3D, NoiseConfig, PerformanceConfig, CharacterSkinId, CustomCharacterConfig, ActivePlayerInfo, GeminiAgentConfig, GeminiAgentTelemetry, RealmEditorConfig, RealmBatchEditPayload, WorldDropData, EquippedArmorState, PlayerAnimSyncState, OfficialGameMode, ChunkPresetId, TextureProfileId, WorldDifficulty, CustomModeRules, MinigameConfig } from '../types';
+import { BlockType, EntityType, EntityData, Vector3D, NoiseConfig, PerformanceConfig, CharacterSkinId, CustomCharacterConfig, ActivePlayerInfo, GeminiAgentConfig, GeminiAgentTelemetry, RealmEditorConfig, RealmBatchEditPayload, WorldDropData, EquippedArmorState, PlayerAnimSyncState, OfficialGameMode, ChunkPresetId, TextureProfileId, WorldDifficulty, CustomModeRules, MinigameConfig, VillagerPersistedState } from '../types';
 import { playPlaceSound, playBreakSound, playStepSound, resumeAudio, playSleepSound, playHurtSound, playZombieSound, playCreeperSizzle, playExplosionSound, playBowShootSound, updateAmbientEnvironment, playJukeboxMusic, stopJukeboxMusic, stopAllJukeboxMusic, playCatSound, playAttackSwingSound, playMiningTickSound, playIceSkateSound, playDropPickupSound, playCandyCoinSound, setAudioListenerPose, playCreatureSound } from '../services/audioService';
 import { CharacterModel, FirstPersonHand, CHARACTER_SKINS, resolveCharacterSkin } from './CharacterModel';
 import { applyCharacterProceduralPose } from '../services/characterAnimator';
@@ -27,6 +27,16 @@ import {
 import {
   resolveMultiWindowRenderBudget,
 } from '../services/multitaskingRuntime';
+import {
+  applyPersistedStateToEntity,
+  buildVillagerPersistedState,
+  computeVillageResidentAnchors,
+  evaluateVillagerRoutineAndSteering,
+  persistedStateToEntity,
+  resolveVillagerAnchors,
+  VillagerAnchorBundle,
+  VillagerNavigationEnv,
+} from '../services/villagerSystem';
 
 // High-performance bounded height cache (numeric keys avoid template string churn)
 const worldHeightCache = new Map<number, { h: number; biome: string }>();
@@ -1099,6 +1109,8 @@ interface VoxelWorldProps {
     resolutionScale?: number;
     targetFps?: 30 | 45 | 60;
   }) => void;
+  initialVillagerStates?: Record<string, VillagerPersistedState>;
+  onVillagerStatesChange?: (states: Record<string, VillagerPersistedState>) => void;
 }
 
 // Exact physical collision bounds aligned cleanly with each entity model so NO part of any mob penetrates blocks
@@ -1325,6 +1337,15 @@ const Animal = React.memo<{
   const sleepParticleCdRef = useRef(0.4 + Math.random() * 0.6);
   const bedBlockedTimerRef = useRef(0);
   const doorWaypointRef = useRef<{ x: number; z: number } | null>(null);
+  const villagerBlockedTimerRef = useRef(0);
+  const villagerWallSlideSignRef = useRef<1 | -1>(Math.random() < 0.5 ? 1 : -1);
+  const villagerSocialScanRef = useRef<{ ts: number; peers: Array<{ id: string; pos: Vector3D }> }>({ ts: -1, peers: [] });
+  const villagerAnchorsRef = useRef<VillagerAnchorBundle | null>(null);
+  const villagerNavEnvRef = useRef<VillagerNavigationEnv>({
+    getBlockAt: () => BlockType.AIR,
+    isSolid: () => false,
+  });
+  const villagerClaimedBedPosRef = useRef<Vector3D>({ x: 0, y: 0, z: 0 });
 
   // Procedural 60fps limb/head/tail animation refs (zero React re-renders)
   const headGroupRef = useRef<THREE.Group>(null);
@@ -2119,12 +2140,19 @@ const Animal = React.memo<{
       }
     }
 
-    // --- Villager night sleeping & friendly daytime greeting ---
+    // --- Villager structured autonomous routines, obstacle-aware navigation & night sleeping ---
     let villagerNavigatingToBed = false;
+    let villagerControlled = false;
     if (data.type === EntityType.VILLAGER) {
       const sunSin = Math.sin(gameTimeRef.current);
-      const wantsSleep = sunSin < -0.02 && panicTimerRef.current <= 0;
-      const shouldWakeUp = sunSin > 0.04 || panicTimerRef.current > 0;
+      const sunCos = Math.cos(gameTimeRef.current);
+      villagerNavEnvRef.current.getBlockAt = getBlockAtWorld;
+      villagerNavEnvRef.current.isSolid = checkSolidRef.current;
+
+      if (!villagerAnchorsRef.current) {
+        villagerAnchorsRef.current = resolveVillagerAnchors(data);
+      }
+      const anchors = villagerAnchorsRef.current;
 
       const isClaimedBedValid = (bed: NonNullable<typeof claimedBedRef.current>): boolean => {
         const hBlk = getBlockAtWorld(bed.hx, bed.hy, bed.hz);
@@ -2138,7 +2166,6 @@ const Animal = React.memo<{
         return true;
       };
 
-      // Open any closed wooden doors nearby when villager approaches
       const openNearbyDoors = (centerX: number, centerY: number, centerZ: number, radius = 1) => {
         if (!setOpenDoors || !openDoorsRef?.current) return;
         const cyRound = Math.round(centerY);
@@ -2169,11 +2196,33 @@ const Animal = React.memo<{
         }
       };
 
+      // Refresh nearby villager list for plaza socialization every ~0.65s without allocations
+      const nowMs = performance.now();
+      if (entitiesRef?.current && nowMs - villagerSocialScanRef.current.ts > 650) {
+        villagerSocialScanRef.current.ts = nowMs;
+        const peers = villagerSocialScanRef.current.peers;
+        peers.length = 0;
+        const loadedChunks = entitiesRef.current;
+        for (const ck in loadedChunks) {
+          const list = loadedChunks[ck];
+          if (!Array.isArray(list)) continue;
+          for (let idx = 0; idx < list.length; idx++) {
+            const other = list[idx];
+            if (other && other.type === EntityType.VILLAGER && other.id !== data.id) {
+              peers.push({ id: other.id, pos: other.pos });
+            }
+          }
+        }
+      }
+
       if (isVillagerSleepingRef.current) {
         const bed = claimedBedRef.current;
-        if (!bed || shouldWakeUp || !isClaimedBedValid(bed)) {
+        const shouldWake = sunSin > 0.04 || panicTimerRef.current > 0;
+        if (!bed || shouldWake || !isClaimedBedValid(bed)) {
           wakeVillager(true);
+          openNearbyDoors(data.pos.x, data.pos.y, data.pos.z, 2);
         } else {
+          data.routine = 'sleeping';
           data.pos.x = bed.midX;
           data.pos.y = bed.hy + 0.0625;
           data.pos.z = bed.midZ;
@@ -2218,26 +2267,36 @@ const Animal = React.memo<{
         villagerBodyRef.current.scale.set(1, 1, 1);
       }
 
-      if (wantsSleep) {
+      const prelimWantsSleep = sunSin < -0.02 && panicTimerRef.current <= 0;
+      if (prelimWantsSleep) {
         if (claimedBedRef.current && !isClaimedBedValid(claimedBedRef.current)) {
           releaseClaimedBed();
         }
         if (!claimedBedRef.current) {
           bedSearchCdRef.current -= minDelta;
           if (bedSearchCdRef.current <= 0) {
-            bedSearchCdRef.current = 0.9 + Math.random() * 0.5;
-            const vbx = Math.round(data.pos.x);
+            bedSearchCdRef.current = 0.8 + Math.random() * 0.45;
+            // Search around assigned homePos/bedPos first, or current pos
+            const searchOriginX = Math.round(
+              Math.hypot(anchors.bedPos.x - data.pos.x, anchors.bedPos.z - data.pos.z) <= 20
+                ? anchors.bedPos.x
+                : data.pos.x
+            );
+            const searchOriginZ = Math.round(
+              Math.hypot(anchors.bedPos.x - data.pos.x, anchors.bedPos.z - data.pos.z) <= 20
+                ? anchors.bedPos.z
+                : data.pos.z
+            );
             const vby = Math.round(data.pos.y);
-            const vbz = Math.round(data.pos.z);
             let bestScore = Infinity;
             let bestBed: NonNullable<typeof claimedBedRef.current> | null = null;
-            const minScanY = Math.max(1, vby - 5);
-            const maxScanY = Math.min(WORLD_HEIGHT - 2, vby + 5);
+            const minScanY = Math.max(1, vby - 6);
+            const maxScanY = Math.min(WORLD_HEIGHT - 2, vby + 6);
 
             for (let dx = -18; dx <= 18; dx++) {
-              const bx = vbx + dx;
+              const bx = searchOriginX + dx;
               for (let dz = -18; dz <= 18; dz++) {
-                const bz = vbz + dz;
+                const bz = searchOriginZ + dz;
                 const hDistSq = dx * dx + dz * dz;
                 if (hDistSq > 18 * 18) continue;
                 for (let by = minScanY; by <= maxScanY; by++) {
@@ -2266,7 +2325,10 @@ const Animal = React.memo<{
                     const fClaim = globalBedClaims.get(footKey);
                     if ((hClaim && hClaim !== data.id) || (fClaim && fClaim !== data.id)) continue;
 
-                    const score = hDistSq + Math.abs(by - vby) * 6;
+                    const isHomeBed =
+                      (anchors.bedKey && headKey === anchors.bedKey) ||
+                      (Math.abs(bx - anchors.bedPos.x) <= 2.2 && Math.abs(bz - anchors.bedPos.z) <= 2.2);
+                    const score = hDistSq + Math.abs(by - vby) * 6 - (isHomeBed ? 450 : 0);
                     if (score < bestScore) {
                       bestScore = score;
                       bestBed = {
@@ -2278,7 +2340,6 @@ const Animal = React.memo<{
                       };
                     }
                   } else {
-                    // Legacy standalone 1-block BED (only if no BED_HEAD neighbor)
                     const hasHead =
                       getBlockAtWorld(bx, by, bz - 1) === BlockType.BED_HEAD ||
                       getBlockAtWorld(bx, by, bz + 1) === BlockType.BED_HEAD ||
@@ -2312,53 +2373,84 @@ const Animal = React.memo<{
             }
           }
         }
+      } else if (claimedBedRef.current) {
+        releaseClaimedBed();
+      }
 
-        if (claimedBedRef.current) {
-          const bed = claimedBedRef.current;
-          openNearbyDoors(data.pos.x, data.pos.y, data.pos.z, 1);
-
-          const bdx = bed.midX - data.pos.x;
-          const bdz = bed.midZ - data.pos.z;
-          const bDist = Math.hypot(bdx, bdz);
-          const vDiff = Math.abs(data.pos.y - bed.hy);
-
-          if (bDist < 1.35 && vDiff < 1.5) {
-            data.pos.x = bed.midX;
-            data.pos.y = bed.hy + 0.0625;
-            data.pos.z = bed.midZ;
-            velocityY.current = 0;
-            isVillagerSleepingRef.current = true;
-            setIsVillagerSleeping(true);
-            meshRef.current.position.set(bed.midX, bed.hy + 0.0625, bed.midZ);
-            meshRef.current.rotation.set(0, bed.rotY, 0);
-            return;
-          }
-
-          villagerNavigatingToBed = true;
-          isAggro = true;
-          speed = 1.48;
-
-          // If using a door waypoint to get inside a walled cottage, clear it once passed
-          if (doorWaypointRef.current) {
-            const wDist = Math.hypot(doorWaypointRef.current.x - data.pos.x, doorWaypointRef.current.z - data.pos.z);
-            if (wDist < 0.85 || bDist < 2.2) {
-              doorWaypointRef.current = null;
-            }
-          }
-
-          const navX = doorWaypointRef.current ? doorWaypointRef.current.x : bed.midX;
-          const navZ = doorWaypointRef.current ? doorWaypointRef.current.z : bed.midZ;
-          targetRot = Math.atan2(navX - data.pos.x, navZ - data.pos.z);
+      if (claimedBedRef.current && prelimWantsSleep) {
+        const bed = claimedBedRef.current;
+        const bdx = bed.midX - data.pos.x;
+        const bdz = bed.midZ - data.pos.z;
+        const bDist = Math.hypot(bdx, bdz);
+        const vDiff = Math.abs(data.pos.y - bed.hy);
+        if (bDist < 1.35 && vDiff < 1.5) {
+          data.routine = 'sleeping';
+          data.pos.x = bed.midX;
+          data.pos.y = bed.hy + 0.0625;
+          data.pos.z = bed.midZ;
+          velocityY.current = 0;
+          isVillagerSleepingRef.current = true;
+          setIsVillagerSleeping(true);
+          meshRef.current.position.set(bed.midX, bed.hy + 0.0625, bed.midZ);
+          meshRef.current.rotation.set(0, bed.rotY, 0);
+          return;
         }
+        villagerClaimedBedPosRef.current.x = bed.midX;
+        villagerClaimedBedPosRef.current.y = bed.hy;
+        villagerClaimedBedPosRef.current.z = bed.midZ;
+      }
+
+      const decision = evaluateVillagerRoutineAndSteering(
+        {
+          pos: data.pos,
+          rot: data.rot,
+          sunSin,
+          sunCos,
+          panicTimer: panicTimerRef.current,
+          panicDir: panicDirRef.current,
+          anchors,
+          hasClaimedBed: Boolean(claimedBedRef.current && prelimWantsSleep),
+          claimedBedPos: claimedBedRef.current && prelimWantsSleep ? villagerClaimedBedPosRef.current : null,
+          playerPos: pPos,
+          playerDist: dist,
+          otherVillagers: villagerSocialScanRef.current.peers,
+          selfId: data.id,
+          blockedTimer: villagerBlockedTimerRef.current,
+          wallSlideSign: villagerWallSlideSignRef.current,
+          elapsedSec: state.clock.elapsedTime,
+        },
+        villagerNavEnvRef.current
+      );
+
+      data.routine = decision.routine;
+
+      if (decision.needsDoorOpenAroundTarget) {
+        openNearbyDoors(data.pos.x, data.pos.y, data.pos.z, 1);
+      }
+
+      if (decision.wantsSleep && claimedBedRef.current) {
+        villagerNavigatingToBed = true;
+        if (doorWaypointRef.current) {
+          const wDist = Math.hypot(doorWaypointRef.current.x - data.pos.x, doorWaypointRef.current.z - data.pos.z);
+          const bedDist = Math.hypot(claimedBedRef.current.midX - data.pos.x, claimedBedRef.current.midZ - data.pos.z);
+          if (wDist < 0.85 || bedDist < 2.2) {
+            doorWaypointRef.current = null;
+          } else if (decision.speed > 0) {
+            targetRot = Math.atan2(doorWaypointRef.current.x - data.pos.x, doorWaypointRef.current.z - data.pos.z);
+          }
+        }
+      }
+
+      if (decision.routine !== 'wandering_village' || decision.isSteeredAwayFromHazard || decision.forceReturnToVillage) {
+        villagerControlled = true;
+        if (!(villagerNavigatingToBed && doorWaypointRef.current && decision.speed > 0)) {
+          targetRot = decision.targetRot;
+        }
+        speed = decision.speed;
       } else {
-        if (claimedBedRef.current) {
-          releaseClaimedBed();
-        }
-        if (panicTimerRef.current <= 0 && dist < 4.5) {
-          targetRot = Math.atan2(pPos.x - data.pos.x, pPos.z - data.pos.z);
-          data.rot = targetRot;
-          speed = 0;
-        }
+        // Gentle village wander with hazard steering
+        targetRot = decision.targetRot;
+        speed = decision.speed;
       }
     }
 
@@ -2744,7 +2836,7 @@ const Animal = React.memo<{
     }
 
     // Organic wander state machine (idle / graze / walk) & smooth heading interpolation
-    if (!isAggro) {
+    if (!isAggro && !villagerControlled) {
       wanderTimerRef.current -= minDelta;
       if (wanderTimerRef.current <= 0) {
         const roll = Math.random();
@@ -2765,6 +2857,9 @@ const Animal = React.memo<{
         speed = 0;
       }
       targetRot = data.rot;
+    } else if (villagerControlled) {
+      wanderModeRef.current = speed > 0 ? 'walk' : 'idle';
+      data.rot = targetRot;
     } else {
       wanderModeRef.current = 'walk';
       data.rot = targetRot;
@@ -2773,7 +2868,7 @@ const Animal = React.memo<{
     let yawRotDiff = targetRot - meshRef.current.rotation.y;
     while (yawRotDiff > Math.PI) yawRotDiff -= Math.PI * 2;
     while (yawRotDiff < -Math.PI) yawRotDiff += Math.PI * 2;
-    const turnRate = isAggro ? 13 : 8;
+    const turnRate = isAggro || villagerControlled ? 12 : 8;
     const nextYaw = meshRef.current.rotation.y + yawRotDiff * Math.min(1, minDelta * turnRate);
     meshRef.current.rotation.y = nextYaw;
 
@@ -2800,7 +2895,12 @@ const Animal = React.memo<{
         if (wChunk[(wlx * CHUNK_SIZE * WORLD_HEIGHT) + (wwy * CHUNK_SIZE) + wlz] === BlockType.WATER) {
           isInWater = true;
           velocityY.current = Math.max(velocityY.current, 1.9);
-          if (!isAggro && data.type !== EntityType.FROG && Math.random() < 0.08) {
+          if (data.type === EntityType.VILLAGER && villagerAnchorsRef.current) {
+            const vc = villagerAnchorsRef.current.villageCenter;
+            targetRot = Math.atan2(vc.x - data.pos.x, vc.z - data.pos.z);
+            data.rot = targetRot;
+            speed = Math.max(speed, 1.45);
+          } else if (!isAggro && data.type !== EntityType.FROG && Math.random() < 0.08) {
             data.rot += Math.PI * 0.75;
           }
         }
@@ -3006,32 +3106,40 @@ const Animal = React.memo<{
       }
 
       if (!steppedOntoLowLedge) {
-        if (villagerNavigatingToBed && claimedBedRef.current) {
-          // If blocked by a cottage wall while seeking bed, look for the cottage door to route inside
-          bedBlockedTimerRef.current += minDelta;
-          if (!doorWaypointRef.current && bedBlockedTimerRef.current > 0.35) {
-            const bed = claimedBedRef.current;
-            let bestDoorDist = Infinity;
-            let bestDoor: { x: number; z: number } | null = null;
-            const searchCx = Math.round((data.pos.x + bed.midX) * 0.5);
-            const searchCz = Math.round((data.pos.z + bed.midZ) * 0.5);
-            const searchY = Math.round(bed.hy);
-            for (let sx = -7; sx <= 7; sx++) {
-              for (let sz = -7; sz <= 7; sz++) {
-                const wx = searchCx + sx;
-                const wz = searchCz + sz;
-                if (getBlockAtWorld(wx, searchY, wz) === BlockType.DOOR) {
-                  const d = Math.hypot(wx - data.pos.x, wz - data.pos.z);
-                  if (d > 0.9 && d < bestDoorDist) {
-                    bestDoorDist = d;
-                    bestDoor = { x: wx, z: wz };
+        if (data.type === EntityType.VILLAGER) {
+          villagerBlockedTimerRef.current += minDelta;
+          if (villagerBlockedTimerRef.current > 1.2) {
+            villagerWallSlideSignRef.current = villagerWallSlideSignRef.current === 1 ? -1 : 1;
+            data.rot += Math.PI * 0.45 * villagerWallSlideSignRef.current;
+            villagerBlockedTimerRef.current = 0.25;
+          }
+          if (villagerNavigatingToBed && claimedBedRef.current) {
+            // If blocked by a cottage wall while seeking bed, look for the cottage door to route inside
+            bedBlockedTimerRef.current += minDelta;
+            if (!doorWaypointRef.current && bedBlockedTimerRef.current > 0.35) {
+              const bed = claimedBedRef.current;
+              let bestDoorDist = Infinity;
+              let bestDoor: { x: number; z: number } | null = null;
+              const searchCx = Math.round((data.pos.x + bed.midX) * 0.5);
+              const searchCz = Math.round((data.pos.z + bed.midZ) * 0.5);
+              const searchY = Math.round(bed.hy);
+              for (let sx = -7; sx <= 7; sx++) {
+                for (let sz = -7; sz <= 7; sz++) {
+                  const wx = searchCx + sx;
+                  const wz = searchCz + sz;
+                  if (getBlockAtWorld(wx, searchY, wz) === BlockType.DOOR) {
+                    const d = Math.hypot(wx - data.pos.x, wz - data.pos.z);
+                    if (d > 0.9 && d < bestDoorDist) {
+                      bestDoorDist = d;
+                      bestDoor = { x: wx, z: wz };
+                    }
                   }
                 }
               }
-            }
-            if (bestDoor) {
-              doorWaypointRef.current = bestDoor;
-              bedBlockedTimerRef.current = 0;
+              if (bestDoor) {
+                doorWaypointRef.current = bestDoor;
+                bedBlockedTimerRef.current = 0;
+              }
             }
           }
         }
@@ -3064,14 +3172,21 @@ const Animal = React.memo<{
           if (canStepJump && velocityY.current <= 0.1) {
             velocityY.current = 7.8;
           } else if (!isAggro) {
-            data.rot += Math.PI * 0.55;
+            data.rot += Math.PI * 0.55 * (data.type === EntityType.VILLAGER ? villagerWallSlideSignRef.current : 1);
           }
         } else if (!isAggro) {
-          data.rot += Math.PI * 0.55;
+          data.rot += Math.PI * 0.55 * (data.type === EntityType.VILLAGER ? villagerWallSlideSignRef.current : 1);
         }
+      } else if (data.type === EntityType.VILLAGER) {
+        villagerBlockedTimerRef.current = Math.max(0, villagerBlockedTimerRef.current - minDelta * 2);
       }
-    } else if (villagerNavigatingToBed) {
-      bedBlockedTimerRef.current = 0;
+    } else {
+      if (data.type === EntityType.VILLAGER) {
+        villagerBlockedTimerRef.current = Math.max(0, villagerBlockedTimerRef.current - minDelta * 2);
+      }
+      if (villagerNavigatingToBed) {
+        bedBlockedTimerRef.current = 0;
+      }
     }
 
     data.pos.x = nextX;
@@ -7576,6 +7691,8 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
     isCompactPopupWindow = false,
     ramTierGb = 6,
     onPerfTelemetry,
+    initialVillagerStates,
+    onVillagerStatesChange,
 }) => {
   const [isVisibilitySuspended, setIsVisibilitySuspended] = useState<boolean>(() =>
     typeof document !== 'undefined' ? Boolean(document.hidden) : false
@@ -7847,6 +7964,23 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
     label: string;
   }>>([]);
 
+  const villagerStatesRef = useRef<Record<string, VillagerPersistedState>>(
+    initialVillagerStates ? { ...initialVillagerStates } : {}
+  );
+  const onVillagerStatesChangeRef = useRef(onVillagerStatesChange);
+  onVillagerStatesChangeRef.current = onVillagerStatesChange;
+
+  const emitVillagerStates = useCallback(() => {
+    if (!onVillagerStatesChangeRef.current) return;
+    const copy: Record<string, VillagerPersistedState> = {};
+    for (const id in villagerStatesRef.current) {
+      if (Object.prototype.hasOwnProperty.call(villagerStatesRef.current, id)) {
+        copy[id] = { ...villagerStatesRef.current[id] };
+      }
+    }
+    onVillagerStatesChangeRef.current(copy);
+  }, []);
+
   useEffect(() => {
     chunksRef.current = {};
     entitiesRef.current = {};
@@ -7874,10 +8008,49 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
     lastGenerationCoords.current = { x: NaN, z: NaN };
     pendingChunksRef.current = [];
     worldDropsRef.current = Array.isArray(initialWorldDrops) ? initialWorldDrops.map((d) => ({ ...d })) : [];
+    villagerStatesRef.current = initialVillagerStates ? { ...initialVillagerStates } : {};
     activeBreakRef.current = null;
     isHoldingBreakRef.current = false;
     clearNoiseCaches();
   }, [dimension, worldId, seed]);
+
+  // Periodically snapshot active villager coordinates, home bindings, and routines into villagerStatesRef
+  useEffect(() => {
+    if (activeDimension !== 'overworld') return;
+    const syncVillagers = () => {
+      const loaded = entitiesRef.current;
+      let changed = false;
+      for (const ck in loaded) {
+        const list = loaded[ck];
+        if (!Array.isArray(list)) continue;
+        for (let i = 0; i < list.length; i++) {
+          const ent = list[i];
+          if (!ent || ent.type !== EntityType.VILLAGER) continue;
+          const nextState = buildVillagerPersistedState(ent);
+          const prev = villagerStatesRef.current[ent.id];
+          if (
+            !prev ||
+            Math.abs(prev.pos.x - nextState.pos.x) > 0.25 ||
+            Math.abs(prev.pos.z - nextState.pos.z) > 0.25 ||
+            Math.abs(prev.pos.y - nextState.pos.y) > 0.25 ||
+            prev.routine !== nextState.routine ||
+            prev.bedKey !== nextState.bedKey
+          ) {
+            villagerStatesRef.current[ent.id] = nextState;
+            changed = true;
+          }
+        }
+      }
+      if (changed) {
+        emitVillagerStates();
+      }
+    };
+    const timer = setInterval(syncVillagers, 1800);
+    return () => {
+      syncVillagers();
+      clearInterval(timer);
+    };
+  }, [activeDimension, emitVillagerStates]);
 
   const spawnWorldDrops = useCallback((items: Array<{ type: BlockType; count: number }>, origin: Vector3D) => {
     if (!Array.isArray(items) || items.length === 0) return;
@@ -10161,6 +10334,7 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
               eType = EntityType.FROG;
             }
 
+            let villagerSlot = 0;
             if (hasVillageResidents && villageInfo) {
               const vY = villageInfo.villageY + 0.5;
               const abandonedGuard = villageInfo.isFrozen && villageInfo.isAbandonedFrozen;
@@ -10175,6 +10349,7 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
                   wx = cx * CHUNK_SIZE + 4.5;
                   wz = cz * CHUNK_SIZE + 7.5;
                   h = vY;
+                  villagerSlot = 0;
                 } else {
                   eType = abandonedGuard ? EntityType.SNOW_SKELETON : EntityType.CAT;
                   wx = cx * CHUNK_SIZE + 10.5;
@@ -10187,11 +10362,13 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
                   wx = cx * CHUNK_SIZE + 7.5;
                   wz = cz * CHUNK_SIZE + 6.5;
                   h = vY;
+                  villagerSlot = 0;
                 } else {
                   eType = abandonedGuard ? EntityType.FROZEN_ZOMBIE : EntityType.VILLAGER;
                   wx = cx * CHUNK_SIZE + 7.5;
                   wz = cz * CHUNK_SIZE + 9.2;
                   h = vY;
+                  villagerSlot = 1;
                 }
               } else if (villageInfo.rcx === 1 && villageInfo.rcz === 0) {
                 if (i === 0) {
@@ -10199,29 +10376,56 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
                   wx = cx * CHUNK_SIZE + 8.5;
                   wz = cz * CHUNK_SIZE + 6.5;
                   h = vY;
+                  villagerSlot = 0;
                 } else {
                   eType = abandonedGuard ? EntityType.FROZEN_ZOMBIE : EntityType.VILLAGER;
                   wx = cx * CHUNK_SIZE + 8.5;
                   wz = cz * CHUNK_SIZE + 9.2;
                   h = vY;
+                  villagerSlot = 1;
                 }
               } else {
                 eType = abandonedGuard ? EntityType.FROZEN_ZOMBIE : EntityType.VILLAGER;
                 wx = cx * CHUNK_SIZE + 7.5;
                 wz = cz * CHUNK_SIZE + 9.5;
                 h = vY;
+                villagerSlot = i;
               }
             } else if (bInfo.h < 56 && !(eType === EntityType.FROG && bInfo.h >= 55)) {
               // Avoid spawning land passive mobs submerged underwater in deep lakes/seas
               continue;
             }
-            
-            chunkEntities.push({
-                id: `${villageInfo?.isAbandonedFrozen ? 'frozen_abandoned' : 'passive'}_${cx},${cz},${i}`,
-                type: eType,
-                pos: { x: wx, y: h, z: wz },
-                rot: rRot * Math.PI * 2
-            });
+
+            const entId = `${villageInfo?.isAbandonedFrozen ? 'frozen_abandoned' : 'passive'}_${cx},${cz},${i}`;
+            let entData: EntityData = {
+              id: entId,
+              type: eType,
+              pos: { x: wx, y: h, z: wz },
+              rot: rRot * Math.PI * 2,
+            };
+
+            if (eType === EntityType.VILLAGER) {
+              if (villageInfo) {
+                const anchors = computeVillageResidentAnchors(villageInfo, villagerSlot);
+                entData.profession = anchors.profession;
+                entData.routine = 'wandering_village';
+                entData.villageCenter = { ...anchors.villageCenter };
+                entData.homePos = { ...anchors.homePos };
+                entData.workPos = { ...anchors.workPos };
+                entData.plazaPos = { ...anchors.plazaPos };
+                entData.doorPos = { ...anchors.doorPos };
+                entData.bedPos = { ...anchors.bedPos };
+                entData.bedKey = anchors.bedKey;
+              }
+              const savedV = villagerStatesRef.current[entId];
+              if (savedV) {
+                entData = applyPersistedStateToEntity(entData, savedV);
+              } else {
+                villagerStatesRef.current[entId] = buildVillagerPersistedState(entData);
+              }
+            }
+
+            chunkEntities.push(entData);
         }
     }
 
@@ -10269,8 +10473,31 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
         }
     }
 
+    // Restore persisted spawn-egg or cross-chunk villagers belonging to this chunk if not already spawned
+    const existingIds = new Set(chunkEntities.map((e) => e.id));
+    for (const vId in villagerStatesRef.current) {
+      if (!Object.prototype.hasOwnProperty.call(villagerStatesRef.current, vId)) continue;
+      if (existingIds.has(vId)) continue;
+      const vs = villagerStatesRef.current[vId];
+      const vcx = Math.floor(vs.pos.x / CHUNK_SIZE);
+      const vcz = Math.floor(vs.pos.z / CHUNK_SIZE);
+      if (vcx === cx && vcz === cz) {
+        let alreadyActive = false;
+        for (const ck in entitiesRef.current) {
+          if (entitiesRef.current[ck]?.some((e) => e.id === vId)) {
+            alreadyActive = true;
+            break;
+          }
+        }
+        if (!alreadyActive) {
+          chunkEntities.push(persistedStateToEntity(vs));
+          existingIds.add(vId);
+        }
+      }
+    }
+
     return chunkEntities;
-  }, [isFlatWorld, worldId]);
+  }, [isFlatWorld, worldId, activeDimension]);
 
   const generateEntities = useCallback((cx: number, cz: number) => {
     const k = `${cx},${cz}`;
@@ -10360,6 +10587,18 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
         Math.abs(cx - ccx) <= 1 &&
         Math.abs(cz - ccz) <= 1;
       if (farFromPlayer && !nearAutonomousAgent) {
+        const unloadingEnts = entitiesRef.current[key];
+        if (Array.isArray(unloadingEnts)) {
+          let updatedVillagers = false;
+          for (let i = 0; i < unloadingEnts.length; i++) {
+            const ent = unloadingEnts[i];
+            if (ent && ent.type === EntityType.VILLAGER) {
+              villagerStatesRef.current[ent.id] = buildVillagerPersistedState(ent);
+              updatedVillagers = true;
+            }
+          }
+          if (updatedVillagers) emitVillagerStates();
+        }
         delete chunksRef.current[key];
         delete entitiesRef.current[key];
       }
@@ -11931,6 +12170,37 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
         pos: { x: spawnTarget.x, y: spawnTarget.y, z: spawnTarget.z },
         rot: Math.random() * Math.PI * 2
       };
+      if (spawnMobType === EntityType.VILLAGER) {
+        const spawnCx = Math.floor(spawnTarget.x / CHUNK_SIZE);
+        const spawnCz = Math.floor(spawnTarget.z / CHUNK_SIZE);
+        const nearbyVillage = getVillageLayoutInfo(
+          spawnCx,
+          spawnCz,
+          getNoiseForWorld(worldId).seed,
+          isFlatWorld,
+          activeDimension
+        );
+        if (nearbyVillage) {
+          const anchors = computeVillageResidentAnchors(nearbyVillage, 0);
+          newEntity.profession = 'villager';
+          newEntity.routine = 'wandering_village';
+          newEntity.villageCenter = { ...anchors.villageCenter };
+          newEntity.plazaPos = { ...anchors.plazaPos };
+          newEntity.homePos = { ...spawnTarget };
+          newEntity.workPos = { ...spawnTarget };
+          newEntity.doorPos = { ...anchors.doorPos };
+          newEntity.bedPos = { ...anchors.bedPos };
+        } else {
+          newEntity.profession = 'villager';
+          newEntity.routine = 'wandering_village';
+          newEntity.villageCenter = { ...spawnTarget };
+          newEntity.homePos = { ...spawnTarget };
+          newEntity.workPos = { ...spawnTarget };
+          newEntity.plazaPos = { ...spawnTarget };
+        }
+        villagerStatesRef.current[newMobId] = buildVillagerPersistedState(newEntity);
+        emitVillagerStates();
+      }
       setEntities(prev => {
         const list = [...(prev[spawnChunkKey] || []), newEntity];
         const next = { ...prev, [spawnChunkKey]: list };
@@ -13657,6 +13927,10 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
   }, [voxelActionsRef, performMeleeAttack, executePlace, executeBreak, checkSolid, isFlatWorld, externalMoveVectorRef, moveVector, playerPoseRef, isJumping, activeDimension]);
 
   const removeEntity = useCallback((id: string) => {
+    if (villagerStatesRef.current[id]) {
+      delete villagerStatesRef.current[id];
+      emitVillagerStates();
+    }
     setEntities(prev => {
       const next: Record<string, EntityData[]> = {};
       let changed = false;
@@ -13674,7 +13948,7 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
       }
       return prev;
     });
-  }, []);
+  }, [emitVillagerStates]);
 
   const spawnArrow = useCallback((pos: { x: number, y: number, z: number }, dir: THREE.Vector3) => {
     const cx = Math.floor(pos.x / CHUNK_SIZE);
@@ -13764,17 +14038,34 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
     const realmToolArmed = !!(realmCfgNow?.enabled && realmCfgNow.tool !== 'none');
 
     if (isSurvivalBreak && !realmToolArmed && button === 0 && interactionModeRef.current === 'break') {
-      // Immediate start of continuous progressive mining in break mode
-      isHoldingBreakRef.current = true;
-      pointerGestureRef.current = {
-        startX: clientX,
-        startY: clientY,
-        point: pos.clone(),
-        normal: normal.clone(),
-        resolved: false,
-        timeoutId: null,
+      const probeTapBlock = (off: number): BlockType => {
+        const bx = Math.round(pos.x - normal.x * off);
+        const by = Math.round(pos.y - normal.y * off);
+        const bz = Math.round(pos.z - normal.z * off);
+        if (by < 0 || by >= WORLD_HEIGHT) return BlockType.AIR;
+        const tc = chunksRef.current[`${Math.floor(bx / CHUNK_SIZE)},${Math.floor(bz / CHUNK_SIZE)}`];
+        if (!tc) return BlockType.AIR;
+        const tlx = ((bx % CHUNK_SIZE) + CHUNK_SIZE) % CHUNK_SIZE;
+        const tlz = ((bz % CHUNK_SIZE) + CHUNK_SIZE) % CHUNK_SIZE;
+        return tc[(tlx * CHUNK_SIZE * WORLD_HEIGHT) + (by * CHUNK_SIZE) + tlz] as BlockType;
       };
-      return;
+      let tappedBlk = probeTapBlock(0.1);
+      if (tappedBlk === BlockType.AIR) tappedBlk = probeTapBlock(0.02);
+
+      if (!isInteractiveBlock(tappedBlk)) {
+        // Immediate start of continuous progressive mining in break mode for non-interactive blocks;
+        // interactive blocks (Chest, Furnace, Crafting Table, Door, Bed) defer to the 180ms gesture so quick tap opens them.
+        isHoldingBreakRef.current = true;
+        pointerGestureRef.current = {
+          startX: clientX,
+          startY: clientY,
+          point: pos.clone(),
+          normal: normal.clone(),
+          resolved: false,
+          timeoutId: null,
+        };
+        return;
+      }
     }
 
     const timeoutId = setTimeout(() => {

@@ -9,6 +9,7 @@ import type {
   WorldTemplateId,
 } from "../types";
 import type { World, FurnaceStateSnapshot } from "./worldPersistence";
+import { sanitizeVillagerStates } from "./villagerSystem";
 
 const DB_NAME = "infdev_remake_idb_v1";
 const DB_VERSION = 1;
@@ -254,6 +255,7 @@ export function repairWorldRecord(
   const survivalInventory = sanitizeInventory(raw.survivalInventory);
   const chestInventories = sanitizeChests(raw.chestInventories);
   const furnaceStates = sanitizeFurnaces(raw.furnaceStates);
+  const villagerStates = sanitizeVillagerStates(raw.villagerStates);
 
   const armor = raw.equippedArmor && typeof raw.equippedArmor === "object"
     ? {
@@ -302,6 +304,7 @@ export function repairWorldRecord(
     survivalInventory,
     chestInventories,
     furnaceStates,
+    villagerStates,
     worldDrops,
     toolEnchantments,
     equippedArmor: armor,
@@ -378,6 +381,7 @@ export function mergeSingleWorldSafe(localW: World | undefined, cloudW: World | 
   const mergedColors = { ...(secondary.blockColors || {}), ...(primary.blockColors || {}) };
   const mergedChests = { ...(secondary.chestInventories || {}), ...(primary.chestInventories || {}) };
   const mergedFurnaces = { ...(secondary.furnaceStates || {}), ...(primary.furnaceStates || {}) };
+  const mergedVillagers = { ...(secondary.villagerStates || {}), ...(primary.villagerStates || {}) };
 
   const wpMap = new Map<string, any>();
   for (const w of secondary.waypoints || []) {
@@ -400,6 +404,7 @@ export function mergeSingleWorldSafe(localW: World | undefined, cloudW: World | 
     blockColors: mergedColors,
     chestInventories: mergedChests,
     furnaceStates: mergedFurnaces,
+    villagerStates: mergedVillagers,
     waypoints: Array.from(wpMap.values()),
     survivalInventory: inv || {},
     toolEnchantments:

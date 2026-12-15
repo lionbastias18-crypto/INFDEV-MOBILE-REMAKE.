@@ -229,11 +229,46 @@ export enum EntityType {
   CHICKEN = 'CHICKEN'
 }
 
+export type VillagerProfession = 'farmer' | 'blacksmith' | 'librarian' | 'cleric' | 'villager';
+
+export type VillagerRoutineState =
+  | 'working'
+  | 'socializing'
+  | 'returning_home'
+  | 'sleeping'
+  | 'wandering_village'
+  | 'fleeing';
+
+export interface VillagerPersistedState {
+  id: string;
+  pos: Vector3D;
+  rot: number;
+  profession: VillagerProfession;
+  routine: VillagerRoutineState;
+  villageCenter: Vector3D;
+  homePos: Vector3D;
+  workPos: Vector3D;
+  plazaPos: Vector3D;
+  doorPos?: Vector3D;
+  bedPos?: Vector3D;
+  bedKey?: string;
+  updatedAt: number;
+}
+
 export interface EntityData {
   id: string;
   type: EntityType;
   pos: Vector3D;
   rot: number;
+  profession?: VillagerProfession;
+  routine?: VillagerRoutineState;
+  villageCenter?: Vector3D;
+  homePos?: Vector3D;
+  workPos?: Vector3D;
+  plazaPos?: Vector3D;
+  doorPos?: Vector3D;
+  bedPos?: Vector3D;
+  bedKey?: string;
 }
 
 export enum ToolType {
