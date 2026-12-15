@@ -351,11 +351,17 @@ describe("4. Owner RBAC, Email Privacy & No-RTX / No-Secrets Static Guard", () =
       );
     }
 
-    // Confirm existing p12 signing artifact was preserved intact on disk
-    assert.equal(
-      fs.existsSync(path.join(repoRoot, "android/app/alpha-update-signing.p12")),
-      true
-    );
+    // Verify Android signing is env-parameterized and secrets/keystores are ignored by git
+    const buildGradle = fs.readFileSync(path.join(repoRoot, "android/app/build.gradle"), "utf8");
+    assert.equal(buildGradle.includes("ANDROID_KEYSTORE_PATH"), true);
+    assert.equal(buildGradle.includes("ANDROID_KEYSTORE_PASSWORD"), true);
+    assert.equal(buildGradle.includes("ANDROID_KEY_ALIAS"), true);
+    assert.equal(buildGradle.includes("ANDROID_KEY_PASSWORD"), true);
+
+    const gitignore = fs.readFileSync(path.join(repoRoot, ".gitignore"), "utf8");
+    assert.equal(gitignore.includes("*.p12"), true);
+    assert.equal(gitignore.includes("*.keystore"), true);
+    assert.equal(gitignore.includes(".env"), true);
   });
 });
 
