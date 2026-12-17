@@ -205,7 +205,9 @@ export enum BlockType {
   FROST_ICE = 205,
   SNOW_BRICK = 206,
   BUCKET_MILK = 207,
-  LEATHER = 208
+  LEATHER = 208,
+  EMERALD = 209,
+  EMERALD_ORE = 210
 }
 
 export enum EntityType {
@@ -239,6 +241,18 @@ export type VillagerRoutineState =
   | 'wandering_village'
   | 'fleeing';
 
+export interface VillagerTradeOffer {
+  id: string;
+  minLevel: number;
+  costItem: BlockType;
+  costCount: number;
+  rewardItem: BlockType;
+  rewardCount: number;
+  maxUses: number;
+  uses: number;
+  xpReward: number;
+}
+
 export interface VillagerPersistedState {
   id: string;
   pos: Vector3D;
@@ -252,6 +266,9 @@ export interface VillagerPersistedState {
   doorPos?: Vector3D;
   bedPos?: Vector3D;
   bedKey?: string;
+  tradeLevel?: number;
+  tradeXp?: number;
+  tradeOffers?: VillagerTradeOffer[];
   updatedAt: number;
 }
 
@@ -269,6 +286,9 @@ export interface EntityData {
   doorPos?: Vector3D;
   bedPos?: Vector3D;
   bedKey?: string;
+  tradeLevel?: number;
+  tradeXp?: number;
+  tradeOffers?: VillagerTradeOffer[];
 }
 
 export enum ToolType {

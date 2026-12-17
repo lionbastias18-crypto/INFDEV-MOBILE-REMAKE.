@@ -109,7 +109,7 @@ const createProceduralTexture = (
     ctx.fillStyle = '#7d7d7d';
     ctx.fillRect(0, 0, 16, 16);
     drawNoise(35);
-  } else if (blockType === BlockType.COAL_ORE || blockType === BlockType.IRON_ORE || blockType === BlockType.GOLD_ORE || blockType === BlockType.REDSTONE_ORE || blockType === BlockType.DIAMOND_ORE || blockType === BlockType.COPPER_ORE || blockType === BlockType.SULFUR) {
+  } else if (blockType === BlockType.COAL_ORE || blockType === BlockType.IRON_ORE || blockType === BlockType.GOLD_ORE || blockType === BlockType.REDSTONE_ORE || blockType === BlockType.DIAMOND_ORE || blockType === BlockType.COPPER_ORE || blockType === BlockType.SULFUR || blockType === BlockType.EMERALD_ORE) {
     // Stone base for all ores
     ctx.fillStyle = '#7d7d7d';
     ctx.fillRect(0, 0, 16, 16);
@@ -1377,6 +1377,18 @@ const createProceduralTexture = (
     ctx.fillRect(3, 5, 10, 5);
     ctx.fillStyle = cHi;
     ctx.fillRect(4, 6, 8, 2);
+  } else if (blockType === BlockType.EMERALD) {
+    ctx.clearRect(0, 0, 16, 16);
+    ctx.fillStyle = '#047857';
+    ctx.fillRect(5, 2, 6, 12);
+    ctx.fillRect(4, 4, 8, 8);
+    ctx.fillStyle = '#10b981';
+    ctx.fillRect(5, 3, 6, 10);
+    ctx.fillRect(4, 5, 8, 6);
+    ctx.fillStyle = '#6ee7b7';
+    ctx.fillRect(6, 4, 3, 6);
+    ctx.fillStyle = '#ecfdf5';
+    ctx.fillRect(6, 4, 2, 2);
   } else if (blockType === BlockType.APPLE) {
     ctx.clearRect(0, 0, 16, 16);
     ctx.fillStyle = '#78350f';
@@ -1901,7 +1913,8 @@ export const TextureCache = {
         blockType === BlockType.GOLD_ORE ||
         blockType === BlockType.DIAMOND_ORE ||
         blockType === BlockType.COPPER_ORE ||
-        blockType === BlockType.COPPER_BLOCK;
+        blockType === BlockType.COPPER_BLOCK ||
+        blockType === BlockType.EMERALD_ORE;
 
       if (blockType === BlockType.WATER) {
         material = createProfileMaterial(
@@ -1979,9 +1992,14 @@ export const TextureCache = {
           { map: side, emissive: '#22d3ee', emissiveIntensity: 0.55, transparent: true, opacity: 0.92 },
           profile
         );
-      } else if (blockType === BlockType.DIAMOND_ORE) {
+      } else if (blockType === BlockType.DIAMOND_ORE || blockType === BlockType.EMERALD_ORE) {
         material = createProfileMaterial(
-          { map: side, emissive: '#4cebeb', emissiveIntensity: 0.14, isMetallicOre: true },
+          {
+            map: side,
+            emissive: blockType === BlockType.EMERALD_ORE ? '#10b981' : '#4cebeb',
+            emissiveIntensity: 0.14,
+            isMetallicOre: true,
+          },
           profile
         );
       } else if (blockType === BlockType.TORCH) {
@@ -2046,6 +2064,7 @@ export const TextureCache = {
         blockType === BlockType.RAW_MUTTON || blockType === BlockType.COOKED_MUTTON ||
         blockType === BlockType.RAW_CHICKEN || blockType === BlockType.COOKED_CHICKEN ||
         blockType === BlockType.ROTTEN_FLESH ||
+        blockType === BlockType.EMERALD ||
         (blockType >= BlockType.FROST_SHARD && blockType <= BlockType.CANDY_COIN_TOKEN) ||
         Boolean(SPAWN_EGG_BY_BLOCK[blockType])
       ) {
@@ -2070,6 +2089,7 @@ export const TextureCache = {
           blockType === BlockType.RAW_IRON || blockType === BlockType.IRON_INGOT ||
           blockType === BlockType.RAW_GOLD || blockType === BlockType.GOLD_INGOT ||
           blockType === BlockType.RAW_COPPER || blockType === BlockType.COPPER_INGOT ||
+          blockType === BlockType.EMERALD ||
           blockType === BlockType.APPLE || blockType === BlockType.WHEAT || blockType === BlockType.BREAD ||
           blockType === BlockType.RAW_PORK || blockType === BlockType.COOKED_PORK ||
           blockType === BlockType.RAW_MUTTON || blockType === BlockType.COOKED_MUTTON ||

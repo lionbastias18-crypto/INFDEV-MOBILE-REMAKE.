@@ -292,6 +292,9 @@ export function getBaseBlockBreakDurationMs(blockType: BlockType, heldTool: Bloc
     case BlockType.END_STONE:
       baseMs = 1220;
       break;
+    case BlockType.EMERALD_ORE:
+      baseMs = 1320;
+      break;
     case BlockType.OBSIDIAN:
       baseMs = 2600;
       break;
@@ -333,6 +336,7 @@ export function getBaseBlockBreakDurationMs(blockType: BlockType, heldTool: Bloc
     blockType === BlockType.GOLD_ORE ||
     blockType === BlockType.REDSTONE_ORE ||
     blockType === BlockType.DIAMOND_ORE ||
+    blockType === BlockType.EMERALD_ORE ||
     blockType === BlockType.COPPER_ORE ||
     blockType === BlockType.OBSIDIAN ||
     blockType === BlockType.ICE ||
@@ -399,6 +403,7 @@ const SILK_TOUCH_PRESERVED_BLOCKS = new Set<BlockType>([
   BlockType.IRON_ORE,
   BlockType.GOLD_ORE,
   BlockType.DIAMOND_ORE,
+  BlockType.EMERALD_ORE,
   BlockType.REDSTONE_ORE,
   BlockType.COPPER_ORE,
   BlockType.NETHER_QUARTZ_ORE,
@@ -418,12 +423,56 @@ const FORTUNE_SCALABLE_RESOURCES = new Set<BlockType>([
   BlockType.RAW_GOLD,
   BlockType.RAW_COPPER,
   BlockType.DIAMOND_ORE,
+  BlockType.EMERALD,
   BlockType.REDSTONE,
   BlockType.WHEAT,
   BlockType.APPLE,
   BlockType.FROST_SHARD,
   BlockType.SNOW,
 ]);
+
+export function getPickaxeTierLevel(heldTool: BlockType): number {
+  if (heldTool === BlockType.DIAMOND_PICKAXE || heldTool === BlockType.FROST_PICKAXE) return 4;
+  if (heldTool === BlockType.IRON_PICKAXE) return 3;
+  if (heldTool === BlockType.PICKAXE || heldTool === BlockType.GOLD_PICKAXE) return 2;
+  if (heldTool === BlockType.WOOD_PICKAXE) return 1;
+  return 0;
+}
+
+export function getRequiredPickaxeTier(blockType: BlockType): number {
+  if (blockType === BlockType.OBSIDIAN) return 4;
+  if (
+    blockType === BlockType.GOLD_ORE ||
+    blockType === BlockType.REDSTONE_ORE ||
+    blockType === BlockType.DIAMOND_ORE ||
+    blockType === BlockType.EMERALD_ORE
+  ) {
+    return 3;
+  }
+  if (blockType === BlockType.IRON_ORE || blockType === BlockType.COPPER_ORE) {
+    return 2;
+  }
+  if (
+    blockType === BlockType.STONE ||
+    blockType === BlockType.COBBLESTONE ||
+    blockType === BlockType.SANDSTONE ||
+    blockType === BlockType.CHISELED_SANDSTONE ||
+    blockType === BlockType.COAL_ORE ||
+    blockType === BlockType.FURNACE ||
+    blockType === BlockType.NETHER_QUARTZ_ORE ||
+    blockType === BlockType.NETHER_BRICKS ||
+    blockType === BlockType.END_STONE
+  ) {
+    return 1;
+  }
+  return 0;
+}
+
+export function canToolHarvestBlockDrops(blockType: BlockType, heldTool: BlockType): boolean {
+  const reqTier = getRequiredPickaxeTier(blockType);
+  if (reqTier <= 0) return true;
+  return getPickaxeTierLevel(heldTool) >= reqTier;
+}
 
 export function getEnchantedBlockDrops(
   brokenBlock: BlockType,

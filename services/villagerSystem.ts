@@ -7,6 +7,7 @@ import {
   VillagerProfession,
   VillagerRoutineState,
 } from '../types';
+import { resolveVillagerTradeState, sanitizeVillagerTradeOffers } from './villagerTrading';
 
 export interface VillageStructureLayout {
   centerCx: number;
@@ -641,6 +642,7 @@ export function buildVillagerPersistedState(
 ): VillagerPersistedState | null {
   if (!entity || entity.type !== EntityType.VILLAGER || !isFiniteVec3(entity.pos)) return null;
   const anchors = resolveVillagerAnchors(entity);
+  const tradeState = resolveVillagerTradeState({ ...entity, profession: anchors.profession });
   return {
     id: entity.id,
     pos: cloneVec3(entity.pos),
@@ -659,6 +661,9 @@ export function buildVillagerPersistedState(
     doorPos: cloneVec3(anchors.doorPos),
     bedPos: cloneVec3(anchors.bedPos),
     bedKey: anchors.bedKey || '',
+    tradeLevel: tradeState.tradeLevel,
+    tradeXp: tradeState.tradeXp,
+    tradeOffers: tradeState.tradeOffers,
     updatedAt: now,
   };
 }
@@ -685,6 +690,11 @@ export function sanitizeVillagerStates(raw: unknown): Record<string, VillagerPer
     const routine: VillagerRoutineState = VALID_ROUTINES.has(e.routine as VillagerRoutineState)
       ? (e.routine as VillagerRoutineState)
       : 'wandering_village';
+    const tradeXp = typeof e.tradeXp === 'number' && Number.isFinite(e.tradeXp) ? Math.max(0, Math.floor(e.tradeXp)) : 0;
+    const tradeLevel = typeof e.tradeLevel === 'number' && Number.isFinite(e.tradeLevel)
+      ? Math.max(1, Math.min(5, Math.floor(e.tradeLevel)))
+      : 1;
+    const tradeOffers = sanitizeVillagerTradeOffers(e.tradeOffers, profession);
     out[id] = {
       id,
       pos: cloneVec3(safePos),
@@ -698,6 +708,9 @@ export function sanitizeVillagerStates(raw: unknown): Record<string, VillagerPer
       ...(isFiniteVec3(e.doorPos) ? { doorPos: cloneVec3(e.doorPos) } : {}),
       ...(isFiniteVec3(e.bedPos) ? { bedPos: cloneVec3(e.bedPos) } : {}),
       ...(typeof e.bedKey === 'string' && e.bedKey ? { bedKey: e.bedKey } : {}),
+      tradeLevel,
+      tradeXp,
+      tradeOffers,
       updatedAt: typeof e.updatedAt === 'number' && Number.isFinite(e.updatedAt) ? e.updatedAt : Date.now(),
     };
   }
@@ -705,6 +718,7 @@ export function sanitizeVillagerStates(raw: unknown): Record<string, VillagerPer
 }
 
 export function applyPersistedStateToEntity(entity: EntityData, persisted: VillagerPersistedState): EntityData {
+  const tradeState = resolveVillagerTradeState(persisted);
   return {
     ...entity,
     pos: { ...persisted.pos },
@@ -718,10 +732,14 @@ export function applyPersistedStateToEntity(entity: EntityData, persisted: Villa
     ...(persisted.doorPos ? { doorPos: { ...persisted.doorPos } } : {}),
     ...(persisted.bedPos ? { bedPos: { ...persisted.bedPos } } : {}),
     ...(persisted.bedKey ? { bedKey: persisted.bedKey } : {}),
+    tradeLevel: tradeState.tradeLevel,
+    tradeXp: tradeState.tradeXp,
+    tradeOffers: tradeState.tradeOffers,
   };
 }
 
 export function persistedStateToEntity(persisted: VillagerPersistedState): EntityData {
+  const tradeState = resolveVillagerTradeState(persisted);
   return {
     id: persisted.id,
     type: EntityType.VILLAGER,
@@ -736,5 +754,8 @@ export function persistedStateToEntity(persisted: VillagerPersistedState): Entit
     ...(persisted.doorPos ? { doorPos: { ...persisted.doorPos } } : {}),
     ...(persisted.bedPos ? { bedPos: { ...persisted.bedPos } } : {}),
     ...(persisted.bedKey ? { bedKey: persisted.bedKey } : {}),
+    tradeLevel: tradeState.tradeLevel,
+    tradeXp: tradeState.tradeXp,
+    tradeOffers: tradeState.tradeOffers,
   };
 }

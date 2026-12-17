@@ -8,7 +8,7 @@ import type {
   WorldDifficulty,
   WorldTemplateId,
 } from "../types";
-import type { World, FurnaceStateSnapshot } from "./worldPersistence";
+import type { ChestSlotItem, World, FurnaceStateSnapshot } from "./worldPersistence";
 import { sanitizeVillagerStates } from "./villagerSystem";
 
 const DB_NAME = "infdev_remake_idb_v1";
@@ -167,6 +167,26 @@ export function sanitizeChests(raw: unknown): Record<string, Record<number, numb
   return out;
 }
 
+export function sanitizeChestSlotsMap(raw: unknown): Record<string, (ChestSlotItem | null)[]> {
+  const out: Record<string, (ChestSlotItem | null)[]> = {};
+  if (!raw || typeof raw !== "object") return out;
+  for (const [chestKey, slotArr] of Object.entries(raw as Record<string, unknown>)) {
+    if (!chestKey || !Array.isArray(slotArr)) continue;
+    const cleanArr: (ChestSlotItem | null)[] = Array.from({ length: 27 }, () => null);
+    for (let i = 0; i < Math.min(27, slotArr.length); i++) {
+      const slot = slotArr[i] as any;
+      if (!slot || typeof slot !== "object") continue;
+      const id = Number(slot.id);
+      const count = Math.floor(Number(slot.count));
+      if (Number.isInteger(id) && id > 0 && Number.isFinite(count) && count > 0) {
+        cleanArr[i] = { id, count: Math.min(64, count) };
+      }
+    }
+    out[chestKey] = cleanArr;
+  }
+  return out;
+}
+
 export function sanitizeFurnaces(raw: unknown): Record<string, FurnaceStateSnapshot> {
   const out: Record<string, FurnaceStateSnapshot> = {};
   if (!raw || typeof raw !== "object") return out;
@@ -183,6 +203,7 @@ export function sanitizeFurnaces(raw: unknown): Record<string, FurnaceStateSnaps
       progress: isFiniteNumber(f.progress) ? Math.max(0, Math.min(100, f.progress)) : 0,
       burnLeft: isFiniteNumber(f.burnLeft) ? Math.max(0, f.burnLeft) : 0,
       burnMax: isFiniteNumber(f.burnMax) ? Math.max(0, f.burnMax) : 0,
+      xpPending: isFiniteNumber(f.xpPending) ? Math.max(0, Math.floor(f.xpPending)) : 0,
       updatedAt: isFiniteNumber(f.updatedAt) ? f.updatedAt : Date.now(),
     };
   }
@@ -254,6 +275,7 @@ export function repairWorldRecord(
   const blockColors = sanitizeBlockColors(raw.blockColors);
   const survivalInventory = sanitizeInventory(raw.survivalInventory);
   const chestInventories = sanitizeChests(raw.chestInventories);
+  const chestSlots = sanitizeChestSlotsMap(raw.chestSlots);
   const furnaceStates = sanitizeFurnaces(raw.furnaceStates);
   const villagerStates = sanitizeVillagerStates(raw.villagerStates);
 
@@ -303,6 +325,7 @@ export function repairWorldRecord(
     blockColors,
     survivalInventory,
     chestInventories,
+    chestSlots,
     furnaceStates,
     villagerStates,
     worldDrops,
@@ -380,6 +403,7 @@ export function mergeSingleWorldSafe(localW: World | undefined, cloudW: World | 
   const mergedEdits = { ...(secondary.edits || {}), ...(primary.edits || {}) };
   const mergedColors = { ...(secondary.blockColors || {}), ...(primary.blockColors || {}) };
   const mergedChests = { ...(secondary.chestInventories || {}), ...(primary.chestInventories || {}) };
+  const mergedChestSlots = { ...(secondary.chestSlots || {}), ...(primary.chestSlots || {}) };
   const mergedFurnaces = { ...(secondary.furnaceStates || {}), ...(primary.furnaceStates || {}) };
   const mergedVillagers = { ...(secondary.villagerStates || {}), ...(primary.villagerStates || {}) };
 
@@ -403,6 +427,7 @@ export function mergeSingleWorldSafe(localW: World | undefined, cloudW: World | 
     edits: mergedEdits,
     blockColors: mergedColors,
     chestInventories: mergedChests,
+    chestSlots: mergedChestSlots,
     furnaceStates: mergedFurnaces,
     villagerStates: mergedVillagers,
     waypoints: Array.from(wpMap.values()),

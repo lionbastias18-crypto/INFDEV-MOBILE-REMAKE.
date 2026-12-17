@@ -10,6 +10,7 @@
   --tv-safe-y: 0px;
   --tv-ui-scale: 1;
   --ui-scale: 1;
+  --font-game: "Press Start 2P", "Courier New", Courier, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
 @layer base {
@@ -26,11 +27,27 @@
     overflow: hidden;
     background-color: #09090b;
     color: #ffffff;
+    font-family: var(--font-game);
+    -webkit-font-smoothing: none;
     user-select: none;
     -webkit-user-select: none;
     -webkit-touch-callout: none;
     touch-action: none;
     overscroll-behavior: none;
+  }
+
+  button,
+  input,
+  select,
+  textarea,
+  label,
+  h1,
+  h2,
+  h3,
+  h4,
+  h5,
+  h6 {
+    font-family: var(--font-game);
   }
 
   canvas {
@@ -44,9 +61,24 @@
   }
 }
 
-.minecraft-font {
-  font-family: "Courier New", Courier, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+.minecraft-font,
+.font-sans,
+.font-mono {
+  font-family: var(--font-game) !important;
   letter-spacing: 0.02em;
+}
+
+/* Preserve FontAwesome icon glyph font-family */
+.fa,
+.fas,
+.far,
+.fab,
+.fa-solid,
+.fa-regular,
+.fa-brands,
+[class^="fa-"],
+[class*=" fa-"] {
+  font-style: normal;
 }
 
 .safe-area-inset {

@@ -21,6 +21,11 @@ export interface Profile {
   createdAt?: number;
 }
 
+export interface ChestSlotItem {
+  id: number;
+  count: number;
+}
+
 export interface FurnaceStateSnapshot {
   input: number | null;
   inputCount: number;
@@ -31,6 +36,7 @@ export interface FurnaceStateSnapshot {
   progress: number;
   burnLeft: number;
   burnMax: number;
+  xpPending?: number;
   updatedAt?: number;
 }
 
@@ -51,6 +57,7 @@ export interface World {
   blockColors?: Record<string, string>; // Key: "x,y,z", Value: "#RRGGBB" custom block color
   survivalInventory?: Record<number, number>;
   chestInventories?: Record<string, Record<number, number>>;
+  chestSlots?: Record<string, (ChestSlotItem | null)[]>;
   furnaceStates?: Record<string, FurnaceStateSnapshot>;
   villagerStates?: Record<string, VillagerPersistedState>;
   worldDrops?: WorldDropData[];

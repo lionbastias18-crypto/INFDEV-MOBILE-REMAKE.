@@ -1,4 +1,7 @@
 import crypto from "crypto";
+import fs from "fs";
+import os from "os";
+import path from "path";
 import type { Request, Response } from "express";
 import {
   checkRateLimit,
@@ -14,14 +17,16 @@ import {
 import { ToolScope } from "./types";
 
 const EPHEMERAL_OAUTH_SIGNING_KEY = crypto.randomBytes(32).toString("hex");
-const MAX_CLIENTS = 64;
+const MAX_CLIENTS = 128;
 const MAX_AUTH_CODES = 128;
-const MAX_REFRESH_TOKENS = 256;
+const MAX_REFRESH_TOKENS = 512;
+const MAX_SEEN_REFRESH_HASHES = 1024;
+const MAX_REVOKED_FAMILIES = 256;
 const MAX_REVOKED_JTIS = 512;
 
-const AUTH_CODE_TTL_MS = 120_000;
-const ACCESS_TOKEN_TTL_SEC = 4 * 3600;
-const REFRESH_TOKEN_TTL_MS = 7 * 24 * 3600 * 1000;
+const AUTH_CODE_TTL_MS = 180_000;
+const DEFAULT_ACCESS_TOKEN_TTL_SEC = 4 * 3600;
+const DEFAULT_REFRESH_TOKEN_TTL_DAYS = 30;
 
 const SUPPORTED_SCOPES: ToolScope[] = [
   "mcp:read",
@@ -36,7 +41,8 @@ interface RegisteredOAuthClient {
   clientName: string;
   redirectUris: string[];
   grantTypes: string[];
-  tokenEndpointAuthMethod: string;
+  tokenEndpointAuthMethod: "none" | "client_secret_post";
+  clientSecretHash?: string;
   createdAt: number;
 }
 
@@ -52,10 +58,34 @@ interface PendingAuthCode {
 
 interface RefreshTokenRecord {
   tokenHash: string;
+  familyId: string;
+  generation: number;
   clientId: string;
   subject: string;
   scope: string;
   expiresAt: number;
+}
+
+interface SealedRefreshPayload {
+  v: 2;
+  jti: string;
+  fam: string;
+  gen: number;
+  cid: string;
+  sub: string;
+  scope: string;
+  iat: number;
+  exp: number;
+}
+
+interface SealedClientPayload {
+  v: 1;
+  cid: string;
+  n: string;
+  r: string[];
+  m: "none" | "client_secret_post";
+  sh?: string;
+  iat: number;
 }
 
 export interface VerifiedSelfOAuthToken {
@@ -69,7 +99,19 @@ export interface VerifiedSelfOAuthToken {
 const registeredClients = new Map<string, RegisteredOAuthClient>();
 const authCodes = new Map<string, PendingAuthCode>();
 const refreshTokens = new Map<string, RefreshTokenRecord>();
+const seenRefreshHashes = new Map<string, number>();
+const familyGenerations = new Map<string, number>();
+const revokedFamilies = new Map<string, number>();
 const revokedJtis = new Map<string, number>();
+
+let stateLoadedFromDisk = false;
+let diskPersistenceEnabled = true;
+
+function getStateFilePath(): string {
+  const configured = process.env.MCP_OAUTH_STATE_FILE?.trim();
+  if (configured) return configured;
+  return path.join(os.tmpdir(), "infdev-mcp-oauth-state.json");
+}
 
 function getOAuthSigningSecret(): string {
   return (
@@ -77,6 +119,132 @@ function getOAuthSigningSecret(): string {
     process.env.GAME_SESSION_SECRET?.trim() ||
     EPHEMERAL_OAUTH_SIGNING_KEY
   );
+}
+
+function deriveSubkey(purpose: string): Buffer {
+  return crypto
+    .createHmac("sha256", getOAuthSigningSecret())
+    .update(`infdev-oauth:${purpose}`)
+    .digest();
+}
+
+export function getAccessTokenTtlSec(): number {
+  const raw = Number(process.env.MCP_OAUTH_ACCESS_TTL_SEC || DEFAULT_ACCESS_TOKEN_TTL_SEC);
+  if (!Number.isFinite(raw)) return DEFAULT_ACCESS_TOKEN_TTL_SEC;
+  return Math.max(300, Math.min(86_400, Math.floor(raw)));
+}
+
+export function getRefreshTokenTtlMs(): number {
+  const rawDays = Number(process.env.MCP_OAUTH_REFRESH_TTL_DAYS || DEFAULT_REFRESH_TOKEN_TTL_DAYS);
+  const clampedDays = Number.isFinite(rawDays)
+    ? Math.max(1, Math.min(90, Math.floor(rawDays)))
+    : DEFAULT_REFRESH_TOKEN_TTL_DAYS;
+  return clampedDays * 24 * 3600 * 1000;
+}
+
+function persistStateToDisk(): void {
+  if (!diskPersistenceEnabled) return;
+  try {
+    const filePath = getStateFilePath();
+    const dir = path.dirname(filePath);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    const snapshot = {
+      version: 2,
+      updatedAt: Date.now(),
+      clients: Array.from(registeredClients.values()).slice(-MAX_CLIENTS),
+      refreshTokens: Array.from(refreshTokens.values()).slice(-MAX_REFRESH_TOKENS),
+      seenRefreshHashes: Array.from(seenRefreshHashes.entries()).slice(-MAX_SEEN_REFRESH_HASHES),
+      familyGenerations: Array.from(familyGenerations.entries()).slice(-MAX_REFRESH_TOKENS),
+      revokedFamilies: Array.from(revokedFamilies.entries()).slice(-MAX_REVOKED_FAMILIES),
+      revokedJtis: Array.from(revokedJtis.entries()).slice(-MAX_REVOKED_JTIS),
+    };
+    const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(snapshot), { encoding: "utf8", mode: 0o600 });
+    fs.renameSync(tmpPath, filePath);
+  } catch {
+    // Non-fatal in read-only or restricted environments; sealed tokens remain recoverable via MCP_OAUTH_SECRET
+  }
+}
+
+function ensureStateLoaded(): void {
+  if (stateLoadedFromDisk || !diskPersistenceEnabled) return;
+  stateLoadedFromDisk = true;
+  try {
+    const filePath = getStateFilePath();
+    if (!fs.existsSync(filePath)) return;
+    const raw = fs.readFileSync(filePath, "utf8");
+    if (!raw.trim()) return;
+    const parsed = JSON.parse(raw) as Record<string, any>;
+    const now = Date.now();
+
+    if (Array.isArray(parsed.clients)) {
+      for (const c of parsed.clients) {
+        if (c && typeof c.clientId === "string" && Array.isArray(c.redirectUris)) {
+          registeredClients.set(c.clientId, {
+            clientId: c.clientId,
+            clientName: typeof c.clientName === "string" ? c.clientName : "ChatGPT MCP Client",
+            redirectUris: c.redirectUris.filter((u: unknown): u is string => typeof u === "string"),
+            grantTypes: ["authorization_code", "refresh_token"],
+            tokenEndpointAuthMethod: c.tokenEndpointAuthMethod === "client_secret_post" ? "client_secret_post" : "none",
+            ...(typeof c.clientSecretHash === "string" ? { clientSecretHash: c.clientSecretHash } : {}),
+            createdAt: typeof c.createdAt === "number" ? c.createdAt : now,
+          });
+        }
+      }
+    }
+
+    if (Array.isArray(parsed.refreshTokens)) {
+      for (const rt of parsed.refreshTokens) {
+        if (rt && typeof rt.tokenHash === "string" && typeof rt.expiresAt === "number" && rt.expiresAt > now) {
+          refreshTokens.set(rt.tokenHash, {
+            tokenHash: rt.tokenHash,
+            familyId: typeof rt.familyId === "string" ? rt.familyId : "legacy",
+            generation: typeof rt.generation === "number" ? rt.generation : 1,
+            clientId: String(rt.clientId || ""),
+            subject: String(rt.subject || "oauth_admin_owner"),
+            scope: String(rt.scope || "mcp:read"),
+            expiresAt: rt.expiresAt,
+          });
+        }
+      }
+    }
+
+    if (Array.isArray(parsed.seenRefreshHashes)) {
+      for (const entry of parsed.seenRefreshHashes) {
+        if (Array.isArray(entry) && typeof entry[0] === "string" && typeof entry[1] === "number" && entry[1] > now) {
+          seenRefreshHashes.set(entry[0], entry[1]);
+        }
+      }
+    }
+
+    if (Array.isArray(parsed.familyGenerations)) {
+      for (const entry of parsed.familyGenerations) {
+        if (Array.isArray(entry) && typeof entry[0] === "string" && typeof entry[1] === "number") {
+          familyGenerations.set(entry[0], entry[1]);
+        }
+      }
+    }
+
+    if (Array.isArray(parsed.revokedFamilies)) {
+      for (const entry of parsed.revokedFamilies) {
+        if (Array.isArray(entry) && typeof entry[0] === "string" && typeof entry[1] === "number" && entry[1] > now) {
+          revokedFamilies.set(entry[0], entry[1]);
+        }
+      }
+    }
+
+    if (Array.isArray(parsed.revokedJtis)) {
+      for (const entry of parsed.revokedJtis) {
+        if (Array.isArray(entry) && typeof entry[0] === "string" && typeof entry[1] === "number" && entry[1] > now) {
+          revokedJtis.set(entry[0], entry[1]);
+        }
+      }
+    }
+  } catch {
+    // Ignore corrupt temp snapshot cleanly
+  }
 }
 
 export function isSelfOAuthEnabled(): boolean {
@@ -128,6 +296,141 @@ function signTokenParts(headerB64: string, payloadB64: string): string {
     .digest("base64url");
 }
 
+// Seal DCR client registrations with HMAC so cold container restarts keep client_id valid
+function sealClientRegistration(client: RegisteredOAuthClient): string {
+  const payload: SealedClientPayload = {
+    v: 1,
+    cid: client.clientId,
+    n: client.clientName.slice(0, 80),
+    r: client.redirectUris.slice(0, 8),
+    m: client.tokenEndpointAuthMethod,
+    ...(client.clientSecretHash ? { sh: client.clientSecretHash } : {}),
+    iat: client.createdAt,
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+  const sig = crypto
+    .createHmac("sha256", deriveSubkey("dcr-client-seal-v1"))
+    .update(payloadB64)
+    .digest("base64url");
+  return `mcpc1.${payloadB64}.${sig}`;
+}
+
+function unsealClientRegistration(clientId: string): RegisteredOAuthClient | null {
+  if (!clientId.startsWith("mcpc1.")) return null;
+  const parts = clientId.split(".");
+  if (parts.length !== 3) return null;
+  const [, payloadB64, sigB64] = parts;
+  if (!payloadB64 || !sigB64) return null;
+
+  const expectedSig = crypto
+    .createHmac("sha256", deriveSubkey("dcr-client-seal-v1"))
+    .update(payloadB64)
+    .digest("base64url");
+  if (!timingSafeEqualStrings(sigB64, expectedSig)) return null;
+
+  try {
+    const payload = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8")) as SealedClientPayload;
+    if (payload.v !== 1 || !Array.isArray(payload.r) || payload.r.length === 0) return null;
+    const validUris = payload.r.filter((u) => typeof u === "string" && isAllowedRedirectUri(u));
+    if (validUris.length === 0) return null;
+    const method: "none" | "client_secret_post" =
+      payload.m === "client_secret_post" ? "client_secret_post" : "none";
+    if (method === "client_secret_post" && (!payload.sh || typeof payload.sh !== "string")) return null;
+
+    return {
+      clientId,
+      clientName: typeof payload.n === "string" && payload.n.trim() ? payload.n.trim() : "ChatGPT MCP Client",
+      redirectUris: validUris,
+      grantTypes: ["authorization_code", "refresh_token"],
+      tokenEndpointAuthMethod: method,
+      ...(payload.sh ? { clientSecretHash: payload.sh } : {}),
+      createdAt: typeof payload.iat === "number" ? payload.iat : Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function resolveRegisteredClient(clientId: string): RegisteredOAuthClient | undefined {
+  ensureStateLoaded();
+  const existing = registeredClients.get(clientId);
+  if (existing) return existing;
+  const recovered = unsealClientRegistration(clientId);
+  if (recovered) {
+    registeredClients.set(clientId, recovered);
+    return recovered;
+  }
+  return undefined;
+}
+
+function sealRefreshToken(payload: Omit<SealedRefreshPayload, "v">): string {
+  const full: SealedRefreshPayload = { v: 2, ...payload };
+  const key = deriveSubkey("refresh-seal-v2");
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
+  const plaintext = Buffer.from(JSON.stringify(full), "utf8");
+  const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `rt2.${iv.toString("base64url")}.${encrypted.toString("base64url")}.${tag.toString("base64url")}`;
+}
+
+function unsealRefreshToken(rawToken: string): SealedRefreshPayload | null {
+  if (!rawToken.startsWith("rt2.")) return null;
+  const parts = rawToken.split(".");
+  if (parts.length !== 4) return null;
+  const [, ivB64, encB64, tagB64] = parts;
+  if (!ivB64 || !encB64 || !tagB64) return null;
+  try {
+    const key = deriveSubkey("refresh-seal-v2");
+    const iv = Buffer.from(ivB64, "base64url");
+    const encrypted = Buffer.from(encB64, "base64url");
+    const tag = Buffer.from(tagB64, "base64url");
+    if (iv.length !== 12 || tag.length !== 16) return null;
+    const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
+    decipher.setAuthTag(tag);
+    const decrypted = Buffer.concat([decipher.update(encrypted), decipher.final()]);
+    const payload = JSON.parse(decrypted.toString("utf8")) as SealedRefreshPayload;
+    if (
+      payload.v !== 2 ||
+      typeof payload.jti !== "string" ||
+      typeof payload.fam !== "string" ||
+      typeof payload.gen !== "number" ||
+      typeof payload.cid !== "string" ||
+      typeof payload.sub !== "string" ||
+      typeof payload.scope !== "string" ||
+      typeof payload.exp !== "number"
+    ) {
+      return null;
+    }
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
+function hashSha256(value: string): string {
+  return crypto.createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+function extractClientSecretFromRequest(req: Request, body: Record<string, any>): string {
+  if (typeof body.client_secret === "string" && body.client_secret.trim()) {
+    return body.client_secret.trim();
+  }
+  const authHeader = String(req.headers.authorization || "").trim();
+  if (/^Basic\s+/i.test(authHeader)) {
+    try {
+      const decoded = Buffer.from(authHeader.replace(/^Basic\s+/i, ""), "base64").toString("utf8");
+      const sep = decoded.indexOf(":");
+      if (sep !== -1) {
+        return decodeURIComponent(decoded.slice(sep + 1));
+      }
+    } catch {
+      return "";
+    }
+  }
+  return "";
+}
+
 function issueAccessToken(options: {
   issuer: string;
   audience: string;
@@ -135,8 +438,9 @@ function issueAccessToken(options: {
   clientId: string;
   scope: string;
 }): { accessToken: string; expiresIn: number; jti: string } {
+  const ttlSec = getAccessTokenTtlSec();
   const nowSec = Math.floor(Date.now() / 1000);
-  const exp = nowSec + ACCESS_TOKEN_TTL_SEC;
+  const exp = nowSec + ttlSec;
   const jti = `jti_${crypto.randomUUID()}`;
   const headerB64 = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" }), "utf8").toString("base64url");
   const payloadB64 = Buffer.from(
@@ -156,7 +460,7 @@ function issueAccessToken(options: {
   const sig = signTokenParts(headerB64, payloadB64);
   return {
     accessToken: `${headerB64}.${payloadB64}.${sig}`,
-    expiresIn: ACCESS_TOKEN_TTL_SEC,
+    expiresIn: ttlSec,
     jti,
   };
 }
@@ -165,6 +469,7 @@ export function verifySelfOAuthAccessToken(
   token: string,
   options?: { expectedIssuer?: string; expectedAudience?: string }
 ): VerifiedSelfOAuthToken | null {
+  ensureStateLoaded();
   if (!token || typeof token !== "string") return null;
   const parts = token.split(".");
   if (parts.length !== 3) return null;
@@ -211,6 +516,7 @@ export function revokeAccessToken(
   token: string,
   options?: { expectedIssuer?: string; expectedAudience?: string }
 ): boolean {
+  ensureStateLoaded();
   const verified = verifySelfOAuthAccessToken(token, options);
   if (!verified || !verified.jti) return false;
   if (revokedJtis.size >= MAX_REVOKED_JTIS) {
@@ -218,6 +524,7 @@ export function revokeAccessToken(
     if (oldest) revokedJtis.delete(oldest);
   }
   revokedJtis.set(verified.jti, verified.exp * 1000);
+  persistStateToDisk();
   return true;
 }
 
@@ -287,7 +594,7 @@ function createCsrfToken(clientId: string, state: string): string {
   const ts = String(Date.now());
   const nonce = crypto.randomBytes(12).toString("hex");
   const sig = crypto
-    .createHmac("sha256", getOAuthSigningSecret())
+    .createHmac("sha256", deriveSubkey("oauth-csrf-v1"))
     .update(`${ts}:${nonce}:${clientId}:${state}`)
     .digest("base64url");
   return `${ts}.${nonce}.${sig}`;
@@ -300,19 +607,29 @@ function verifyCsrfToken(token: string, clientId: string, state: string): boolea
   const age = Date.now() - Number(ts);
   if (!Number.isFinite(age) || age < 0 || age > 10 * 60_000) return false;
   const expected = crypto
-    .createHmac("sha256", getOAuthSigningSecret())
+    .createHmac("sha256", deriveSubkey("oauth-csrf-v1"))
     .update(`${ts}:${nonce}:${clientId}:${state}`)
     .digest("base64url");
   return timingSafeEqualStrings(sig, expected);
 }
 
 function pruneMaps() {
+  ensureStateLoaded();
   const now = Date.now();
   for (const [code, rec] of authCodes.entries()) {
     if (rec.expiresAt <= now) authCodes.delete(code);
   }
   for (const [hash, rec] of refreshTokens.entries()) {
     if (rec.expiresAt <= now) refreshTokens.delete(hash);
+  }
+  for (const [hash, expMs] of seenRefreshHashes.entries()) {
+    if (expMs <= now) seenRefreshHashes.delete(hash);
+  }
+  for (const [fam, expMs] of revokedFamilies.entries()) {
+    if (expMs <= now) {
+      revokedFamilies.delete(fam);
+      familyGenerations.delete(fam);
+    }
   }
   for (const [jti, expMs] of revokedJtis.entries()) {
     if (expMs <= now) revokedJtis.delete(jti);
@@ -331,6 +648,16 @@ function pruneMaps() {
     const oldest = refreshTokens.keys().next().value;
     if (!oldest) break;
     refreshTokens.delete(oldest);
+  }
+  while (seenRefreshHashes.size > MAX_SEEN_REFRESH_HASHES) {
+    const oldest = seenRefreshHashes.keys().next().value;
+    if (!oldest) break;
+    seenRefreshHashes.delete(oldest);
+  }
+  while (revokedFamilies.size > MAX_REVOKED_FAMILIES) {
+    const oldest = revokedFamilies.keys().next().value;
+    if (!oldest) break;
+    revokedFamilies.delete(oldest);
   }
 }
 
@@ -361,27 +688,52 @@ export function handleOAuthRegister(req: Request, res: Response) {
     });
   }
 
-  const clientId = `mcp_client_${crypto.randomBytes(12).toString("hex")}`;
+  const requestedAuthMethod = typeof body.token_endpoint_auth_method === "string"
+    ? body.token_endpoint_auth_method.trim()
+    : "none";
+  if (requestedAuthMethod !== "none" && requestedAuthMethod !== "client_secret_post") {
+    return res.status(400).json({
+      error: "invalid_client_metadata",
+      error_description: "Unsupported token_endpoint_auth_method; supported: none, client_secret_post.",
+    });
+  }
+
+  const authMethod: "none" | "client_secret_post" = requestedAuthMethod;
+  const clientSecret = authMethod === "client_secret_post"
+    ? `mcps_${crypto.randomBytes(24).toString("hex")}`
+    : undefined;
+  const clientSecretHash = clientSecret ? hashSha256(clientSecret) : undefined;
+
   const clientName = typeof body.client_name === "string" && body.client_name.trim()
     ? body.client_name.trim().slice(0, 80)
     : "ChatGPT MCP Client";
-
-  registeredClients.set(clientId, {
-    clientId,
+  const createdAt = Date.now();
+  const draftClient: RegisteredOAuthClient = {
+    clientId: `cid_${crypto.randomBytes(8).toString("hex")}`,
     clientName,
     redirectUris: validUris.slice(0, 8),
     grantTypes: ["authorization_code", "refresh_token"],
-    tokenEndpointAuthMethod: "none",
-    createdAt: Date.now(),
-  });
+    tokenEndpointAuthMethod: authMethod,
+    ...(clientSecretHash ? { clientSecretHash } : {}),
+    createdAt,
+  };
+  const sealedClientId = sealClientRegistration(draftClient);
+  const clientRecord: RegisteredOAuthClient = {
+    ...draftClient,
+    clientId: sealedClientId,
+  };
+
+  registeredClients.set(sealedClientId, clientRecord);
+  persistStateToDisk();
 
   return res.status(201).json({
-    client_id: clientId,
+    client_id: sealedClientId,
+    ...(clientSecret ? { client_secret: clientSecret, client_secret_expires_at: 0 } : {}),
     client_name: clientName,
-    redirect_uris: validUris.slice(0, 8),
+    redirect_uris: clientRecord.redirectUris,
     grant_types: ["authorization_code", "refresh_token"],
     response_types: ["code"],
-    token_endpoint_auth_method: "none",
+    token_endpoint_auth_method: authMethod,
   });
 }
 
@@ -401,7 +753,7 @@ export function handleOAuthAuthorizeGet(req: Request, res: Response) {
     return res.status(400).send("Authorization state exceeds maximum length.");
   }
 
-  const client = registeredClients.get(clientId);
+  const client = resolveRegisteredClient(clientId);
   if (!client || !client.redirectUris.includes(redirectUri)) {
     return res.status(400).send("Unknown client_id or unregistered redirect_uri.");
   }
@@ -480,7 +832,7 @@ export function handleOAuthAuthorizePost(req: Request, res: Response) {
     return res.status(403).send("Invalid or expired authorization form token.");
   }
 
-  const client = registeredClients.get(clientId);
+  const client = resolveRegisteredClient(clientId);
   if (!client || !client.redirectUris.includes(redirectUri) || !isValidPkceChallenge(codeChallenge)) {
     return res.status(400).send("Invalid OAuth authorization request.");
   }
@@ -518,6 +870,16 @@ export function handleOAuthAuthorizePost(req: Request, res: Response) {
   return res.redirect(302, redirectTarget.toString());
 }
 
+function revokeRefreshFamily(familyId: string, expiresAtMs: number): void {
+  revokedFamilies.set(familyId, expiresAtMs);
+  for (const [hash, rec] of refreshTokens.entries()) {
+    if (rec.familyId === familyId) {
+      refreshTokens.delete(hash);
+    }
+  }
+  persistStateToDisk();
+}
+
 export function handleOAuthToken(req: Request, res: Response) {
   if (!isSelfOAuthEnabled()) {
     return res.status(503).json({ error: "server_unavailable" });
@@ -549,6 +911,15 @@ export function handleOAuthToken(req: Request, res: Response) {
     if (rec.clientId !== clientId || rec.redirectUri !== redirectUri) {
       return res.status(400).json({ error: "invalid_grant", error_description: "client_id or redirect_uri mismatch" });
     }
+
+    const client = resolveRegisteredClient(rec.clientId);
+    if (client?.tokenEndpointAuthMethod === "client_secret_post") {
+      const providedSecret = extractClientSecretFromRequest(req, body);
+      if (!providedSecret || !client.clientSecretHash || !timingSafeEqualStrings(hashSha256(providedSecret), client.clientSecretHash)) {
+        return res.status(401).json({ error: "invalid_client", error_description: "Invalid client_secret" });
+      }
+    }
+
     const computedChallenge = crypto
       .createHash("sha256")
       .update(codeVerifier, "utf8")
@@ -564,15 +935,33 @@ export function handleOAuthToken(req: Request, res: Response) {
       clientId: rec.clientId,
       scope: rec.scope,
     });
-    const refreshRaw = `rt_${crypto.randomBytes(32).toString("hex")}`;
-    const refreshHash = crypto.createHash("sha256").update(refreshRaw).digest("hex");
+
+    const nowMs = Date.now();
+    const expiresAt = nowMs + getRefreshTokenTtlMs();
+    const familyId = `rf_${crypto.randomBytes(12).toString("hex")}`;
+    const generation = 1;
+    const refreshRaw = sealRefreshToken({
+      jti: `rtj_${crypto.randomUUID()}`,
+      fam: familyId,
+      gen: generation,
+      cid: rec.clientId,
+      sub: rec.subject,
+      scope: rec.scope,
+      iat: nowMs,
+      exp: expiresAt,
+    });
+    const refreshHash = hashSha256(refreshRaw);
     refreshTokens.set(refreshHash, {
       tokenHash: refreshHash,
+      familyId,
+      generation,
       clientId: rec.clientId,
       subject: rec.subject,
       scope: rec.scope,
-      expiresAt: Date.now() + REFRESH_TOKEN_TTL_MS,
+      expiresAt,
     });
+    familyGenerations.set(familyId, generation);
+    persistStateToDisk();
 
     res.setHeader("Cache-Control", "no-store");
     return res.status(200).json({
@@ -590,32 +979,108 @@ export function handleOAuthToken(req: Request, res: Response) {
     if (!rawRefresh) {
       return res.status(400).json({ error: "invalid_request", error_description: "refresh_token is required" });
     }
-    const refreshHash = crypto.createHash("sha256").update(rawRefresh).digest("hex");
+
+    const nowMs = Date.now();
+    const refreshHash = hashSha256(rawRefresh);
     const rec = refreshTokens.get(refreshHash);
-    refreshTokens.delete(refreshHash); // rotate
-    if (!rec || Date.now() > rec.expiresAt) {
+    const unsealed = unsealRefreshToken(rawRefresh);
+
+    // Determine effective grant record BEFORE mutating token store
+    let effectiveClientId = "";
+    let effectiveSubject = "";
+    let effectiveScope = "";
+    let effectiveFamily = "";
+    let effectiveGeneration = 1;
+    let effectiveExpiresAt = 0;
+
+    if (rec) {
+      if (nowMs > rec.expiresAt || revokedFamilies.has(rec.familyId)) {
+        refreshTokens.delete(refreshHash);
+        seenRefreshHashes.set(refreshHash, rec.expiresAt);
+        persistStateToDisk();
+        return res.status(400).json({ error: "invalid_grant", error_description: "Refresh token expired or revoked" });
+      }
+      effectiveClientId = rec.clientId;
+      effectiveSubject = rec.subject;
+      effectiveScope = rec.scope;
+      effectiveFamily = rec.familyId;
+      effectiveGeneration = rec.generation;
+      effectiveExpiresAt = rec.expiresAt;
+    } else if (unsealed) {
+      if (nowMs > unsealed.exp) {
+        return res.status(400).json({ error: "invalid_grant", error_description: "Refresh token expired" });
+      }
+      const knownGen = familyGenerations.get(unsealed.fam) || 0;
+      if (
+        revokedFamilies.has(unsealed.fam) ||
+        seenRefreshHashes.has(refreshHash) ||
+        (knownGen > 0 && unsealed.gen <= knownGen)
+      ) {
+        // Replay detected: revoke the entire family immediately
+        revokeRefreshFamily(unsealed.fam, unsealed.exp);
+        return res.status(400).json({ error: "invalid_grant", error_description: "Refresh token replay detected or revoked" });
+      }
+      // Valid encrypted token issued under current MCP_OAUTH_SECRET recovered across ephemeral restart
+      effectiveClientId = unsealed.cid;
+      effectiveSubject = unsealed.sub;
+      effectiveScope = unsealed.scope;
+      effectiveFamily = unsealed.fam;
+      effectiveGeneration = unsealed.gen;
+      effectiveExpiresAt = unsealed.exp;
+    } else {
       return res.status(400).json({ error: "invalid_grant", error_description: "Refresh token invalid or expired" });
     }
-    if (clientId && rec.clientId !== clientId) {
+
+    if (clientId && effectiveClientId !== clientId) {
       return res.status(400).json({ error: "invalid_grant", error_description: "client_id mismatch" });
     }
+
+    const client = resolveRegisteredClient(effectiveClientId);
+    if (client?.tokenEndpointAuthMethod === "client_secret_post") {
+      const providedSecret = extractClientSecretFromRequest(req, body);
+      if (!providedSecret || !client.clientSecretHash || !timingSafeEqualStrings(hashSha256(providedSecret), client.clientSecretHash)) {
+        return res.status(401).json({ error: "invalid_client", error_description: "Invalid client_secret" });
+      }
+    }
+
+    // Consume current refresh token only after client verification passes
+    if (rec) {
+      refreshTokens.delete(refreshHash);
+    }
+    seenRefreshHashes.set(refreshHash, effectiveExpiresAt);
 
     const issued = issueAccessToken({
       issuer: baseUrl,
       audience,
-      subject: rec.subject,
-      clientId: rec.clientId,
-      scope: rec.scope,
+      subject: effectiveSubject,
+      clientId: effectiveClientId,
+      scope: effectiveScope,
     });
-    const nextRefresh = `rt_${crypto.randomBytes(32).toString("hex")}`;
-    const nextHash = crypto.createHash("sha256").update(nextRefresh).digest("hex");
+
+    const nextGeneration = effectiveGeneration + 1;
+    const nextExpiresAt = Math.max(effectiveExpiresAt, nowMs + getRefreshTokenTtlMs());
+    const nextRefresh = sealRefreshToken({
+      jti: `rtj_${crypto.randomUUID()}`,
+      fam: effectiveFamily,
+      gen: nextGeneration,
+      cid: effectiveClientId,
+      sub: effectiveSubject,
+      scope: effectiveScope,
+      iat: nowMs,
+      exp: nextExpiresAt,
+    });
+    const nextHash = hashSha256(nextRefresh);
     refreshTokens.set(nextHash, {
       tokenHash: nextHash,
-      clientId: rec.clientId,
-      subject: rec.subject,
-      scope: rec.scope,
-      expiresAt: Date.now() + REFRESH_TOKEN_TTL_MS,
+      familyId: effectiveFamily,
+      generation: nextGeneration,
+      clientId: effectiveClientId,
+      subject: effectiveSubject,
+      scope: effectiveScope,
+      expiresAt: nextExpiresAt,
     });
+    familyGenerations.set(effectiveFamily, nextGeneration);
+    persistStateToDisk();
 
     res.setHeader("Cache-Control", "no-store");
     return res.status(200).json({
@@ -623,7 +1088,7 @@ export function handleOAuthToken(req: Request, res: Response) {
       token_type: "Bearer",
       expires_in: issued.expiresIn,
       refresh_token: nextRefresh,
-      scope: rec.scope,
+      scope: effectiveScope,
     });
   }
 
@@ -634,6 +1099,7 @@ export function handleOAuthRevoke(req: Request, res: Response) {
   if (!isSelfOAuthEnabled()) {
     return res.status(503).json({ error: "server_unavailable" });
   }
+  ensureStateLoaded();
   const token = String(req.body?.token || "").trim();
   const baseUrl = getPublicBaseUrl(req);
   if (token) {
@@ -641,11 +1107,42 @@ export function handleOAuthRevoke(req: Request, res: Response) {
       expectedIssuer: baseUrl,
       expectedAudience: `${baseUrl}/mcp`,
     });
-    const hash = crypto.createHash("sha256").update(token).digest("hex");
+    const hash = hashSha256(token);
+    const existing = refreshTokens.get(hash);
+    if (existing) {
+      revokeRefreshFamily(existing.familyId, existing.expiresAt);
+    } else {
+      const unsealed = unsealRefreshToken(token);
+      if (unsealed) {
+        revokeRefreshFamily(unsealed.fam, unsealed.exp);
+      }
+    }
     refreshTokens.delete(hash);
+    persistStateToDisk();
   }
   res.setHeader("Cache-Control", "no-store");
   return res.status(200).json({ revoked: true });
+}
+
+export function getSelfOAuthRuntimeStatus() {
+  ensureStateLoaded();
+  const filePath = getStateFilePath();
+  const persistentSecretConfigured = Boolean(
+    process.env.MCP_OAUTH_SECRET?.trim() || process.env.GAME_SESSION_SECRET?.trim()
+  );
+  return {
+    provider: "self",
+    persistentSecretConfigured,
+    usingEphemeralKey: !persistentSecretConfigured,
+    diskPersistenceEnabled,
+    stateFileExists: fs.existsSync(filePath),
+    accessTokenTtlSec: getAccessTokenTtlSec(),
+    refreshTokenTtlDays: Math.round(getRefreshTokenTtlMs() / (24 * 3600 * 1000)),
+    registeredClientsCount: registeredClients.size,
+    activeRefreshTokensCount: refreshTokens.size,
+    revokedFamiliesCount: revokedFamilies.size,
+    revokedJtisCount: revokedJtis.size,
+  };
 }
 
 export function registerOAuthClientForTests(clientId: string, redirectUri: string) {
@@ -657,11 +1154,26 @@ export function registerOAuthClientForTests(clientId: string, redirectUri: strin
     tokenEndpointAuthMethod: "none",
     createdAt: Date.now(),
   });
+  persistStateToDisk();
 }
 
-export function resetSelfOAuthStateForTests(): void {
+export function simulateSelfOAuthRestartForTests(options: { wipeDisk?: boolean } = {}): void {
   registeredClients.clear();
   authCodes.clear();
   refreshTokens.clear();
+  seenRefreshHashes.clear();
+  familyGenerations.clear();
+  revokedFamilies.clear();
   revokedJtis.clear();
+  stateLoadedFromDisk = false;
+  if (options.wipeDisk) {
+    try {
+      const fp = getStateFilePath();
+      if (fs.existsSync(fp)) fs.unlinkSync(fp);
+    } catch {}
+  }
+}
+
+export function resetSelfOAuthStateForTests(): void {
+  simulateSelfOAuthRestartForTests({ wipeDisk: true });
 }

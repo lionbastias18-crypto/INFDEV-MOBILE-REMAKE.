@@ -1,6 +1,7 @@
 import { mcpAudit } from "./auditAndConfirm";
 import { createBuiltinMcpTools, registerBuiltinResourcesAndPrompts } from "./builtinTools";
 import { registerPreservedLegacyAssets } from "./legacyAdapter";
+import { registerProjectExpansionTools } from "./projectExpansionTools";
 import { mcpSessions } from "./sessionManager";
 import { mcpRegistry } from "./toolRegistry";
 import {
@@ -35,9 +36,10 @@ let registryBootstrapped = false;
 export function ensureMcpRegistryBootstrapped() {
   if (registryBootstrapped) return;
   registryBootstrapped = true;
-  // Register preserved project/game-bridge tools first, then built-in ChatGPT/MCP tools
+  // Register preserved project/game-bridge tools first, then built-in ChatGPT/MCP tools and audited expansion tools
   registerPreservedLegacyAssets();
   mcpRegistry.registerTools(createBuiltinMcpTools(), { allowReplace: true });
+  registerProjectExpansionTools();
   registerBuiltinResourcesAndPrompts();
 }
 
@@ -267,7 +269,7 @@ export async function handleMcpJsonRpc(
       const accessible = mcpRegistry.listTools({ auth, includeDeprecated: true });
       const cursorStr = typeof req.params?.cursor === "string" ? req.params.cursor : "";
       const offset = cursorStr ? Math.max(0, parseInt(cursorStr, 10) || 0) : 0;
-      const pageSize = 100;
+      const pageSize = 250;
       const slice = accessible.slice(offset, offset + pageSize);
       const nextCursor = offset + pageSize < accessible.length ? String(offset + pageSize) : undefined;
 

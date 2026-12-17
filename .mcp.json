@@ -4,9 +4,9 @@
       "command": "npx",
       "args": ["tsx", "mcp-server.ts"]
     },
-    "remix-alpha-mobile-http": {
+    "infdev-mobile-remake-http": {
       "type": "http",
-      "url": "https://remix-alpha.ai.studio.com/mcp"
+      "url": "https://infdev-mobile-voxel-mcp-5pii.onrender.com/mcp"
     }
   }
 }

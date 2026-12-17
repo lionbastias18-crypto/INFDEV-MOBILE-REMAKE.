@@ -463,7 +463,7 @@ export function createBuiltinMcpTools(): McpToolDefinition[] {
           targetSessionId: {
             type: "string",
             minLength: 4,
-            maxLength: 128,
+            maxLength: 512,
             description: "Target MCP session ID to terminate.",
           },
         },

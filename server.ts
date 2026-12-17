@@ -249,32 +249,27 @@ async function startServer() {
   });
 
   // --- OAuth 2.0 Protected Resource & Authorization Server Metadata (RFC 9728 / RFC 8414) ---
-  app.options("/.well-known/oauth-protected-resource", (_req, res) => {
+  const sendWellKnownCors = (_req: express.Request, res: express.Response) => {
     res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, Accept");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, Accept, MCP-Protocol-Version");
     return res.status(204).end();
-  });
+  };
 
+  app.options("/.well-known/oauth-protected-resource", sendWellKnownCors);
+  app.options("/.well-known/oauth-protected-resource/mcp", sendWellKnownCors);
   app.get("/.well-known/oauth-protected-resource", handleWellKnownProtectedResource);
+  app.get("/.well-known/oauth-protected-resource/mcp", handleWellKnownProtectedResource);
 
-  app.options("/.well-known/oauth-authorization-server", (_req, res) => {
-    res.setHeader("Access-Control-Allow-Origin", "*");
-    res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, Accept");
-    return res.status(204).end();
-  });
-
+  app.options("/.well-known/oauth-authorization-server", sendWellKnownCors);
+  app.options("/.well-known/oauth-authorization-server/mcp", sendWellKnownCors);
   app.get("/.well-known/oauth-authorization-server", handleWellKnownAuthorizationServer);
+  app.get("/.well-known/oauth-authorization-server/mcp", handleWellKnownAuthorizationServer);
 
-  app.options("/.well-known/openid-configuration", (_req, res) => {
-    res.setHeader("Access-Control-Allow-Origin", "*");
-    res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, Accept");
-    return res.status(204).end();
-  });
-
+  app.options("/.well-known/openid-configuration", sendWellKnownCors);
+  app.options("/.well-known/openid-configuration/mcp", sendWellKnownCors);
   app.get("/.well-known/openid-configuration", handleWellKnownOpenIdConfiguration);
+  app.get("/.well-known/openid-configuration/mcp", handleWellKnownOpenIdConfiguration);
 
   // --- Self-Hosted OAuth 2.0 + PKCE + Dynamic Client Registration (for ChatGPT Custom Connectors) ---
   app.post("/oauth/register", handleOAuthRegister);
@@ -1575,7 +1570,7 @@ async function startServer() {
     const distPath = path.join(__dirname, "dist");
     app.use(express.static(distPath));
     app.get("/{*splat}", (req, res) => {
-      if (req.path.startsWith("/api/")) {
+      if (req.path.startsWith("/api/") || req.path.startsWith("/.well-known/") || req.path.startsWith("/oauth/")) {
         return res.status(404).json({ error: "Not found" });
       }
       return res.sendFile(path.join(distPath, "index.html"));

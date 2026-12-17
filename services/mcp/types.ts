@@ -68,6 +68,7 @@ export type ToolCategory =
   | "inventory"
   | "entities"
   | "multiplayer"
+  | "addons"
   | "admin"
   | "player2";
 

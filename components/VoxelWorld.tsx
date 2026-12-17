@@ -12,7 +12,7 @@ import GeminiAutonomousAgent, { AutonomousAgentCombatState, HitEntityOptions } f
 import { gameState } from '../store';
 import { createNoise2D, createNoise3D } from 'simplex-noise';
 import { isSoftwareWebGL } from '../utils/webglUtils';
-import { EnchantmentId, getBaseBlockBreakDurationMs, getToolMiningSpeedMultiplier, getEnchantedBlockDrops } from '../services/enchantments';
+import { EnchantmentId, getBaseBlockBreakDurationMs, getToolMiningSpeedMultiplier, getEnchantedBlockDrops, canToolHarvestBlockDrops } from '../services/enchantments';
 import { isChristmasEventActive } from '../services/christmasEvent';
 import { DEBUG_CATEGORIES, DEBUG_FLOOR_Y, DEBUG_PEDESTAL_Y, DEBUG_BLOCK_Y, getDebugWorldLayout } from '../services/debugWorldCatalog';
 import { getBreakCrackTexture, TextureCache } from '../textures';
@@ -1046,6 +1046,14 @@ interface VoxelWorldProps {
   onOpenFurnace?: (furnaceKey?: string) => void;
   onOpenCartographyTable?: () => void;
   onOpenChest?: (chestKey?: string) => void;
+  onOpenVillagerTrade?: (villager: EntityData) => void;
+  villagerTradeSync?: {
+    id: string;
+    tradeLevel: number;
+    tradeXp: number;
+    tradeOffers: EntityData['tradeOffers'];
+  } | null;
+  isHudAttackHeld?: boolean;
   onUseMap?: () => void;
   survivalInventory?: Record<number, number>;
   onUpdateSurvivalInventory?: React.Dispatch<React.SetStateAction<Record<number, number>>>;
@@ -1282,7 +1290,9 @@ const Animal = React.memo<{
   onSpawnWorldDropsRef?: React.MutableRefObject<((items: Array<{ type: BlockType; count: number }>, origin: Vector3D) => void) | null>;
   equippedArmorRef?: React.MutableRefObject<EquippedArmorState | undefined>;
   onFrozenZombieDefeatedRef?: React.MutableRefObject<(() => void) | undefined>;
-}>(({ data, checkSolid, playerPosRef, removeEntity, spawnArrow, chunksRef, setChunks, editsRef, particlesRef, gameTimeRef, currentBlockRef, perfConfig, onBlockEditRef, entitiesRef, weatherRef, companionCombatRef, onUpdateSurvivalInventoryRef, onNotify, openDoorsRef, setOpenDoors, onSpawnWorldDropsRef, equippedArmorRef, onFrozenZombieDefeatedRef }) => {
+  interactionModeRef?: React.MutableRefObject<'break' | 'place'>;
+  onInteractVillagerRef?: React.MutableRefObject<((villager: EntityData) => void) | undefined>;
+}>(({ data, checkSolid, playerPosRef, removeEntity, spawnArrow, chunksRef, setChunks, editsRef, particlesRef, gameTimeRef, currentBlockRef, perfConfig, onBlockEditRef, entitiesRef, weatherRef, companionCombatRef, onUpdateSurvivalInventoryRef, onNotify, openDoorsRef, setOpenDoors, onSpawnWorldDropsRef, equippedArmorRef, onFrozenZombieDefeatedRef, interactionModeRef, onInteractVillagerRef }) => {
   const meshRef = useRef<THREE.Group>(null);
   const velocityY = useRef(0);
   const knockbackRef = useRef({ x: 0, y: 0, z: 0 });
@@ -3401,13 +3411,25 @@ const Animal = React.memo<{
               : '#307030';
 
   // Render model based on EntityType
+  const handleEntityPointerDown = (e: any) => {
+    e.stopPropagation();
+    if (data.type === EntityType.VILLAGER && (e.button === 2 || interactionModeRef?.current === 'place')) {
+      const p = playerPosRef.current;
+      const dist = Math.hypot(data.pos.x - p.x, data.pos.y - p.y, data.pos.z - p.z);
+      if (dist <= 6.5) {
+        onInteractVillagerRef?.current?.(data);
+      } else if (onNotify) {
+        onNotify('Acércate un poco más al aldeano para comerciar.');
+      }
+      return;
+    }
+    handleHit();
+  };
+
   return (
     <group 
       ref={meshRef}
-      onPointerDown={(e) => {
-        e.stopPropagation();
-        handleHit();
-      }}
+      onPointerDown={handleEntityPointerDown}
     >
       {/* Hitbox matched tightly to entity collision bounds so clicks never clip through walls or floors */}
       <mesh
@@ -3416,10 +3438,7 @@ const Animal = React.memo<{
             ? [0, 0.24, 0]
             : [0, hitbox.centerY, hitbox.centerZ]
         }
-        onPointerDown={(e) => {
-          e.stopPropagation();
-          handleHit();
-        }}
+        onPointerDown={handleEntityPointerDown}
       >
         <boxGeometry
           args={
@@ -6837,12 +6856,43 @@ const Player: React.FC<{
     const fwdY = Math.sin(pitch.current);
     const fwdZ = -Math.cos(yaw.current) * Math.cos(pitch.current);
 
-    if (perspectiveRef.current === 'second') {
-      camera.position.set(px + fwdX * radius, visualY + 0.65 + fwdY * 1.1, pz + fwdZ * radius);
-      camera.lookAt(px, visualY - 0.1, pz);
-    } else if (perspectiveRef.current === 'third') {
-      camera.position.set(px - fwdX * radius, visualY + 0.9 - fwdY * 1.1, pz - fwdZ * radius);
-      camera.lookAt(px + fwdX * 2.5, visualY + fwdY * 2.0, pz + fwdZ * 2.5);
+    if (perspectiveRef.current === 'second' || perspectiveRef.current === 'third') {
+      const isSecond = perspectiveRef.current === 'second';
+      const targetCamX = isSecond ? px + fwdX * radius : px - fwdX * radius;
+      const targetCamY = isSecond ? visualY + 0.65 + fwdY * 1.1 : visualY + 0.9 - fwdY * 1.1;
+      const targetCamZ = isSecond ? pz + fwdZ * radius : pz - fwdZ * radius;
+      const rayDx = targetCamX - px;
+      const rayDy = targetCamY - visualY;
+      const rayDz = targetCamZ - pz;
+      const rayLen = Math.hypot(rayDx, rayDy, rayDz) || 1;
+      let clampedDist = rayLen;
+      for (let d = 0.45; d <= rayLen; d += 0.35) {
+        const frac = d / rayLen;
+        const sx = px + rayDx * frac;
+        const sy = visualY + rayDy * frac;
+        const sz = pz + rayDz * frac;
+        const blk = getBlockTypeAt(sx, sy, sz);
+        if (
+          blk !== BlockType.AIR &&
+          blk !== BlockType.WATER &&
+          blk !== BlockType.LEAVES &&
+          blk !== BlockType.PINE_LEAVES &&
+          blk !== BlockType.CHERRY_LEAVES &&
+          blk !== BlockType.AUTUMN_LEAVES &&
+          blk !== BlockType.DARK_LEAVES &&
+          blk !== BlockType.GLASS
+        ) {
+          clampedDist = Math.max(0.55, d - 0.35);
+          break;
+        }
+      }
+      const clampedFrac = clampedDist / rayLen;
+      camera.position.set(px + rayDx * clampedFrac, visualY + rayDy * clampedFrac, pz + rayDz * clampedFrac);
+      if (isSecond) {
+        camera.lookAt(px, visualY - 0.1, pz);
+      } else {
+        camera.lookAt(px + fwdX * 2.5, visualY + fwdY * 2.0, pz + fwdZ * 2.5);
+      }
     } else {
       camera.position.set(px, visualY, pz);
       camera.rotation.set(0, 0, 0, 'YXZ');
@@ -7192,7 +7242,11 @@ const isHandheldWeaponOrTool = (blk: number) =>
   blk === BlockType.DIAMOND_SWORD ||
   blk === BlockType.DIAMOND_PICKAXE ||
   blk === BlockType.DIAMOND_AXE ||
-  blk === BlockType.DIAMOND_SHOVEL;
+  blk === BlockType.DIAMOND_SHOVEL ||
+  blk === BlockType.FROST_PICKAXE ||
+  blk === BlockType.EVERGREEN_AXE ||
+  blk === BlockType.SNOW_SHOVEL ||
+  blk === BlockType.CANDY_CANE_SWORD;
 
 const isToolBlock = (blk: number) =>
   isHandheldWeaponOrTool(blk) ||
@@ -7222,6 +7276,9 @@ const TargetBlockHighlight: React.FC<{
   playerPosRef: React.MutableRefObject<Vector3D>;
   realmEditorConfigRef: React.MutableRefObject<RealmEditorConfig | undefined>;
   onAimedBlockChangeRef?: React.MutableRefObject<((info: { blockType: BlockType; x: number; y: number; z: number } | null) => void) | undefined>;
+  entitiesRef?: React.MutableRefObject<Record<string, EntityData[]>>;
+  aimedVillagerRef?: React.MutableRefObject<EntityData | null>;
+  isHoldingBreakRef?: React.MutableRefObject<boolean>;
 }> = ({
   chunksRef,
   currentBlockRef,
@@ -7231,6 +7288,9 @@ const TargetBlockHighlight: React.FC<{
   playerPosRef,
   realmEditorConfigRef,
   onAimedBlockChangeRef,
+  entitiesRef,
+  aimedVillagerRef,
+  isHoldingBreakRef,
 }) => {
   const wireframeRef = useRef<THREE.LineSegments>(null);
   const wireMatRef = useRef<THREE.LineBasicMaterial>(null);
@@ -7302,7 +7362,8 @@ const TargetBlockHighlight: React.FC<{
       rayCache.realmSig !== realmSig ||
       (rayCache as any).chunksObj !== chunksRef.current;
 
-    if (!camMoved && !toolChanged && nowRayMs - rayCache.ts < 220) {
+    const refreshInterval = isHoldingBreakRef?.current ? 45 : 220;
+    if (!camMoved && !toolChanged && nowRayMs - rayCache.ts < refreshInterval) {
       return;
     }
     (rayCache as any).chunksObj = chunksRef.current;
@@ -7434,6 +7495,34 @@ const TargetBlockHighlight: React.FC<{
         hitBlk = blk;
         break;
       }
+    }
+
+    if (aimedVillagerRef) {
+      let bestVillager: EntityData | null = null;
+      let bestScore = 0.86;
+      const maxBlockDist = hitBlk === BlockType.AIR ? 5.6 : Math.min(5.6, t + 0.25);
+      const entMap = entitiesRef?.current;
+      if (entMap) {
+        for (const ck in entMap) {
+          const list = entMap[ck];
+          if (!Array.isArray(list)) continue;
+          for (let i = 0; i < list.length; i++) {
+            const ent = list[i];
+            if (!ent || ent.type !== EntityType.VILLAGER || !ent.pos) continue;
+            const vxRel = ent.pos.x - ox;
+            const vyRel = (ent.pos.y + 0.95) - oy;
+            const vzRel = ent.pos.z - oz;
+            const dEnt = Math.hypot(vxRel, vyRel, vzRel);
+            if (dEnt <= 0.25 || dEnt > maxBlockDist) continue;
+            const dot = (vxRel * dx + vyRel * dy + vzRel * dz) / dEnt;
+            if (dot > bestScore) {
+              bestScore = dot;
+              bestVillager = ent;
+            }
+          }
+        }
+      }
+      aimedVillagerRef.current = bestVillager;
     }
 
     if (hitBlk === BlockType.AIR) {
@@ -7637,6 +7726,9 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
     onOpenFurnace,
     onOpenCartographyTable,
     onOpenChest,
+    onOpenVillagerTrade,
+    villagerTradeSync,
+    isHudAttackHeld = false,
     onUseMap,
     survivalInventory,
     onUpdateSurvivalInventory,
@@ -7816,6 +7908,13 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
 
   const onOpenChestRef = useRef(onOpenChest);
   onOpenChestRef.current = onOpenChest;
+
+  const onOpenVillagerTradeRef = useRef(onOpenVillagerTrade);
+  onOpenVillagerTradeRef.current = onOpenVillagerTrade;
+
+  const aimedVillagerRef = useRef<EntityData | null>(null);
+  const isHudAttackHeldRef = useRef(Boolean(isHudAttackHeld));
+  isHudAttackHeldRef.current = Boolean(isHudAttackHeld);
 
   const onUseMapRef = useRef(onUseMap);
   onUseMapRef.current = onUseMap;
@@ -8034,7 +8133,9 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
             Math.abs(prev.pos.z - nextState.pos.z) > 0.25 ||
             Math.abs(prev.pos.y - nextState.pos.y) > 0.25 ||
             prev.routine !== nextState.routine ||
-            prev.bedKey !== nextState.bedKey
+            prev.bedKey !== nextState.bedKey ||
+            prev.tradeLevel !== nextState.tradeLevel ||
+            prev.tradeXp !== nextState.tradeXp
           ) {
             villagerStatesRef.current[ent.id] = nextState;
             changed = true;
@@ -8051,6 +8152,32 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
       clearInterval(timer);
     };
   }, [activeDimension, emitVillagerStates]);
+
+  useEffect(() => {
+    if (!villagerTradeSync) return;
+    const loaded = entitiesRef.current;
+    let updatedEntity: EntityData | null = null;
+    for (const ck in loaded) {
+      const list = loaded[ck];
+      if (!Array.isArray(list)) continue;
+      for (let i = 0; i < list.length; i++) {
+        const ent = list[i];
+        if (ent && ent.id === villagerTradeSync.id) {
+          ent.tradeLevel = villagerTradeSync.tradeLevel;
+          ent.tradeXp = villagerTradeSync.tradeXp;
+          ent.tradeOffers = villagerTradeSync.tradeOffers;
+          updatedEntity = ent;
+        }
+      }
+    }
+    if (updatedEntity) {
+      const persisted = buildVillagerPersistedState(updatedEntity);
+      if (persisted) {
+        villagerStatesRef.current[updatedEntity.id] = persisted;
+        emitVillagerStates();
+      }
+    }
+  }, [villagerTradeSync, emitVillagerStates]);
 
   const spawnWorldDrops = useCallback((items: Array<{ type: BlockType; count: number }>, origin: Vector3D) => {
     if (!Array.isArray(items) || items.length === 0) return;
@@ -8808,8 +8935,9 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
               const isDeepSlate = y < 20;
               const oreRand = getSeededRandom(1234, x + cx * CHUNK_SIZE, z + cz * CHUNK_SIZE, y * 3.7);
               if (isDeepSlate) {
-                if (oreRand < 0.012) data[idx] = BlockType.DIAMOND_ORE;
-                else if (oreRand < 0.035) data[idx] = BlockType.REDSTONE_ORE;
+                if (oreRand < 0.011) data[idx] = BlockType.DIAMOND_ORE;
+                else if (oreRand < 0.015) data[idx] = BlockType.EMERALD_ORE;
+                else if (oreRand < 0.036) data[idx] = BlockType.REDSTONE_ORE;
                 else if (oreRand < 0.065) data[idx] = BlockType.IRON_ORE;
                 else data[idx] = BlockType.TERRACOTTA_BROWN; // Deep slate-like block
               } else {
@@ -9197,7 +9325,8 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
                   } else if (veinField > 0.64) {
                     const cellPick = getSeededRandom(seed + 511, Math.floor(wx / 3), Math.floor(wz / 3), Math.floor(y / 3) * 17);
                     if (isDeepSlate) {
-                      if (cellPick < 0.14) data[idx] = BlockType.DIAMOND_ORE;
+                      if (cellPick < 0.12) data[idx] = BlockType.DIAMOND_ORE;
+                      else if (cellPick < 0.17 && (biome === 'snow' || biome === 'autumn' || h >= 68)) data[idx] = BlockType.EMERALD_ORE;
                       else if (cellPick < 0.34) data[idx] = BlockType.REDSTONE_ORE;
                       else if (cellPick < 0.52) data[idx] = BlockType.GOLD_ORE;
                       else if (cellPick < 0.78) data[idx] = BlockType.IRON_ORE;
@@ -11067,7 +11196,11 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
       const heldTool = currentBlockRef.current;
       const toolEnchs = toolEnchantmentsRef.current?.[heldTool] || [];
       const dropTarget = brokenBlock === BlockType.BED_HEAD ? BlockType.BED : brokenBlock;
-      const resolvedDrops = getEnchantedBlockDrops(dropTarget, toolEnchs);
+      const canHarvest = canToolHarvestBlockDrops(dropTarget, heldTool);
+      const resolvedDrops = canHarvest ? getEnchantedBlockDrops(dropTarget, toolEnchs) : [];
+      if (!canHarvest) {
+        triggerInGameMessageRef.current('⛏️ Necesitas un pico de mayor nivel para obtener este mineral.');
+      }
       const fortuneBoost = activeAddons?.fortuneOreMultiplier && isOreBlockForVeinMiner(dropTarget) ? activeAddons.fortuneOreMultiplier : 1;
       const customDropMult = activeCustomModeRules?.dropMultiplier ? Math.max(1, Math.round(activeCustomModeRules.dropMultiplier)) : 1;
       const totalMult = Math.max(1, fortuneBoost * customDropMult);
@@ -11078,6 +11211,7 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
         );
       }
       for (const ex of extraAddonBrokenBlocks) {
+        if (!canToolHarvestBlockDrops(ex.block, heldTool)) continue;
         const extraDrops = getEnchantedBlockDrops(ex.block, toolEnchs);
         if (extraDrops.length > 0) {
           spawnWorldDrops(
@@ -11188,25 +11322,43 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
       return { ok: false, action: 'unavailable', message: 'Player position not initialized' };
     }
 
-    // 1. Search for any entity within reach (4.5 blocks)
+    // 1. Search for aimed entity within reach cone (4.5 blocks) before block
+    const aimedBlockDist = aimedVoxelRef.current
+      ? Math.hypot(
+          aimedVoxelRef.current.point.x - currPos.x,
+          aimedVoxelRef.current.point.y - (currPos.y + 1.55),
+          aimedVoxelRef.current.point.z - currPos.z
+        )
+      : 99;
+    const poseNow = playerPoseRef?.current || { yaw: 0, pitch: 0 };
+    const lookX = -Math.sin(poseNow.yaw) * Math.cos(poseNow.pitch);
+    const lookY = Math.sin(poseNow.pitch);
+    const lookZ = -Math.cos(poseNow.yaw) * Math.cos(poseNow.pitch);
+
     if (entitiesRef && entitiesRef.current) {
       let hitEntId: string | null = null;
       let hitEntType: EntityType | null = null;
-      let minEntDist = 4.5;
+      let minEntDist = Math.min(4.5, aimedBlockDist + 0.35);
+      let bestAlign = 0.68;
 
       const entChunks = Object.values(entitiesRef.current);
       for (const entList of entChunks) {
         if (!Array.isArray(entList)) continue;
         for (const ent of entList) {
           if (!ent || !ent.pos || ent.type === EntityType.ARROW) continue;
+          if (ent.type === EntityType.VILLAGER && interactionModeRef.current === 'place') continue;
           const hb = getEntityHitbox(ent.type);
           const entCY = ent.pos.y + hb.centerY;
           const dx = ent.pos.x - currPos.x;
-          const dy = entCY - (currPos.y + 1.6);
+          const dy = entCY - (currPos.y + 1.55);
           const dz = ent.pos.z - currPos.z;
           const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
-          if (dist < minEntDist) {
+          if (dist < 0.1 || dist >= minEntDist) continue;
+          const dot = (dx * lookX + dy * lookY + dz * lookZ) / dist;
+          const requiredAlign = ent.type === EntityType.VILLAGER ? 0.88 : bestAlign;
+          if (dot >= requiredAlign) {
             minEntDist = dist;
+            bestAlign = dot;
             hitEntId = ent.id;
             hitEntType = ent.type;
           }
@@ -12795,6 +12947,10 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
   useEffect(() => {
     if (placeTrigger && placeTrigger > (lastPlaceTriggerRef.current || 0)) {
       lastPlaceTriggerRef.current = placeTrigger;
+      if (aimedVillagerRef.current && onOpenVillagerTradeRef.current) {
+        onOpenVillagerTradeRef.current(aimedVillagerRef.current);
+        return;
+      }
       if (aimedVoxelRef.current) {
         executePlace(aimedVoxelRef.current.point, aimedVoxelRef.current.normal);
       } else if (FOOD_STATS[currentBlockRef.current] || currentBlockRef.current === BlockType.ENDER_EYE) {
@@ -12803,6 +12959,18 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
       }
     }
   }, [placeTrigger, executePlace]);
+
+  useEffect(() => {
+    const isSurvivalBreak = isInventoryDropMode(gameModeRef.current);
+    if (isHudAttackHeld) {
+      if (isSurvivalBreak && aimedVoxelRef.current && aimedVoxelRef.current.hitBlock !== BlockType.AIR && aimedVoxelRef.current.hitBlock !== BlockType.BEDROCK) {
+        isHoldingBreakRef.current = true;
+      }
+    } else {
+      isHoldingBreakRef.current = false;
+      activeBreakRef.current = null;
+    }
+  }, [isHudAttackHeld]);
 
   useEffect(() => {
     if (voxelActionsRef) {
@@ -14037,8 +14205,9 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
     const realmCfgNow = realmEditorConfigRef.current;
     const realmToolArmed = !!(realmCfgNow?.enabled && realmCfgNow.tool !== 'none');
 
-    if (isSurvivalBreak && !realmToolArmed && button === 0 && interactionModeRef.current === 'break') {
-      const probeTapBlock = (off: number): BlockType => {
+    let tappedInteractive = false;
+    {
+      const probeTap = (off: number): BlockType => {
         const bx = Math.round(pos.x - normal.x * off);
         const by = Math.round(pos.y - normal.y * off);
         const bz = Math.round(pos.z - normal.z * off);
@@ -14049,22 +14218,26 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
         const tlz = ((bz % CHUNK_SIZE) + CHUNK_SIZE) % CHUNK_SIZE;
         return tc[(tlx * CHUNK_SIZE * WORLD_HEIGHT) + (by * CHUNK_SIZE) + tlz] as BlockType;
       };
-      let tappedBlk = probeTapBlock(0.1);
-      if (tappedBlk === BlockType.AIR) tappedBlk = probeTapBlock(0.02);
+      let probedBlk = probeTap(0.1);
+      if (probedBlk === BlockType.AIR) probedBlk = probeTap(0.02);
+      tappedInteractive = isInteractiveBlock(probedBlk);
 
-      if (!isInteractiveBlock(tappedBlk)) {
-        // Immediate start of continuous progressive mining in break mode for non-interactive blocks;
-        // interactive blocks (Chest, Furnace, Crafting Table, Door, Bed) defer to the 180ms gesture so quick tap opens them.
-        isHoldingBreakRef.current = true;
-        pointerGestureRef.current = {
-          startX: clientX,
-          startY: clientY,
-          point: pos.clone(),
-          normal: normal.clone(),
-          resolved: false,
-          timeoutId: null,
-        };
-        return;
+      if (isSurvivalBreak && !realmToolArmed && button === 0 && interactionModeRef.current === 'break') {
+        const tappedBlk = probedBlk;
+        if (!isInteractiveBlock(tappedBlk)) {
+          // Immediate start of continuous progressive mining in break mode for non-interactive blocks;
+          // interactive blocks (Chest, Furnace, Crafting Table, Door, Bed) defer to gesture so quick tap opens them.
+          isHoldingBreakRef.current = true;
+          pointerGestureRef.current = {
+            startX: clientX,
+            startY: clientY,
+            point: pos.clone(),
+            normal: normal.clone(),
+            resolved: false,
+            timeoutId: null,
+          };
+          return;
+        }
       }
     }
 
@@ -14078,7 +14251,7 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
           executeBreak(pointerGestureRef.current.point, pointerGestureRef.current.normal);
         }
       }
-    }, isSurvivalBreak ? 180 : 240);
+    }, tappedInteractive ? 420 : (isSurvivalBreak ? 180 : 240));
 
     pointerGestureRef.current = {
       startX: clientX,
@@ -14248,6 +14421,7 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
         }}
         onPointerUp={(e) => {
           const wasHoldingProgressive = isHoldingBreakRef.current;
+          const prevBreakProgress = activeBreakRef.current?.progress ?? 0;
           isHoldingBreakRef.current = false;
           activeBreakRef.current = null;
           if (pointerGestureRef.current && !pointerGestureRef.current.resolved) {
@@ -14255,9 +14429,6 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
               clearTimeout(pointerGestureRef.current.timeoutId);
             }
             pointerGestureRef.current.resolved = true;
-            if (wasHoldingProgressive) {
-              return;
-            }
             const tapPt = pointerGestureRef.current.point;
             const tapNorm = pointerGestureRef.current.normal;
             const probeTappedBlock = (off: number): BlockType => {
@@ -14277,10 +14448,15 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
 
             const realmCfgNow = realmEditorConfigRef.current;
             const realmToolArmed = !!(realmCfgNow?.enabled && realmCfgNow.tool !== 'none');
-            const isSurvivalTap = isInventoryDropMode(gameModeRef.current);
-            if (!realmToolArmed && isInteractiveBlock(tappedBlock)) {
+            if (!realmToolArmed && isInteractiveBlock(tappedBlock) && (!wasHoldingProgressive || prevBreakProgress < 0.28)) {
               executePlace(tapPt, tapNorm);
-            } else if (!realmToolArmed && e.button === 0 && interactionModeRef.current === 'break') {
+              return;
+            }
+            if (wasHoldingProgressive) {
+              return;
+            }
+            const isSurvivalTap = isInventoryDropMode(gameModeRef.current);
+            if (!realmToolArmed && e.button === 0 && interactionModeRef.current === 'break') {
               if (!isSurvivalTap) {
                 executeBreak(tapPt, tapNorm);
               }
@@ -14300,6 +14476,9 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
           playerPosRef={playerPosRef}
           realmEditorConfigRef={realmEditorConfigRef}
           onAimedBlockChangeRef={onAimedBlockChangeRef}
+          entitiesRef={entitiesRef}
+          aimedVillagerRef={aimedVillagerRef}
+          isHoldingBreakRef={isHoldingBreakRef}
         />
         <MinecraftEnvironment 
           gameTimeRef={gameTimeRef} 
@@ -14380,6 +14559,8 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
             onSpawnWorldDropsRef={onSpawnWorldDropsRef}
             equippedArmorRef={equippedArmorRef}
             onFrozenZombieDefeatedRef={onFrozenZombieDefeatedRef}
+            interactionModeRef={interactionModeRef}
+            onInteractVillagerRef={onOpenVillagerTradeRef}
           />
         ))}
 

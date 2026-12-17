@@ -26,6 +26,10 @@ export function getMcpAuthToken(): string {
   return process.env.MCP_AUTH_TOKEN?.trim() || "";
 }
 
+export function hasPersistentOAuthSecret(): boolean {
+  return Boolean(process.env.MCP_OAUTH_SECRET?.trim() || process.env.GAME_SESSION_SECRET?.trim());
+}
+
 export function getAuth0Domain(): string {
   const raw = (process.env.AUTH0_DOMAIN || process.env.MCP_AUTH0_DOMAIN || "").trim();
   if (!raw) return "";
@@ -881,11 +885,13 @@ export async function requireMcpAuth(
     return false;
   }
 
+  const baseUrl = getPublicBaseUrl(req);
+  const resourceMetadataUrl = `${baseUrl}/.well-known/oauth-protected-resource`;
   const authChallenge = cfg.oauthConfigured
-    ? `Bearer realm="INFDEV-MCP", error="invalid_token", error_description="Valid Bearer token or OAuth 2.0 JWT required", resource_metadata="/.well-known/oauth-protected-resource"`
+    ? `Bearer realm="INFDEV-MCP", error="invalid_token", error_description="Valid Bearer token or OAuth 2.0 JWT required", resource_metadata="${resourceMetadataUrl}"`
     : `Bearer realm="INFDEV-MCP", error="invalid_token", error_description="Valid Bearer MCP_AUTH_TOKEN required"`;
   res.setHeader("WWW-Authenticate", authChallenge);
-  res.setHeader("Access-Control-Expose-Headers", "WWW-Authenticate, Mcp-Session-Id, MCP-Protocol-Version");
+  res.setHeader("Access-Control-Expose-Headers", "WWW-Authenticate, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID");
 
   if (options.isPost) {
     res.status(401).json({
@@ -900,7 +906,7 @@ export async function requireMcpAuth(
     res.status(401).json({
       ok: false,
       error: "Unauthorized: valid Bearer token or OAuth 2.0 JWT required.",
-      ...(cfg.oauthConfigured ? { resource_metadata: "/.well-known/oauth-protected-resource" } : {}),
+      ...(cfg.oauthConfigured ? { resource_metadata: resourceMetadataUrl } : {}),
     });
   }
   return false;

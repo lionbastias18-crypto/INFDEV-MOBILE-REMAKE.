@@ -1250,8 +1250,10 @@ describe("INFDEV MCP Comprehensive Suite", () => {
       assert.equal(listRes.status, 200);
       const listJson = await listRes.json();
       const toolNames = (listJson.result?.tools || []).map((t: any) => t.name);
-      // 79 total minus 1 admin-only tool (mcp_terminate_session) because mcp:admin is not granted by default
-      assert.equal(toolNames.length, getPublicMcpDiscoverySummary().toolsCount - 1);
+      const expectedNonAdminCount = mcpRegistry
+        .listTools({ includeDeprecated: true })
+        .filter((t) => !(t.requiredScopes || []).includes("mcp:admin")).length;
+      assert.equal(toolNames.length, expectedNonAdminCount);
       assert.ok(toolNames.includes("mcp_list_capabilities"));
       assert.ok(toolNames.includes("google_search"));
       assert.ok(toolNames.includes("get_player_state"));

@@ -212,6 +212,8 @@ export const BLOCK_COLORS: Record<BlockType, string> = {
   [BlockType.SNOW_BRICK]: '#f8fafc',
   [BlockType.BUCKET_MILK]: '#ffffff',
   [BlockType.LEATHER]: '#92400e',
+  [BlockType.EMERALD]: '#10b981',
+  [BlockType.EMERALD_ORE]: '#34d399',
 };
 
 export const BLOCK_NAMES: Record<BlockType, string> = {
@@ -421,6 +423,8 @@ export const BLOCK_NAMES: Record<BlockType, string> = {
   [BlockType.SNOW_BRICK]: 'Ladrillo de Nieve',
   [BlockType.BUCKET_MILK]: 'Cubo de Leche',
   [BlockType.LEATHER]: 'Cuero',
+  [BlockType.EMERALD]: 'Esmeralda',
+  [BlockType.EMERALD_ORE]: 'Mineral de Esmeralda',
 };
 
 export interface SpawnEggMeta {
@@ -521,6 +525,7 @@ export const isNonPlaceableItem = (type: BlockType): boolean =>
   type === BlockType.EVERGREEN_AXE ||
   type === BlockType.SNOW_SHOVEL ||
   type === BlockType.CANDY_COIN_TOKEN ||
+  type === BlockType.EMERALD ||
   isFoodItem(type);
 
 export const getBlockDrops = (brokenBlock: BlockType): { type: BlockType; count: number }[] => {
@@ -564,6 +569,8 @@ export const getBlockDrops = (brokenBlock: BlockType): { type: BlockType; count:
       return [{ type: BlockType.RAW_COPPER, count: 2 + (Math.random() < 0.4 ? 1 : 0) }];
     case BlockType.REDSTONE_ORE:
       return [{ type: BlockType.REDSTONE, count: 3 + (Math.random() < 0.5 ? 1 : 0) }];
+    case BlockType.EMERALD_ORE:
+      return [{ type: BlockType.EMERALD, count: 1 }];
     case BlockType.LEAVES:
     case BlockType.AUTUMN_LEAVES:
     case BlockType.CHERRY_LEAVES:

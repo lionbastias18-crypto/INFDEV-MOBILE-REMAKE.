@@ -294,6 +294,48 @@ export class MultiplayerAuthorityRegistry {
     this.pruneStale();
     return this.playersByWorld.get(worldId)?.size || 0;
   }
+
+  public getActiveRoomsSummary(): {
+    totalWorlds: number;
+    totalPlayers: number;
+    claimedDropNonces: number;
+    rooms: Array<{
+      worldId: string;
+      playerCount: number;
+      dimensions: string[];
+      lastSeenAt: number;
+    }>;
+  } {
+    this.pruneStale();
+    let totalPlayers = 0;
+    const rooms: Array<{
+      worldId: string;
+      playerCount: number;
+      dimensions: string[];
+      lastSeenAt: number;
+    }> = [];
+    for (const [worldId, worldMap] of this.playersByWorld.entries()) {
+      totalPlayers += worldMap.size;
+      const dims = new Set<string>();
+      let latest = 0;
+      for (const state of worldMap.values()) {
+        dims.add(state.dimension || "overworld");
+        if (state.lastSeenAt > latest) latest = state.lastSeenAt;
+      }
+      rooms.push({
+        worldId,
+        playerCount: worldMap.size,
+        dimensions: Array.from(dims),
+        lastSeenAt: latest,
+      });
+    }
+    return {
+      totalWorlds: rooms.length,
+      totalPlayers,
+      claimedDropNonces: this.claimedDropNonces.size,
+      rooms,
+    };
+  }
 }
 
 export const multiplayerRegistry = new MultiplayerAuthorityRegistry();

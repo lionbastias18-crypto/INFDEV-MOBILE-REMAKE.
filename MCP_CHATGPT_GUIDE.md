@@ -55,12 +55,12 @@
 ### Módulos principales en `services/mcp/`
 - **`types.ts`**: Tipos del protocolo MCP (`2025-06-18`, `2025-03-26`, `2024-11-05`), JSON-RPC 2.0, ámbitos (`ToolScope`), anotaciones ChatGPT, recursos, plantillas, prompts y contratos de auditoría.
 - **`protocolServer.ts`**: Dispatcher completo de JSON-RPC 2.0 (`initialize`, `ping`, `logging/setLevel`, `tools/list`, `tools/call`, `resources/list`, `resources/read`, `resources/templates/list`, `resources/subscribe`, `resources/unsubscribe`, `prompts/list`, `prompts/get`, `completion/complete`, `notifications/initialized`, `notifications/cancelled`).
-- **`sessionManager.ts`**: Ciclo de vida de sesiones (máximo `128` activas en memoria, expiración por inactividad de 30 min), mapa de cancelación por solicitud (`AbortController`), suscripciones a recursos y hasta 2 flujos SSE por sesión para reconexión sin duplicar sesiones.
+- **`sessionManager.ts`**: Ciclo de vida de sesiones (máximo `128` activas, expiración por inactividad de `4 h`, persistencia atómica en disco + IDs sellados `mcp1.*` recuperables ante reinicios con `MCP_OAUTH_SECRET` y tombstone para sesiones cerradas con `DELETE /mcp`), mapa de cancelación (`AbortController`), suscripciones a recursos y hasta 2 flujos SSE por sesión.
 - **`toolRegistry.ts`**: Registro central con validación estricta de esquemas JSON, ganchos de validación personalizada, detección de conflictos/dependencias (`detectCompatibilityIssues`), control de permisos por scope, límites de frecuencia por herramienta, flujo de confirmación, cancelación/timeout y generador vivo de documentación JSON/Markdown.
 - **`auditAndConfirm.ts`**: Buffer circular acotado (250 registros) con redacción automática de tokens/claves/cabeceras y desafíos criptográficos de confirmación de un solo uso (`cfm_...`) ligados a sesión, usuario y hash exacto de argumentos.
-- **`oauthProvider.ts`**: Proveedor OAuth 2.0 + PKCE `S256` + Registro Dinámico de Clientes (`RFC 7591`) + metadatos `RFC 8414` + rotación de `refresh_token` y revocación de `jti`.
+- **`oauthProvider.ts`**: Proveedor OAuth 2.0 `self` + PKCE `S256` + DCR (`RFC 7591` con `none` y `client_secret_post`) + `client_id` sellado (`mcpc1.*`) + `refresh_token` rotatorio cifrado (`AES-256-GCM`, `rt2.*`, ventana predeterminada de 30 días) con detección de reuso por familia, persistencia atómica en disco y revocación de `jti`.
 - **`externalIntegrations.ts`**: Integración real con Google Custom Search JSON API / Serper API y descargas HTTP seguras con validación DNS, bloqueo de IPs privadas/reservadas/metadatos cloud, control de redirecciones (máx. 3 saltos), límite de 512 KB y extracción limpia de HTML.
-- **`builtinTools.ts` y `legacyAdapter.ts`**: 13 herramientas nativas MCP + todas las herramientas heredadas de `services/mcpCore.ts` preservadas sin pérdida de compatibilidad.
+- **`builtinTools.ts`, `projectExpansionTools.ts` y `legacyAdapter.ts`**: 13 herramientas nativas base + 25 herramientas auditadas de proyecto/diagnóstico/mundos/addons/seguridad/admin/operaciones + todas las herramientas heredadas de `services/mcpCore.ts` (**104 herramientas en total**).
 - **`extensibility.ts`**: Registro de 9 namespaces reservados para módulos futuros de **INFDEV MOBILE — REMAKE** con límite de sobre de puente de 64 KB pensado para tabletas Android de 4 GB de RAM.
 
 ---
@@ -87,9 +87,11 @@ Configura las variables en el panel **Secrets** o en **Render Dashboard** (nunca
 
 | Variable | Uso | Obligatoria |
 |---|---|---|
-| `MCP_OAUTH_PROVIDER` | Modo de autenticación MCP: `auto` (por defecto), `self` (recomendado para ChatGPT), `auth0`, `dual` o `bearer`. | Recomendada (`self` para ChatGPT) |
+| `MCP_OAUTH_PROVIDER` | Modo de autenticación MCP: `self` (oficial recomendado para ChatGPT), `auto`, `auth0`, `dual` o `bearer`. | Recomendada (`self` para ChatGPT) |
 | `MCP_AUTH_TOKEN` | Token secreto maestro para Bearer estático y aprobación en `/oauth/authorize`. | Recomendada (o Auth0 / `MCP_PAIRING_CODE`) |
-| `MCP_OAUTH_SECRET` | Clave HMAC-SHA256 para firmar tokens OAuth propios entre reinicios. | Muy recomendada en producción |
+| `MCP_OAUTH_SECRET` | Clave HMAC/AES fija (32+ chars) para que `client_id`, JWT, `refresh_token` y sesiones `mcp1.*` sobrevivan reinicios y spin-downs de Render. | **Crítica en producción** |
+| `MCP_OAUTH_ACCESS_TTL_SEC` | Vida útil de `access_token` en segundos (rango `300–86400`, por defecto `14400` = 4h). | Opcional |
+| `MCP_OAUTH_REFRESH_TTL_DAYS` | Vida útil rotatoria de `refresh_token` en días (rango `1–90`, por defecto `30` días). | Opcional |
 | `MCP_PAIRING_CODE` | Código opcional para emparejar el juego web y autorizar accesos `oauth_paired_user`. | Opcional |
 | `AUTH0_DOMAIN` | Dominio Auth0 (ej. `tenant.us.auth0.com`) si usas Auth0 (`auth0` o `dual`). No desactiva OAuth propio en `auto` ni `self`. | Opcional |
 | `AUTH0_AUDIENCE` | Audience configurada en la API de Auth0. | Si usas `AUTH0_DOMAIN` |
@@ -110,8 +112,8 @@ INFDEV MCP falla de manera cerrada (`HTTP 503`) si `MCP_OAUTH_PROVIDER` tiene un
 
 1. **`self` — OAuth 2.0 + PKCE `S256` + DCR autoalojado (Recomendado para ChatGPT)**:
    - Activo con `MCP_OAUTH_PROVIDER=self` (y también seleccionado por `auto` siempre que exista `MCP_AUTH_TOKEN` o `MCP_PAIRING_CODE`, incluso si `AUTH0_DOMAIN` está presente).
-   - Expone descubrimiento `/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`, `POST /oauth/register`, `GET/POST /oauth/authorize`, `POST /oauth/token` y `POST /oauth/revoke`.
-   - Permite a ChatGPT registrarse automáticamente y obtener tokens JWT propios (`HS256`, `token_provider: "infdev_self_oauth"`) con `refresh_token` rotatorio tras aprobar con `MCP_AUTH_TOKEN` o `MCP_PAIRING_CODE` (nunca concede `mcp:admin` por defecto).
+   - Expone descubrimiento tanto raíz como con sufijo `/mcp` (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-protected-resource/mcp`, `/.well-known/oauth-authorization-server`, `/.well-known/oauth-authorization-server/mcp`, `/.well-known/openid-configuration`, `/.well-known/openid-configuration/mcp`), además de `POST /oauth/register` (`none` y `client_secret_post`), `GET/POST /oauth/authorize`, `POST /oauth/token` y `POST /oauth/revoke`.
+   - Permite a ChatGPT registrarse automáticamente y obtener tokens JWT propios (`HS256`, `token_provider: "infdev_self_oauth"`) con `refresh_token` rotatorio cifrado (30 días por defecto) y clientes DCR sellados que sobreviven reinicios cuando `MCP_OAUTH_SECRET` está definido (nunca concede `mcp:admin` por defecto).
 2. **`auth0` — Auth0 OAuth 2.0 RS256 JWT**:
    - Activo con `MCP_OAUTH_PROVIDER=auth0` (o `auto` cuando solo existe `AUTH0_DOMAIN`); valida RS256 vía JWKS, emisor `https://<AUTH0_DOMAIN>/` y audience estricta, y redirige `/.well-known/oauth-authorization-server` a Auth0.
 3. **`dual` — OAuth propio + Auth0 separados**:
@@ -178,13 +180,22 @@ Las herramientas tienen `inputSchema` tipado, `additionalProperties: false`, ano
 | `http_fetch` | `external` | `mcp:external` | No | Petición HTTP `GET`/`HEAD` segura hacia web pública autorizada con tope de bytes y timeout. |
 | `extract_web_page` | `external` | `mcp:external` | No | Descarga una página pública y extrae título, descripción, texto limpio y enlaces principales. |
 
-### Herramientas Heredadas Preservadas (`services/mcpCore.ts` vía `legacyAdapter.ts`)
+### Herramientas Auditadas de Expansión INFDEV (25 herramientas)
+- **A. Estado y Diagnóstico (`diagnostics`, `mcp:read`)**: `infdev_status_overview`, `infdev_diagnose_errors`, `infdev_services_status`, `infdev_performance_metrics`, `infdev_recent_logs`, `infdev_check_game_connection`.
+- **B. Proyecto y Desarrollo (`project`)**: `project_list_structure` (`mcp:read`), `project_search_files` (`mcp:read`), `project_read_file` (`mcp:read`, lectura acotada con bloqueo de `.env`/keystores/traversal), `project_list_dependencies` (`mcp:read`), `project_inspect_changes` (`mcp:read`), `project_run_checks` (`mcp:admin` + confirmación obligatoria, solo checks en lista blanca).
+- **C. Mundos (`world`, `mcp:read`)**: `world_list_templates_and_modes`, `world_inspect_active`, `world_list_multiplayer_rooms`, `world_validate_config`.
+- **D. Addons (`addons`, `mcp:read`)**: `addons_list_catalog`, `addons_inspect_info`, `addons_check_compatibility`.
+- **E. Administración (`admin`, `mcp:admin`)**: `admin_list_sessions_and_roles` (sujetos enmascarados sin email en claro), `admin_get_feature_flags`, `admin_get_server_activity`.
+- **F. Seguridad (`security`)**: `security_diagnose_auth` (`mcp:read`), `security_audit_config` (`mcp:admin`).
+- **G. Operación MCP (`protocol`, `mcp:read`)**: `mcp_connection_diagnostics`.
+
+### Herramientas Heredadas Preservadas (`services/mcpCore.ts` vía `legacyAdapter.ts` — 66 herramientas)
 Todas las herramientas existentes del motor voxel y agente autónomo permanecen operativas bajo `game:command`:
 - **Proyecto y diagnóstico**: `get_project_info`, `search_blocks`, `get_game_commands`, `check_gemini_status`, `get_game_connection_status`, `get_server_diagnostics`, `get_session_info`, `get_system_compatibility`.
 - **Mundo, construcción y estado**: `get_player_state`, `observe_environment`, `get_world_state`, `get_dimension_info`, `get_inventory`, `get_nearby_entities`, `get_active_players`, `get_block_at`, `inspect_block`, `get_block_neighbors`, `get_reachable_positions`, `verify_block_action`, `get_survival_status`, `get_game_events`, `gameplay_plan`.
 - **Acciones en vivo (requieren cliente del juego emparejado)**: `move_player`, `navigate_to`, `look_at`, `place_block`, `break_block`, `mine_blocks`, `craft_item`, `open_chest`, `chest_transfer`, `get_chest_contents`, `find_nearby_chests`, `smelt_item`, `get_furnace_status`, `interact`, `attack`, `use_item`, `select_hotbar_slot`, `set_game_mode`, `set_time`, `send_chat`, `execute_action_sequence`, `get_crafting_recipes`, `find_item_storage`, y herramientas del agente autónomo (`get_autonomous_agent_*`, `control_autonomous_agent`, etc.).
 
-> También puedes consultar el catálogo exacto en vivo llamando a `mcp_get_tool_docs` con `{ "format": "markdown" }`.
+> En total hay **104 herramientas activas** (`66` heredadas + `13` nativas base + `25` nuevas). También puedes consultar el catálogo exacto en vivo llamando a `mcp_get_tool_docs` con `{ "format": "markdown" }`.
 
 ### Flujo de Confirmación Segura (Operaciones Sensibles)
 Para herramientas con `requiresConfirmation: true` (como `mcp_terminate_session`):
@@ -246,7 +257,8 @@ INFDEV MCP está diseñado para ejecutarse sin degradar el cliente de **INFDEV M
 | Síntoma | Causa probable | Solución |
 |---|---|---|
 | ChatGPT recibe `503 Server authentication is not configured` | No definiste `MCP_AUTH_TOKEN`, `MCP_PAIRING_CODE` ni `AUTH0_DOMAIN`. | Añade `MCP_AUTH_TOKEN` y `MCP_OAUTH_SECRET` en las variables del servidor y reinicia. |
-| ChatGPT pierde la sesión tras reiniciar Render | Cambió el secreto de firma OAuth efímero en memoria. | Configura un valor fijo en `MCP_OAUTH_SECRET` en Render Dashboard. |
+| ChatGPT pierde la sesión o el `refresh_token` tras reiniciar Render | Cambió el secreto de firma OAuth efímero en memoria o caducó Render Free sin `MCP_OAUTH_SECRET`. | Configura un valor fijo en `MCP_OAUTH_SECRET` (32+ chars) y verifica con `mcp_connection_diagnostics`. |
+| Descubrimiento `/.well-known/oauth-protected-resource/mcp` devuelve HTML | Despliegue previo sin las rutas con sufijo `/mcp`. | Actualiza `server.ts` y redespliega en Render para servir JSON RFC 9728 en ambas rutas. |
 | `google_search` devuelve `SEARCH_PROVIDER_NOT_CONFIGURED` | No hay proveedor externo configurado. | Añade `GOOGLE_CSE_API_KEY` + `GOOGLE_CSE_CX` o `SERPER_API_KEY` en el servidor. |
 | `http_fetch` bloquea un dominio | El host no está en `MCP_HTTP_ALLOWLIST` o apunta a IP privada/local. | Añade el dominio público permitido a `MCP_HTTP_ALLOWLIST` o deja la variable vacía si deseas modo web público. |
 | Herramienta de juego devuelve puente desconectado | No hay una sesión de juego emparejada en `/api/mcp-bridge/pair`. | Entra a un mundo en la app y empareja la sesión (`/mcppair <código>` si aplica). |

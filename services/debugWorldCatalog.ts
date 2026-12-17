@@ -150,6 +150,8 @@ const CATEGORY_SETS: Record<DebugBlockCategoryId, ReadonlySet<BlockType>> = {
     BlockType.GOLD_INGOT,
     BlockType.RAW_COPPER,
     BlockType.COPPER_INGOT,
+    BlockType.EMERALD,
+    BlockType.EMERALD_ORE,
   ]),
   Building: new Set<BlockType>([
     BlockType.WOOD,
