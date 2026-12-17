@@ -3,12 +3,14 @@ import React, { useMemo, useRef, useState, useEffect, useLayoutEffect, useCallba
 import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import { Stars, Html } from '@react-three/drei';
 import * as THREE from 'three';
-import { CHUNK_SIZE, WORLD_HEIGHT, BLOCK_COLORS, VIEW_DISTANCE, BLOCK_NAMES, SPAWN_EGG_BY_BLOCK, SPAWN_EGG_LIST, FOOD_STATS, isNonPlaceableItem } from '../constants';
+import { CHUNK_SIZE, WORLD_HEIGHT, BLOCK_COLORS, VIEW_DISTANCE, BLOCK_NAMES, SPAWN_EGG_BY_BLOCK, SPAWN_EGG_LIST, FOOD_STATS, isNonPlaceableItem, getBlockDrops } from '../constants';
 import { BlockType, EntityType, EntityData, Vector3D, NoiseConfig, PerformanceConfig, CharacterSkinId, CustomCharacterConfig, ActivePlayerInfo, GeminiAgentConfig, GeminiAgentTelemetry, RealmEditorConfig, RealmBatchEditPayload, WorldDropData, EquippedArmorState, PlayerAnimSyncState, OfficialGameMode, ChunkPresetId, TextureProfileId, WorldDifficulty, CustomModeRules, MinigameConfig, VillagerPersistedState } from '../types';
 import { playPlaceSound, playBreakSound, playStepSound, resumeAudio, playSleepSound, playHurtSound, playZombieSound, playCreeperSizzle, playExplosionSound, playBowShootSound, updateAmbientEnvironment, playJukeboxMusic, stopJukeboxMusic, stopAllJukeboxMusic, playCatSound, playAttackSwingSound, playMiningTickSound, playIceSkateSound, playDropPickupSound, playCandyCoinSound, setAudioListenerPose, playCreatureSound } from '../services/audioService';
 import { CharacterModel, FirstPersonHand, CHARACTER_SKINS, resolveCharacterSkin } from './CharacterModel';
 import { applyCharacterProceduralPose } from '../services/characterAnimator';
 import GeminiAutonomousAgent, { AutonomousAgentCombatState, HitEntityOptions } from './GeminiAutonomousAgent';
+import ChatGptPlayer2 from './ChatGptPlayer2';
+import { player2Service } from '../services/player2Service';
 import { gameState } from '../store';
 import { createNoise2D, createNoise3D } from 'simplex-noise';
 import { isSoftwareWebGL } from '../utils/webglUtils';
@@ -1011,6 +1013,23 @@ export interface VoxelActionsBridge {
   hasNearbyBlock?: (blockType: BlockType, radius?: number) => boolean;
   getNearbyDrops?: (opts?: { radius?: number; maxCount?: number }) => Array<{ id: string; blockType: number; name: string; count: number; position: Vector3D; distance: number }>;
   pickupNearbyDrops?: (opts?: { radius?: number }) => { ok: boolean; pickedCount: number; items: Array<{ blockType: number; name: string; count: number }> };
+  p2BreakBlockAt?: (opts: { x: number; y: number; z: number }) => McpActionResult;
+  p2PlaceBlockAt?: (opts: {
+    x: number;
+    y: number;
+    z: number;
+    blockId?: number;
+    blockName?: string;
+    allowReplaceFluid?: boolean;
+  }) => McpActionResult;
+  p2InteractAt?: (opts: { x: number; y: number; z: number }) => McpActionResult;
+  p2AttackEntity?: (opts?: { entityId?: string }) => McpActionResult;
+  p2LookAround?: (opts: { yawDeltaDeg?: number; pitchDeltaDeg?: number }) => {
+    ok: boolean;
+    target: 'player_2';
+    before: { yawDeg: number; pitchDeg: number };
+    after: { yawDeg: number; pitchDeg: number };
+  };
 }
 
 interface VoxelWorldProps {
@@ -14085,6 +14104,339 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
           }
           return { ok: true, pickedCount: totalPicked, items: picked };
         },
+        p2LookAround: (opts: { yawDeltaDeg?: number; pitchDeltaDeg?: number }) => {
+          const res = player2Service.applyLookDelta(
+            Number(opts?.yawDeltaDeg || 0),
+            Number(opts?.pitchDeltaDeg || 0)
+          );
+          return {
+            ok: true,
+            target: 'player_2' as const,
+            before: res.before,
+            after: res.after,
+          };
+        },
+        p2BreakBlockAt: (opts: { x: number; y: number; z: number }): McpActionResult => {
+          const p2 = player2Service.getSnapshot();
+          if (!p2.joined) {
+            return { ok: false, action: 'player2_not_joined', message: 'ChatGPT Player 2 is not in the active world' };
+          }
+          const gm = normalizeGameMode(gameModeRef.current);
+          if (gm === 'spectator' || gm === 'adventure') {
+            return { ok: false, action: 'break_blocked', message: `Cannot break blocks in ${gameModeRef.current} mode` };
+          }
+          const wx = Math.round(Number(opts?.x));
+          const wy = Math.round(Number(opts?.y));
+          const wz = Math.round(Number(opts?.z));
+          if (!Number.isFinite(wx) || !Number.isFinite(wy) || !Number.isFinite(wz)) {
+            return { ok: false, action: 'invalid_coordinates', message: 'Invalid target coordinates' };
+          }
+          if (wy < 0 || wy >= WORLD_HEIGHT || Math.max(Math.abs(wx), Math.abs(wz)) >= 3000) {
+            return { ok: false, action: 'out_of_bounds', message: 'Target coordinates out of world bounds' };
+          }
+          const reachDist = Math.hypot(wx - p2.position.x, wy - (p2.position.y - 0.8), wz - p2.position.z);
+          if (reachDist > 6.5) {
+            return {
+              ok: false,
+              action: 'out_of_reach',
+              message: `Block at (${wx}, ${wy}, ${wz}) is ${reachDist.toFixed(1)} blocks away from Player 2 (max 6.5)`,
+            };
+          }
+          const cx = Math.floor(wx / CHUNK_SIZE);
+          const cz = Math.floor(wz / CHUNK_SIZE);
+          const k = `${cx},${cz}`;
+          const baseChunk = chunksRef.current[k];
+          if (!baseChunk) {
+            return { ok: false, action: 'chunk_unloaded', message: 'Target chunk is not loaded' };
+          }
+          const lx = ((wx % CHUNK_SIZE) + CHUNK_SIZE) % CHUNK_SIZE;
+          const lz = ((wz % CHUNK_SIZE) + CHUNK_SIZE) % CHUNK_SIZE;
+          const idx = (lx * CHUNK_SIZE * WORLD_HEIGHT) + (wy * CHUNK_SIZE) + lz;
+          const existingBlk = baseChunk[idx] as BlockType;
+          if (existingBlk === BlockType.AIR) {
+            return { ok: false, action: 'no_target', message: `Target (${wx}, ${wy}, ${wz}) is already Air` };
+          }
+          if (existingBlk === BlockType.BEDROCK) {
+            return { ok: false, action: 'unbreakable', message: 'Bedrock cannot be broken' };
+          }
+          const mutated = new Uint8Array(baseChunk);
+          mutated[idx] = BlockType.AIR;
+          chunksRef.current[k] = mutated;
+          savedChunksRef.current[k] = mutated;
+          setChunks((prev) => ({ ...prev, [k]: mutated }));
+          if (editsRef.current) {
+            editsRef.current[`${wx},${wy},${wz}`] = BlockType.AIR;
+          }
+          if (chunksRef.current[k]?.[idx] !== BlockType.AIR) {
+            return { ok: false, action: 'verification_failed', message: 'Chunk state did not confirm block removal' };
+          }
+          if (onBlockEditRef.current) {
+            onBlockEditRef.current(wx, wy, wz, BlockType.AIR, existingBlk, true, true);
+          }
+          const drops = getBlockDrops(existingBlk);
+          for (const d of drops) {
+            player2Service.addInventoryItem(d.type, d.count);
+          }
+          player2Service.triggerAttackSwing();
+          playBreakSound(existingBlk);
+          const blkName = BLOCK_NAMES[existingBlk] || String(existingBlk);
+          player2Service.recordMemory('interaction', `Broke ${blkName} at (${wx}, ${wy}, ${wz})`, true, { x: wx, y: wy, z: wz });
+          return {
+            ok: true,
+            action: 'p2_break_block',
+            position: { x: wx, y: wy, z: wz },
+            brokenBlock: { id: existingBlk, name: blkName },
+            message: `Player 2 broke ${blkName} at (${wx}, ${wy}, ${wz})`,
+          };
+        },
+        p2PlaceBlockAt: (opts: {
+          x: number;
+          y: number;
+          z: number;
+          blockId?: number;
+          blockName?: string;
+          allowReplaceFluid?: boolean;
+        }): McpActionResult => {
+          const p2 = player2Service.getSnapshot();
+          if (!p2.joined) {
+            return { ok: false, action: 'player2_not_joined', message: 'ChatGPT Player 2 is not in the active world' };
+          }
+          const gm = normalizeGameMode(gameModeRef.current);
+          if (gm === 'spectator' || gm === 'adventure') {
+            return { ok: false, action: 'place_blocked', message: `Cannot place blocks in ${gameModeRef.current} mode` };
+          }
+          const wx = Math.round(Number(opts?.x));
+          const wy = Math.round(Number(opts?.y));
+          const wz = Math.round(Number(opts?.z));
+          if (!Number.isFinite(wx) || !Number.isFinite(wy) || !Number.isFinite(wz)) {
+            return { ok: false, action: 'invalid_coordinates', message: 'Invalid block coordinates' };
+          }
+          if (wy < 0 || wy >= WORLD_HEIGHT || Math.max(Math.abs(wx), Math.abs(wz)) >= 3000) {
+            return { ok: false, action: 'out_of_bounds', message: 'Coordinates out of world bounds' };
+          }
+          const reachDist = Math.hypot(wx - p2.position.x, wy - (p2.position.y - 0.8), wz - p2.position.z);
+          if (reachDist > 6.5) {
+            return {
+              ok: false,
+              action: 'out_of_reach',
+              message: `Target (${wx}, ${wy}, ${wz}) is ${reachDist.toFixed(1)} blocks away from Player 2 (max 6.5)`,
+            };
+          }
+          const blockToPlace = player2Service.resolveBlockIdFromInventory({
+            blockId: opts?.blockId,
+            blockName: opts?.blockName,
+          });
+          if (!blockToPlace || (blockToPlace as number) === BlockType.AIR || isNonPlaceableItem(blockToPlace) || SPAWN_EGG_BY_BLOCK[blockToPlace]) {
+            return {
+              ok: false,
+              action: 'place_blocked',
+              message: `${opts?.blockName || blockToPlace || 'Item'} is not a placeable block`,
+            };
+          }
+          const invEntry = p2.inventory.find((entry) => entry.id === blockToPlace);
+          if (!invEntry || invEntry.count <= 0) {
+            return {
+              ok: false,
+              action: 'out_of_inventory',
+              message: `Player 2 has no ${BLOCK_NAMES[blockToPlace] || blockToPlace} in Player 2 inventory`,
+            };
+          }
+          const p1 = playerPosRef.current;
+          const overlapsP1 =
+            wx + 0.5 > p1.x - 0.28 && wx - 0.5 < p1.x + 0.28 &&
+            wy + 0.5 > p1.y - 1.48 && wy - 0.5 < p1.y + 0.22 &&
+            wz + 0.5 > p1.z - 0.28 && wz - 0.5 < p1.z + 0.28;
+          const overlapsP2 =
+            wx + 0.5 > p2.position.x - 0.28 && wx - 0.5 < p2.position.x + 0.28 &&
+            wy + 0.5 > p2.position.y - 1.48 && wy - 0.5 < p2.position.y + 0.22 &&
+            wz + 0.5 > p2.position.z - 0.28 && wz - 0.5 < p2.position.z + 0.28;
+          if (overlapsP1 || overlapsP2) {
+            return {
+              ok: false,
+              action: 'place_blocked',
+              message: overlapsP1 ? 'Target coordinate overlaps Player 1 body' : 'Target coordinate overlaps Player 2 body',
+            };
+          }
+          const cx = Math.floor(wx / CHUNK_SIZE);
+          const cz = Math.floor(wz / CHUNK_SIZE);
+          const k = `${cx},${cz}`;
+          const baseChunk = chunksRef.current[k];
+          if (!baseChunk) {
+            return { ok: false, action: 'chunk_unloaded', message: 'Target chunk is not loaded' };
+          }
+          const lx = ((wx % CHUNK_SIZE) + CHUNK_SIZE) % CHUNK_SIZE;
+          const lz = ((wz % CHUNK_SIZE) + CHUNK_SIZE) % CHUNK_SIZE;
+          const idx = (lx * CHUNK_SIZE * WORLD_HEIGHT) + (wy * CHUNK_SIZE) + lz;
+          const existingBlk = baseChunk[idx] as BlockType;
+          const allowFluid = opts?.allowReplaceFluid !== false;
+          if (existingBlk !== BlockType.AIR && !(allowFluid && (existingBlk === BlockType.WATER || existingBlk === BlockType.LAVA))) {
+            return {
+              ok: false,
+              action: 'place_blocked',
+              message: `Position (${wx}, ${wy}, ${wz}) is occupied by ${BLOCK_NAMES[existingBlk] || existingBlk}`,
+            };
+          }
+          if (!player2Service.consumeInventoryItem(blockToPlace, 1)) {
+            return {
+              ok: false,
+              action: 'out_of_inventory',
+              message: `Failed to reserve ${BLOCK_NAMES[blockToPlace] || blockToPlace} from Player 2 inventory`,
+            };
+          }
+          const mutated = new Uint8Array(baseChunk);
+          mutated[idx] = blockToPlace;
+          chunksRef.current[k] = mutated;
+          savedChunksRef.current[k] = mutated;
+          setChunks((prev) => ({ ...prev, [k]: mutated }));
+          if (editsRef.current) {
+            editsRef.current[`${wx},${wy},${wz}`] = blockToPlace;
+          }
+          if (chunksRef.current[k]?.[idx] !== blockToPlace) {
+            return { ok: false, action: 'verification_failed', message: 'Chunk state did not confirm block placement' };
+          }
+          if (onBlockEditRef.current) {
+            onBlockEditRef.current(wx, wy, wz, blockToPlace, existingBlk, true, true);
+          }
+          player2Service.triggerAttackSwing();
+          playPlaceSound(blockToPlace);
+          const placedName = BLOCK_NAMES[blockToPlace] || String(blockToPlace);
+          player2Service.recordMemory('interaction', `Placed ${placedName} at (${wx}, ${wy}, ${wz})`, true, { x: wx, y: wy, z: wz });
+          return {
+            ok: true,
+            action: 'p2_place_block',
+            position: { x: wx, y: wy, z: wz },
+            placedBlock: { id: blockToPlace, name: placedName },
+            message: `Player 2 placed ${placedName} at (${wx}, ${wy}, ${wz})`,
+          };
+        },
+        p2InteractAt: (opts: { x: number; y: number; z: number }): McpActionResult => {
+          const p2 = player2Service.getSnapshot();
+          if (!p2.joined) {
+            return { ok: false, action: 'player2_not_joined', message: 'ChatGPT Player 2 is not in the active world' };
+          }
+          const gm = normalizeGameMode(gameModeRef.current);
+          if (gm === 'spectator') {
+            return { ok: false, action: 'blocked', message: 'Cannot interact in spectator mode' };
+          }
+          const wx = Math.round(Number(opts?.x));
+          const wy = Math.round(Number(opts?.y));
+          const wz = Math.round(Number(opts?.z));
+          if (!Number.isFinite(wx) || !Number.isFinite(wy) || !Number.isFinite(wz) || wy < 0 || wy >= WORLD_HEIGHT) {
+            return { ok: false, action: 'invalid_coordinates', message: 'Invalid block coordinates' };
+          }
+          const reachDist = Math.hypot(wx - p2.position.x, wy - (p2.position.y - 0.8), wz - p2.position.z);
+          if (reachDist > 6.5) {
+            return { ok: false, action: 'out_of_reach', message: `Target (${wx}, ${wy}, ${wz}) is > 6.5 blocks from Player 2` };
+          }
+          const cx = Math.floor(wx / CHUNK_SIZE);
+          const cz = Math.floor(wz / CHUNK_SIZE);
+          const k = `${cx},${cz}`;
+          const chunk = chunksRef.current[k];
+          if (!chunk) {
+            return { ok: false, action: 'chunk_unloaded', message: 'Target chunk is not loaded' };
+          }
+          const lx = ((wx % CHUNK_SIZE) + CHUNK_SIZE) % CHUNK_SIZE;
+          const lz = ((wz % CHUNK_SIZE) + CHUNK_SIZE) % CHUNK_SIZE;
+          const blk = chunk[(lx * CHUNK_SIZE * WORLD_HEIGHT) + (wy * CHUNK_SIZE) + lz] as BlockType;
+          if (!isInteractiveBlock(blk)) {
+            return {
+              ok: false,
+              action: 'not_interactable',
+              message: `Block ${BLOCK_NAMES[blk] || blk} at (${wx}, ${wy}, ${wz}) is not interactable`,
+            };
+          }
+          if (blk === BlockType.DOOR) {
+            let doorBaseY = wy;
+            if (wy > 0) {
+              const idxBelow = (lx * CHUNK_SIZE * WORLD_HEIGHT) + ((wy - 1) * CHUNK_SIZE) + lz;
+              if (chunk[idxBelow] === BlockType.DOOR) {
+                doorBaseY = wy - 1;
+              }
+            }
+            const doorKey = `${wx},${doorBaseY},${wz}`;
+            const nextOpen = !openDoorsRef.current[doorKey];
+            setOpenDoors((prev) => ({ ...prev, [doorKey]: nextOpen }));
+            player2Service.triggerAttackSwing();
+            playPlaceSound(BlockType.DOOR);
+            player2Service.recordMemory(
+              'interaction',
+              `${nextOpen ? 'Opened' : 'Closed'} door at (${wx}, ${doorBaseY}, ${wz})`,
+              true,
+              { x: wx, y: doorBaseY, z: wz }
+            );
+            return {
+              ok: true,
+              action: 'p2_toggle_door',
+              isOpen: nextOpen,
+              position: { x: wx, y: doorBaseY, z: wz },
+              message: `Player 2 ${nextOpen ? 'opened' : 'closed'} door at (${wx}, ${doorBaseY}, ${wz})`,
+            };
+          }
+          player2Service.triggerAttackSwing();
+          const blkName = BLOCK_NAMES[blk] || String(blk);
+          player2Service.recordMemory('interaction', `Interacted with ${blkName} at (${wx}, ${wy}, ${wz})`, true, { x: wx, y: wy, z: wz });
+          return {
+            ok: true,
+            action: 'p2_interact_block',
+            position: { x: wx, y: wy, z: wz },
+            block: { id: blk, name: blkName },
+            message: `Player 2 interacted with ${blkName} at (${wx}, ${wy}, ${wz})`,
+          };
+        },
+        p2AttackEntity: (opts?: { entityId?: string }): McpActionResult => {
+          const p2 = player2Service.getSnapshot();
+          if (!p2.joined) {
+            return { ok: false, action: 'player2_not_joined', message: 'ChatGPT Player 2 is not in the active world' };
+          }
+          const reqId = typeof opts?.entityId === 'string' ? opts.entityId.trim() : '';
+          let bestEntity: EntityData | null = null;
+          let bestDist = 4.5;
+          for (const bucket of Object.values(entitiesRef.current || {})) {
+            if (!Array.isArray(bucket)) continue;
+            for (const ent of bucket) {
+              if (!ent || !ent.pos || ent.type === EntityType.ARROW) continue;
+              if (reqId && ent.id !== reqId) continue;
+              const d = Math.hypot(ent.pos.x - p2.position.x, ent.pos.y - p2.position.y, ent.pos.z - p2.position.z);
+              if (d <= 4.5 && (!bestEntity || d < bestDist)) {
+                bestEntity = ent;
+                bestDist = d;
+              }
+            }
+          }
+          if (!bestEntity) {
+            return {
+              ok: false,
+              action: 'no_target',
+              message: reqId
+                ? `Entity "${reqId}" not found within 4.5 blocks of Player 2`
+                : 'No attackable entity within 4.5 blocks of Player 2',
+            };
+          }
+          const didHit = hitEntityById(bestEntity.id, {
+            damage: 4,
+            attackerPos: p2.position,
+            isCompanion: true,
+          });
+          if (!didHit) {
+            return { ok: false, action: 'hit_rejected', message: `Entity ${bestEntity.id} could not be damaged` };
+          }
+          player2Service.triggerAttackSwing();
+          playAttackSwingSound();
+          player2Service.recordMemory(
+            'combat',
+            `Attacked ${bestEntity.type} (${bestEntity.id}) at ${bestDist.toFixed(1)}m`,
+            true,
+            bestEntity.pos
+          );
+          return {
+            ok: true,
+            action: 'p2_attack_entity',
+            entityId: bestEntity.id,
+            entityType: bestEntity.type,
+            distance: Number(bestDist.toFixed(2)),
+            message: `Player 2 struck ${bestEntity.type}`,
+          };
+        },
       };
     }
     return () => {
@@ -14092,7 +14444,7 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
         voxelActionsRef.current = null;
       }
     };
-  }, [voxelActionsRef, performMeleeAttack, executePlace, executeBreak, checkSolid, isFlatWorld, externalMoveVectorRef, moveVector, playerPoseRef, isJumping, activeDimension]);
+  }, [voxelActionsRef, performMeleeAttack, executePlace, executeBreak, checkSolid, hitEntityById, isFlatWorld, externalMoveVectorRef, moveVector, playerPoseRef, isJumping, activeDimension]);
 
   const removeEntity = useCallback((id: string) => {
     if (villagerStatesRef.current[id]) {
@@ -14700,6 +15052,13 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
             onAgentTelemetry={onGeminiAgentTelemetry}
           />
         )}
+        <ChatGptPlayer2
+          player1PosRef={playerPosRef}
+          chunksRef={chunksRef}
+          checkSolid={checkSolid}
+          entitiesRef={entitiesRef}
+          lang={lang}
+        />
         <AdaptiveQualityController
           autoQuality={perfConfig?.autoQuality ?? true}
           ultraOptimization={ultraOptimization || isSoftwareGL}

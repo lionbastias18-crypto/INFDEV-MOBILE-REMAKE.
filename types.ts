@@ -768,3 +768,35 @@ export interface RealmBatchEditPayload {
   summaryLabel?: string;
 }
 
+export type Player2BehaviorMode = 'autonomous' | 'orders';
+
+export interface Player2AppearanceConfig {
+  name: string;
+  skinId: CharacterSkinId;
+  accentColor: string;
+  customSkin?: CustomCharacterConfig;
+}
+
+export interface Player2MemoryEntry {
+  id: string;
+  timestamp: number;
+  type: 'lifecycle' | 'movement' | 'interaction' | 'combat' | 'mode' | 'autonomous';
+  summary: string;
+  ok: boolean;
+  position?: Vector3D;
+}
+
+export interface Player2PersistedSnapshot {
+  behaviorMode: Player2BehaviorMode;
+  appearance: Player2AppearanceConfig;
+  position: Vector3D;
+  yawDeg: number;
+  pitchDeg: number;
+  health: number;
+  maxHealth: number;
+  food: number;
+  inventory: Record<number, number>;
+  selectedItemId: BlockType;
+  memory: Player2MemoryEntry[];
+  updatedAt: number;
+}

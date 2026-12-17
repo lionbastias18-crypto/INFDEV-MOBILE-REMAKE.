@@ -1,6 +1,7 @@
 import { mcpAudit } from "./auditAndConfirm";
 import { createBuiltinMcpTools, registerBuiltinResourcesAndPrompts } from "./builtinTools";
 import { registerPreservedLegacyAssets } from "./legacyAdapter";
+import { registerPlayer2Tools } from "./player2Tools";
 import { registerProjectExpansionTools } from "./projectExpansionTools";
 import { mcpSessions } from "./sessionManager";
 import { mcpRegistry } from "./toolRegistry";
@@ -36,10 +37,11 @@ let registryBootstrapped = false;
 export function ensureMcpRegistryBootstrapped() {
   if (registryBootstrapped) return;
   registryBootstrapped = true;
-  // Register preserved project/game-bridge tools first, then built-in ChatGPT/MCP tools and audited expansion tools
+  // Register preserved project/game-bridge tools first, then built-in ChatGPT/MCP tools, expansion tools, and Player 2 tools
   registerPreservedLegacyAssets();
   mcpRegistry.registerTools(createBuiltinMcpTools(), { allowReplace: true });
   registerProjectExpansionTools();
+  registerPlayer2Tools();
   registerBuiltinResourcesAndPrompts();
 }
 

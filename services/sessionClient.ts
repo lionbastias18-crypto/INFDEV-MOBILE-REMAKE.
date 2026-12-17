@@ -182,14 +182,17 @@ export function getSessionDiagnostics(): SessionDiagnostics {
 }
 
 if (typeof document !== "undefined") {
-  document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") {
-      const remaining = cachedSessionExpiresAt - Date.now();
-      if (remaining > 0 && remaining < 15 * 60 * 1000) {
-        void ensureGameSessionToken(true);
-      }
+  const maybeRefreshSessionOnResume = () => {
+    if (document.visibilityState === "hidden") return;
+    const remaining = cachedSessionExpiresAt - Date.now();
+    if (cachedSessionToken && remaining < 15 * 60 * 1000) {
+      void ensureGameSessionToken(true);
     }
-  });
+  };
+  document.addEventListener("visibilitychange", maybeRefreshSessionOnResume);
+  if (typeof window !== "undefined") {
+    window.addEventListener("app-foreground", maybeRefreshSessionOnResume);
+  }
 }
 
 export async function getFirebaseIdTokenSafe(): Promise<string | null> {

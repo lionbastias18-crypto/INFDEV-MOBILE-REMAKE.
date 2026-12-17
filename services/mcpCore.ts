@@ -92,7 +92,7 @@ export function getAllBlocksCatalog() {
   return entries.sort((a, b) => a.id - b.id);
 }
 
-async function callRunningGame(
+export async function callRunningGame(
   action: McpGameCommandAction,
   params: Record<string, any> = {},
   timeoutMs = 6000
@@ -145,6 +145,7 @@ async function callRunningGame(
         return {
           ok: false,
           error: json.error || `Game bridge returned HTTP ${res.status}`,
+          errorCode: json.errorCode,
           data: json.data,
         };
       }
@@ -159,6 +160,7 @@ async function callRunningGame(
   return {
     ok: false,
     error: `Game bridge unavailable (${lastError}). Ensure the game server is running and a world is open.`,
+    errorCode: "NO_ACTIVE_CLIENT",
   };
 }
 
@@ -612,6 +614,11 @@ export const MCP_TOOLS = [
           minimum: -MAX_PITCH_DELTA_DEG,
           maximum: MAX_PITCH_DELTA_DEG,
           description: "Vertical camera tilt in degrees (-60 down to +60 up).",
+        },
+        target: {
+          type: "string",
+          enum: ["player_1", "player_2"],
+          description: "Which character camera/head to rotate: 'player_1' (default) or 'player_2' (ChatGPT).",
         },
       },
       additionalProperties: false,
@@ -1768,7 +1775,7 @@ export async function handleMcpRequest(req: JsonRpcRequest): Promise<JsonRpcResp
           return invalidParams(id, "get_player_state takes no arguments");
         }
         const res = await callRunningGame("get_player_state", {}, 4000);
-        if (!res.ok) return toolErrorResponse(id, res.error || "Failed to read player state");
+        if (!res.ok) return toolErrorResponse(id, res.error || "Failed to read player state", res.errorCode ? { errorCode: res.errorCode } : undefined);
         return toolSuccessResponse(id, res.data);
       }
 
@@ -1795,11 +1802,18 @@ export async function handleMcpRequest(req: JsonRpcRequest): Promise<JsonRpcResp
       }
 
       if (name === "look_around") {
-        const allowedKeys = new Set(["direction", "degrees", "yawDeltaDeg", "pitchDeltaDeg"]);
+        const allowedKeys = new Set(["direction", "degrees", "yawDeltaDeg", "pitchDeltaDeg", "target"]);
         for (const k of Object.keys(args)) {
           if (!allowedKeys.has(k)) {
             return invalidParams(id, `Unexpected parameter: ${k}`);
           }
+        }
+        let target: "player_1" | "player_2" = "player_1";
+        if (args.target !== undefined) {
+          if (args.target !== "player_1" && args.target !== "player_2") {
+            return invalidParams(id, "target must be 'player_1' or 'player_2'");
+          }
+          target = args.target;
         }
         const hasDirection = args.direction !== undefined;
         const hasDeltas = args.yawDeltaDeg !== undefined || args.pitchDeltaDeg !== undefined;
@@ -1852,8 +1866,14 @@ export async function handleMcpRequest(req: JsonRpcRequest): Promise<JsonRpcResp
           pitchDeltaDeg = args.pitchDeltaDeg;
         }
 
-        const res = await callRunningGame("look_around", { yawDeltaDeg, pitchDeltaDeg }, 4000);
-        if (!res.ok) return toolErrorResponse(id, res.error || "Failed to rotate camera");
+        const res = await callRunningGame("look_around", { yawDeltaDeg, pitchDeltaDeg, target }, 4000);
+        if (!res.ok) {
+          return toolErrorResponse(
+            id,
+            res.error || "Failed to rotate camera",
+            res.errorCode ? { errorCode: res.errorCode } : undefined
+          );
+        }
         return toolSuccessResponse(id, res.data);
       }
 
@@ -3025,6 +3045,7 @@ export async function handleMcpRequest(req: JsonRpcRequest): Promise<JsonRpcResp
         ]);
         if (!callRes.ok) {
           return toolErrorResponse(id, callRes.error || "Failed to read live world state", {
+            ...(callRes.errorCode ? { errorCode: callRes.errorCode } : {}),
             bridgeWorld: bridgeStatus.world,
           });
         }

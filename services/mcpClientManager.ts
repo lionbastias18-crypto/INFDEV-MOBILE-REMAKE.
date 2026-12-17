@@ -18,16 +18,20 @@ export type McpConnectionState =
   | "Authentication Required"
   | "Connection Error";
 
+export type BridgeClientVisibilityState = "active" | "background_suspended" | "multiwindow_blur";
+
 export interface McpBridgeWorldMeta {
   worldId: string | null;
   worldName: string | null;
   dimension: string | null;
   gameMode: string | null;
   isPlaying: boolean;
+  clientVisibility?: BridgeClientVisibilityState;
 }
 
 export interface McpBridgeCommandPayload {
   requestId?: string;
+  commandId?: string;
   action?: string;
   params?: Record<string, any>;
 }
@@ -36,6 +40,7 @@ export interface McpBridgeCommandResponse {
   ok: boolean;
   data?: any;
   error?: string;
+  errorCode?: string;
 }
 
 export interface McpClientSnapshot {
@@ -108,6 +113,7 @@ export class McpClientManager {
     dimension: "overworld",
     gameMode: "survival",
     isPlaying: false,
+    clientVisibility: "active",
   };
 
   private started = false;
@@ -119,6 +125,7 @@ export class McpClientManager {
   private onConnectedListener: ((ev: any) => void) | null = null;
   private onHeartbeatListener: ((ev: any) => void) | null = null;
   private onCommandListener: ((ev: any) => void) | null = null;
+  private seenCommandIds = new Set<string>();
 
   private inflightConnect: Promise<McpClientSnapshot> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -286,9 +293,35 @@ export class McpClientManager {
     });
   };
 
+  private onBackgroundSuspend = () => {
+    if (!this.started || this.manuallyDisconnected) return;
+    if (this.worldMeta.clientVisibility !== "background_suspended") {
+      this.worldMeta = { ...this.worldMeta, clientVisibility: "background_suspended" };
+      if (this.snapshot.state === "Connected" && this.activeClientId && this.activeBridgeToken) {
+        void this.pushWorldMeta(true);
+      }
+    }
+  };
+
+  private onMultiWindowBlur = () => {
+    if (!this.started || this.manuallyDisconnected) return;
+    if (this.worldMeta.clientVisibility !== "multiwindow_blur") {
+      this.worldMeta = { ...this.worldMeta, clientVisibility: "multiwindow_blur" };
+      if (this.snapshot.state === "Connected" && this.activeClientId && this.activeBridgeToken) {
+        void this.pushWorldMeta(true);
+      }
+    }
+  };
+
   private onForegroundResume = () => {
     if (!this.started || this.manuallyDisconnected) return;
     if (this.isHiddenFn()) return;
+    if (this.worldMeta.clientVisibility !== "active") {
+      this.worldMeta = { ...this.worldMeta, clientVisibility: "active" };
+      if (this.snapshot.state === "Connected" && this.activeClientId && this.activeBridgeToken) {
+        void this.pushWorldMeta();
+      }
+    }
     if (this.snapshot.state === "Authentication Required") return;
     if (!this.isOnlineFn()) {
       this.updateSnapshot({ state: "Disconnected", lastError: "Sin conexión a la red" });
@@ -308,6 +341,8 @@ export class McpClientManager {
     window.addEventListener("online", this.onOnline);
     window.addEventListener("offline", this.onOffline);
     window.addEventListener("app-foreground", this.onForegroundResume);
+    window.addEventListener("app-background", this.onBackgroundSuspend);
+    window.addEventListener("app-multiwindow-blur", this.onMultiWindowBlur);
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", this.onForegroundResume);
     }
@@ -319,6 +354,8 @@ export class McpClientManager {
     window.removeEventListener("online", this.onOnline);
     window.removeEventListener("offline", this.onOffline);
     window.removeEventListener("app-foreground", this.onForegroundResume);
+    window.removeEventListener("app-background", this.onBackgroundSuspend);
+    window.removeEventListener("app-multiwindow-blur", this.onMultiWindowBlur);
     if (typeof document !== "undefined") {
       document.removeEventListener("visibilitychange", this.onForegroundResume);
     }
@@ -454,6 +491,7 @@ export class McpClientManager {
       dimension: meta.dimension !== undefined ? meta.dimension : this.worldMeta.dimension,
       gameMode: meta.gameMode !== undefined ? meta.gameMode : this.worldMeta.gameMode,
       isPlaying: meta.isPlaying !== undefined ? Boolean(meta.isPlaying) : this.worldMeta.isPlaying,
+      clientVisibility: meta.clientVisibility ?? this.worldMeta.clientVisibility ?? "active",
     };
 
     const changed =
@@ -461,7 +499,8 @@ export class McpClientManager {
       nextMeta.worldName !== this.worldMeta.worldName ||
       nextMeta.dimension !== this.worldMeta.dimension ||
       nextMeta.gameMode !== this.worldMeta.gameMode ||
-      nextMeta.isPlaying !== this.worldMeta.isPlaying;
+      nextMeta.isPlaying !== this.worldMeta.isPlaying ||
+      nextMeta.clientVisibility !== this.worldMeta.clientVisibility;
 
     this.worldMeta = nextMeta;
     if (!changed) return;
@@ -472,12 +511,13 @@ export class McpClientManager {
     }
   }
 
-  private async pushWorldMeta(): Promise<void> {
+  private async pushWorldMeta(keepalive = false): Promise<void> {
     if (!this.activeClientId || !this.activeBridgeToken) return;
     try {
       await this.fetchImpl(resolveApiUrl("/api/mcp-bridge/meta"), {
         method: "POST",
         credentials: "include",
+        ...(keepalive ? { keepalive: true } : {}),
         headers: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${this.activeBridgeToken}`,
@@ -521,6 +561,39 @@ export class McpClientManager {
     }, delayMs);
   }
 
+  private rememberSeenCommandId(cmdId: string): boolean {
+    if (this.seenCommandIds.has(cmdId)) return false;
+    this.seenCommandIds.add(cmdId);
+    while (this.seenCommandIds.size > 200) {
+      const oldest = this.seenCommandIds.values().next().value;
+      if (!oldest) break;
+      this.seenCommandIds.delete(oldest);
+    }
+    return true;
+  }
+
+  private async postBridgeAck(
+    commandId: string,
+    clientId: string,
+    bridgeToken: string
+  ): Promise<void> {
+    if (!commandId || !clientId || !bridgeToken) return;
+    try {
+      await this.fetchImpl(resolveApiUrl("/api/mcp-bridge/ack"), {
+        method: "POST",
+        credentials: "include",
+        keepalive: true,
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${bridgeToken}`,
+        },
+        body: JSON.stringify({ commandId, requestId: commandId, clientId }),
+      });
+    } catch {
+      // Non-fatal reception ACK attempt
+    }
+  }
+
   private async postBridgeResult(
     requestId: string,
     clientId: string,
@@ -532,11 +605,12 @@ export class McpClientManager {
       await this.fetchImpl(resolveApiUrl("/api/mcp-bridge/result"), {
         method: "POST",
         credentials: "include",
+        keepalive: true,
         headers: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${bridgeToken}`,
         },
-        body: JSON.stringify({ requestId, clientId, ...result }),
+        body: JSON.stringify({ requestId, commandId: requestId, clientId, ...result }),
       });
     } catch {
       // Ignore network drop while submitting command result
@@ -729,20 +803,32 @@ export class McpClientManager {
           } catch {
             return;
           }
-          if (!parsed?.requestId) return;
-          const reqId = String(parsed.requestId);
+          const reqId = String(parsed?.commandId || parsed?.requestId || "");
+          if (!reqId) return;
+          if (!this.rememberSeenCommandId(reqId)) {
+            return;
+          }
+          // Immediate reception ACK before executing command handler
+          void this.postBridgeAck(reqId, nextClientId, nextBridgeToken);
+          const normalizedPayload: McpBridgeCommandPayload = {
+            ...parsed,
+            requestId: reqId,
+            commandId: reqId,
+          };
           if (!this.commandHandler) {
             void this.postBridgeResult(reqId, nextClientId, nextBridgeToken, {
               ok: false,
+              errorCode: "HANDLER_NOT_READY",
               error: "Game command handler not ready",
             });
             return;
           }
-          void this.commandHandler(parsed)
+          void this.commandHandler(normalizedPayload)
             .then((res) => this.postBridgeResult(reqId, nextClientId, nextBridgeToken, res))
             .catch((err) =>
               this.postBridgeResult(reqId, nextClientId, nextBridgeToken, {
                 ok: false,
+                errorCode: "EXECUTION_ERROR",
                 error: err instanceof Error ? err.message : "Command execution error",
               })
             );

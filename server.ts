@@ -31,6 +31,7 @@ import {
   getBridgeTelemetry,
   McpGameCommandAction,
   registerGameBridgeClient,
+  submitGameBridgeAck,
   submitGameBridgeResult,
   unpairGameBridgeClient,
   updateBridgeWorldMeta,
@@ -762,6 +763,37 @@ async function startServer() {
     req.on("close", cleanup);
   });
 
+  app.post("/api/mcp-bridge/ack", (req, res) => {
+    const ip = getClientIp(req);
+    const rl = checkRateLimit("mcp-ack", ip, 300, 60_000);
+    if (!rl.allowed) {
+      res.setHeader("Retry-After", String(rl.retryAfterSec));
+      return res.status(429).json({ ok: false, error: "Too many bridge ack submissions" });
+    }
+
+    const bridgeToken = extractBearerToken(req);
+    if (!bridgeToken) {
+      return res.status(401).json({ ok: false, error: "Unauthorized: missing bridge Bearer token" });
+    }
+
+    const body = req.body || {};
+    const cmdId = typeof body.commandId === "string" ? body.commandId : typeof body.requestId === "string" ? body.requestId : "";
+    const clientId = typeof body.clientId === "string" ? body.clientId : "";
+    if (!cmdId || cmdId.length > 128 || !clientId || clientId.length > 128) {
+      return res.status(400).json({ ok: false, error: "Invalid commandId or clientId" });
+    }
+
+    const outcome = submitGameBridgeAck(cmdId, clientId, bridgeToken);
+    if (!outcome.accepted) {
+      if (outcome.reason === "unauthorized") {
+        return res.status(401).json({ accepted: false, error: "Unauthorized bridge client or token" });
+      }
+      return res.status(404).json({ accepted: false, error: "Pending command not found or already completed" });
+    }
+
+    return res.status(200).json({ accepted: true, duplicate: Boolean(outcome.duplicate) });
+  });
+
   app.post("/api/mcp-bridge/result", (req, res) => {
     const ip = getClientIp(req);
     const rl = checkRateLimit("mcp-result", ip, 240, 60_000);
@@ -775,10 +807,11 @@ async function startServer() {
       return res.status(401).json({ ok: false, error: "Unauthorized: missing bridge Bearer token" });
     }
 
-    const { requestId, clientId, ok, data, error } = req.body || {};
+    const body = req.body || {};
+    const requestId = typeof body.requestId === "string" ? body.requestId : typeof body.commandId === "string" ? body.commandId : "";
+    const clientId = typeof body.clientId === "string" ? body.clientId : "";
+    const { ok, data, error, errorCode } = body;
     if (
-      typeof requestId !== "string" ||
-      typeof clientId !== "string" ||
       requestId.length === 0 ||
       requestId.length > 128 ||
       clientId.length === 0 ||
@@ -791,6 +824,7 @@ async function startServer() {
       ok: Boolean(ok),
       data,
       error: typeof error === "string" ? error.slice(0, 1000) : undefined,
+      ...(typeof errorCode === "string" ? { errorCode: errorCode.slice(0, 64) } : {}),
     });
 
     if (!outcome.accepted) {
@@ -800,7 +834,7 @@ async function startServer() {
       return res.status(404).json({ accepted: false, error: "Pending request not found or expired" });
     }
 
-    return res.status(200).json({ accepted: true });
+    return res.status(200).json({ accepted: true, duplicate: Boolean(outcome.duplicate) });
   });
 
   app.post("/api/mcp-bridge/unpair", (req, res) => {
@@ -935,6 +969,16 @@ async function startServer() {
       "get_active_players",
       "get_game_events",
       "get_system_compatibility",
+      "join_world",
+      "leave_world",
+      "get_player_2_status",
+      "get_player_2_position",
+      "move_player_2",
+      "follow_player_1",
+      "set_player_2_behavior",
+      "get_player_2_inventory",
+      "player_2_interact",
+      "get_player_2_memory",
     ]);
     if (typeof action !== "string" || !validActions.has(action as McpGameCommandAction)) {
       return res.status(400).json({ ok: false, error: "Invalid bridge action" });

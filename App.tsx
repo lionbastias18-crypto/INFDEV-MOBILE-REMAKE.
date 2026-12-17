@@ -41,6 +41,7 @@ import {
   InstalledAddonState,
   RecoveryReport,
   VillagerPersistedState,
+  Player2BehaviorMode,
 } from "./types";
 import { CharacterModel, CHARACTER_SKINS, DEFAULT_CUSTOM_SKIN } from "./components/CharacterModel";
 import { CharacterPreviewCard } from "./components/CharacterPreviewCard";
@@ -174,6 +175,7 @@ import {
 } from "./services/geminiService";
 import {
   authorizedFetch,
+  ensureGameSessionToken,
   getSessionDiagnostics,
   resolveApiUrl,
 } from "./services/sessionClient";
@@ -183,6 +185,7 @@ import {
   McpClientSnapshot,
   mcpClientManager,
 } from "./services/mcpClientManager";
+import { player2Service, Player2RuntimeSnapshot } from "./services/player2Service";
 import { autonomousAgent, AutonomousAgentStatus } from "./services/autonomousAgent";
 import { autonomousCoordinator, UnifiedTelemetrySnapshot } from "./services/autonomousCoordinator";
 import { autonomousMemory } from "./services/autonomousMemory";
@@ -2474,6 +2477,8 @@ const App: React.FC = () => {
   const [aimedBlockInfo, setAimedBlockInfo] = useState<{ blockType: BlockType; x: number; y: number; z: number } | null>(null);
   const [debugInspectorCollapsed, setDebugInspectorCollapsed] = useState(false);
   const [mcpSnapshot, setMcpSnapshot] = useState<McpClientSnapshot>(() => mcpClientManager.getSnapshot());
+  const [player2Snapshot, setPlayer2Snapshot] = useState<Player2RuntimeSnapshot>(() => player2Service.getSnapshot());
+  useEffect(() => player2Service.subscribe(setPlayer2Snapshot), []);
   const [mcpPairingInput, setMcpPairingInput] = useState("");
   const [mcpPairingSubmitting, setMcpPairingSubmitting] = useState(false);
   const mcpSseStatus = mcpSnapshot.state;
@@ -3161,7 +3166,7 @@ const App: React.FC = () => {
   const [showRecipeBook, setShowRecipeBook] = useState<boolean>(true);
   const [craftOnlyAvailable, setCraftOnlyAvailable] = useState<boolean>(false);
   const [settingsSection, setSettingsSection] = useState<
-    "graphics" | "performance" | "textures" | "chunks" | "audio" | "controls" | "interface" | "language" | "account" | "security"
+    "graphics" | "performance" | "textures" | "chunks" | "audio" | "controls" | "interface" | "language" | "multiplayer" | "account" | "security"
   >("graphics");
   const [inventoryCategory, setInventoryCategory] = useState<"all" | "food" | "building" | "nature" | "tools" | "holiday">("all");
   const [inventorySearch, setInventorySearch] = useState<string>("");
@@ -4617,11 +4622,355 @@ const App: React.FC = () => {
       const params = payload?.params || {};
       if (!requestId || closed) return;
 
-      const menuSafeActions = new Set(["get_system_compatibility", "get_game_events", "get_world_state"]);
+      // Non-blocking read-only & menu-safe telemetry actions execute immediately outside enqueueAction
+      if (action === "get_world_state") {
+        const activeW = latestSaveDataRef.current.currentWorld;
+        const live = liveBridgeStateRef.current;
+        const pSnap = voxelActionsRef.current?.getPlayerState?.()?.position;
+        const pos = pSnap ? { x: pSnap.x, y: pSnap.y, z: pSnap.z } : activePlayerPosRef.current;
+        const p2Snap = player2Service.getSnapshot();
+        await send({
+          ok: true,
+          data: {
+            worldId: activeW?.id || (live.activeWorldId ? String(live.activeWorldId) : null),
+            worldName: activeW?.name || "",
+            worldType: activeW?.worldType || "normal",
+            isDebugWorld: activeW?.worldType === "debug",
+            gameMode: activeW?.gameMode || "survival",
+            dimension: live.dimension,
+            weather: live.weather,
+            editsCount: Object.keys(activeW?.edits || {}).length,
+            waypointsCount: latestSaveDataRef.current.waypoints.length,
+            worldDropsCount: latestSaveDataRef.current.worldDrops.length,
+            playerPos: pos,
+            player2Joined: p2Snap.joined,
+            player2BehaviorMode: p2Snap.behaviorMode,
+            isPlaying: Boolean(live.isPlaying && activeW),
+            inMenu: !live.isPlaying || !activeW,
+          },
+        });
+        return;
+      }
+
+      if (action === "get_game_events") {
+        const live = liveBridgeStateRef.current;
+        await send({
+          ok: true,
+          data: {
+            christmasEventActive: isChristmasEventActive(Date.now()),
+            christmasEndUtc: "2027-01-01T23:59:59.999Z",
+            weather: live.weather,
+            progressionLevel: live.playerProgression.level,
+            progressionXp: live.playerProgression.xp,
+            autonomousAgentActive: live.autonomousStatus.active,
+            autonomousState: live.autonomousStatus.state,
+            autonomousLastAction: live.autonomousStatus.lastAction,
+            recentChatEvents: (live.chatMessages || []).slice(-12),
+          },
+        });
+        return;
+      }
+
+      if (action === "get_system_compatibility") {
+        const live = liveBridgeStateRef.current;
+        await send({
+          ok: true,
+          data: {
+            platform: typeof navigator !== "undefined" ? navigator.platform : "unknown",
+            userAgent: typeof navigator !== "undefined" ? navigator.userAgent : "unknown",
+            deviceMemoryGb: typeof navigator !== "undefined" ? ((navigator as any).deviceMemory ?? null) : null,
+            hardwareConcurrency: typeof navigator !== "undefined" ? (navigator.hardwareConcurrency ?? null) : null,
+            viewport: typeof window !== "undefined" ? { width: window.innerWidth, height: window.innerHeight } : null,
+            isTouchDevice: live.isTouchDevice,
+            isTvBrowser: isPs4OrTvBrowser(),
+            softwareWebGL: isSoftwareWebGL(),
+            perfConfig: live.perfConfig,
+          },
+        });
+        return;
+      }
+
+      // Player 2 status/read queries can safely report state in menu or gameplay without blocking on enqueueAction
+      if (action === "get_player_2_status") {
+        const p2 = player2Service.getSnapshot();
+        const p1 = voxelActionsRef.current?.getPlayerState?.()?.position || activePlayerPosRef.current;
+        const dist = p2.joined
+          ? Number(Math.hypot(p2.position.x - p1.x, p2.position.y - p1.y, p2.position.z - p1.z).toFixed(2))
+          : null;
+        await send({
+          ok: true,
+          data: {
+            ...p2,
+            distanceToPlayer1: dist,
+            inMenu: !liveBridgeStateRef.current.isPlaying,
+          },
+        });
+        return;
+      }
+
+      if (action === "get_player_2_position") {
+        const p2 = player2Service.getSnapshot();
+        const p1 = voxelActionsRef.current?.getPlayerState?.()?.position || activePlayerPosRef.current;
+        const dist = p2.joined
+          ? Number(Math.hypot(p2.position.x - p1.x, p2.position.y - p1.y, p2.position.z - p1.z).toFixed(2))
+          : null;
+        await send({
+          ok: true,
+          data: {
+            joined: p2.joined,
+            dimension: p2.dimension,
+            position: p2.position,
+            rotation: p2.rotation,
+            velocity: p2.velocity,
+            isGrounded: p2.isGrounded,
+            isMoving: p2.isMoving,
+            isFollowingPlayer1: p2.isFollowingPlayer1,
+            behaviorMode: p2.behaviorMode,
+            distanceToPlayer1: dist,
+          },
+        });
+        return;
+      }
+
+      if (action === "get_player_2_inventory") {
+        const p2 = player2Service.getSnapshot();
+        await send({
+          ok: true,
+          data: {
+            joined: p2.joined,
+            heldItem: p2.heldItem,
+            slotCount: p2.inventory.length,
+            inventory: p2.inventory,
+          },
+        });
+        return;
+      }
+
+      if (action === "get_player_2_memory") {
+        const limit = typeof params.limit === "number" ? params.limit : 25;
+        const mem = player2Service.getMemory(limit);
+        await send({
+          ok: true,
+          data: {
+            joined: player2Service.getSnapshot().joined,
+            behaviorMode: player2Service.getSnapshot().behaviorMode,
+            ...mem,
+          },
+        });
+        return;
+      }
+
+      if (action === "leave_world") {
+        const reason = typeof params.reason === "string" && params.reason.trim()
+          ? params.reason.trim()
+          : "ChatGPT Player 2 left world via MCP";
+        const res = player2Service.leaveWorld(reason);
+        persistCurrentWorldState({ player2Snapshot: player2Service.toPersistedSnapshot() });
+        await send({
+          ok: true,
+          data: {
+            wasJoined: res.wasJoined,
+            player2: res.snapshot,
+          },
+        });
+        return;
+      }
+
+      if (action === "set_player_2_behavior") {
+        const mode = params.mode === "orders" ? "orders" : params.mode === "autonomous" ? "autonomous" : null;
+        if (!mode) {
+          await send({ ok: false, error: "Invalid behavior mode. Expected 'autonomous' or 'orders'." });
+          return;
+        }
+        const snap = player2Service.setBehaviorMode(mode);
+        persistCurrentWorldState({ player2Snapshot: player2Service.toPersistedSnapshot() });
+        await send({ ok: true, data: snap });
+        return;
+      }
+
+      const menuSafeActions = new Set([
+        "get_system_compatibility",
+        "get_game_events",
+        "get_world_state",
+        "get_player_2_status",
+        "get_player_2_position",
+        "get_player_2_inventory",
+        "get_player_2_memory",
+        "leave_world",
+        "set_player_2_behavior",
+      ]);
       if (!liveBridgeStateRef.current.isPlaying && !menuSafeActions.has(action)) {
         await send({
           ok: false,
           error: "INFDEV está en el menú principal. Entra a un mundo para ejecutar acciones en el juego.",
+        });
+        return;
+      }
+
+      if (action === "get_dimension_info") {
+        const live = liveBridgeStateRef.current;
+        const pSnap = voxelActionsRef.current?.getPlayerState?.()?.position;
+        const pos = pSnap ? { x: pSnap.x, y: pSnap.y, z: pSnap.z } : activePlayerPosRef.current;
+        await send({
+          ok: true,
+          data: {
+            currentDimension: live.dimension,
+            availableDimensions: ["overworld", "nether", "end"],
+            playerPosition: pos,
+            altitudeY: Math.round(pos.y),
+            portalRules: {
+              overworldToNether: "Obsidian frame 4x5 lit with Flint and Steel",
+              overworldToEnd: "End Portal frame ring",
+            },
+          },
+        });
+        return;
+      }
+
+      if (action === "get_active_players") {
+        const live = liveBridgeStateRef.current;
+        const pSnap = voxelActionsRef.current?.getPlayerState?.()?.position;
+        const localPos = pSnap ? { x: pSnap.x, y: pSnap.y, z: pSnap.z } : activePlayerPosRef.current;
+        const localPlayer = {
+          id: multiplayerUserIdRef.current || activeSession || "local",
+          name: live.currentUser || googleAccountSummaryRef.current?.displayName || "Player",
+          isLocal: true,
+          role: "player_1",
+          dimension: live.dimension,
+          pos: localPos,
+        };
+        const peers = (live.activePlayers || []).map((p) => ({
+          id: p.id,
+          name: p.name,
+          isLocal: false,
+          role: "remote_peer",
+          dimension: p.dimension || live.dimension,
+          pos: p.pos,
+        }));
+        const p2 = player2Service.getSnapshot();
+        const player2Entry = p2.joined
+          ? [
+              {
+                id: "chatgpt_player_2",
+                name: p2.appearance.name || "ChatGPT",
+                isLocal: true,
+                isCompanion: true,
+                role: "player_2",
+                behaviorMode: p2.behaviorMode,
+                dimension: p2.dimension,
+                pos: p2.position,
+                health: p2.health,
+              },
+            ]
+          : [];
+        await send({
+          ok: true,
+          data: {
+            totalPlayers: 1 + peers.length + player2Entry.length,
+            localPlayer,
+            player2: player2Entry[0] || null,
+            remotePeers: peers,
+          },
+        });
+        return;
+      }
+
+      if (action === "join_world") {
+        const activeW = latestSaveDataRef.current.currentWorld;
+        if (!activeW) {
+          await send({ ok: false, error: "No active world loaded to spawn Player 2" });
+          return;
+        }
+        const p1Pos = voxelActionsRef.current?.getPlayerState?.()?.position || activePlayerPosRef.current;
+        const liveDim = liveBridgeStateRef.current.dimension;
+        const dimNorm: "overworld" | "nether" | "end" =
+          liveDim === "nether" || liveDim === "end" ? liveDim : "overworld";
+        const joinRes = player2Service.joinWorld({
+          worldId: activeW.id,
+          worldName: activeW.name,
+          dimension: dimNorm,
+          player1Position: { x: p1Pos.x, y: p1Pos.y, z: p1Pos.z },
+          behaviorMode: params.behaviorMode === "orders" ? "orders" : params.behaviorMode === "autonomous" ? "autonomous" : undefined,
+          followPlayer1: typeof params.followPlayer1 === "boolean" ? params.followPlayer1 : undefined,
+          appearance: {
+            ...(typeof params.name === "string" ? { name: params.name } : {}),
+            ...(typeof params.skinId === "string" ? { skinId: params.skinId as any } : {}),
+            ...(typeof params.accentColor === "string" ? { accentColor: params.accentColor } : {}),
+          },
+        });
+        persistCurrentWorldState({ player2Snapshot: player2Service.toPersistedSnapshot() });
+        await send({
+          ok: true,
+          data: {
+            alreadyJoined: joinRes.alreadyJoined,
+            player2: joinRes.snapshot,
+          },
+        });
+        return;
+      }
+
+      if (action === "follow_player_1") {
+        const p2 = player2Service.getSnapshot();
+        if (!p2.joined) {
+          await send({ ok: false, error: "ChatGPT Player 2 has not joined the active world. Call join_world first." });
+          return;
+        }
+        const enabled = params.enabled !== false;
+        const distance = typeof params.distance === "number" ? params.distance : 3.0;
+        const sprint = Boolean(params.sprint);
+        const nextSnap = player2Service.setFollowPlayer1(enabled, distance, sprint);
+        await send({ ok: true, data: nextSnap });
+        return;
+      }
+
+      if (action === "move_player_2") {
+        const p2 = player2Service.getSnapshot();
+        if (!p2.joined) {
+          await send({ ok: false, error: "ChatGPT Player 2 has not joined the active world. Call join_world first." });
+          return;
+        }
+        if (typeof params.targetX === "number" && typeof params.targetZ === "number") {
+          const targetY = typeof params.targetY === "number" && Number.isFinite(params.targetY)
+            ? params.targetY
+            : p2.position.y;
+          player2Service.issueMoveOrder({
+            mode: "coordinates",
+            target: { x: params.targetX, y: targetY, z: params.targetZ },
+            speed: typeof params.speed === "number" ? params.speed : 1.0,
+            jump: Boolean(params.jump),
+          });
+          await send({
+            ok: true,
+            data: {
+              accepted: true,
+              mode: "coordinates",
+              target: { x: params.targetX, y: targetY, z: params.targetZ },
+              player2: player2Service.getSnapshot(),
+            },
+          });
+          return;
+        }
+        const validDirs = new Set(["forward", "backward", "left", "right", "stop"]);
+        const dir = String(params.direction || "");
+        if (!validDirs.has(dir)) {
+          await send({ ok: false, error: "Provide a valid direction ('forward'|'backward'|'left'|'right'|'stop') or targetX/targetZ" });
+          return;
+        }
+        player2Service.issueMoveOrder({
+          mode: "direction",
+          direction: dir as any,
+          distanceBlocks: typeof params.distanceBlocks === "number" ? params.distanceBlocks : undefined,
+          speed: typeof params.speed === "number" ? params.speed : 1.0,
+          jump: Boolean(params.jump),
+        });
+        await send({
+          ok: true,
+          data: {
+            accepted: true,
+            mode: "direction",
+            direction: dir,
+            player2: player2Service.getSnapshot(),
+          },
         });
         return;
       }
@@ -5051,6 +5400,31 @@ const App: React.FC = () => {
         if (action === "look_around") {
           const yawDeltaDeg = Math.max(-90, Math.min(90, Number(params.yawDeltaDeg ?? 0)));
           const pitchDeltaDeg = Math.max(-60, Math.min(60, Number(params.pitchDeltaDeg ?? 0)));
+          const target = params.target === "player_2" ? "player_2" : "player_1";
+
+          if (target === "player_2") {
+            const p2 = player2Service.getSnapshot();
+            if (!p2.joined) {
+              await send({ ok: false, error: "ChatGPT Player 2 has not joined the active world" });
+              return;
+            }
+            const res = bridge.p2LookAround?.({ yawDeltaDeg, pitchDeltaDeg });
+            if (!res) {
+              await send({ ok: false, error: "Player 2 look bridge unavailable" });
+              return;
+            }
+            await send({
+              ok: true,
+              data: {
+                target: "player_2",
+                requestedDelta: { yawDeltaDeg, pitchDeltaDeg },
+                beforeRotation: res.before,
+                afterRotation: res.after,
+              },
+            });
+            return;
+          }
+
           const before = bridge.getPlayerState();
           if (!before) {
             await send({ ok: false, error: "Player camera not ready" });
@@ -5069,12 +5443,61 @@ const App: React.FC = () => {
           await send({
             ok: true,
             data: {
+              target: "player_1",
               requestedDelta: { yawDeltaDeg, pitchDeltaDeg },
               beforeCamera: before.camera,
               afterCamera: after?.camera || before.camera,
               aimedTarget: after?.aimedTarget || null,
             },
           });
+          return;
+        }
+
+        if (action === "player_2_interact") {
+          const p2 = player2Service.getSnapshot();
+          if (!p2.joined) {
+            await send({ ok: false, error: "ChatGPT Player 2 has not joined the active world" });
+            return;
+          }
+          const subAction = String(params.action || "");
+          if (subAction === "eat") {
+            const eatRes = player2Service.eatFoodFromInventory();
+            if (!eatRes.ok) {
+              await send({ ok: false, error: "Player 2 has no food in Player 2 inventory" });
+              return;
+            }
+            persistCurrentWorldState({ player2Snapshot: player2Service.toPersistedSnapshot() });
+            await send({ ok: true, data: { action: "eat", ...eatRes, player2: player2Service.getSnapshot() } });
+            return;
+          }
+          let res: any = null;
+          if (subAction === "break_block") {
+            res = bridge.p2BreakBlockAt?.({ x: Number(params.x), y: Number(params.y), z: Number(params.z) });
+          } else if (subAction === "place_block") {
+            res = bridge.p2PlaceBlockAt?.({
+              x: Number(params.x),
+              y: Number(params.y),
+              z: Number(params.z),
+              blockId: typeof params.blockId === "number" ? params.blockId : undefined,
+              blockName: typeof params.blockName === "string" ? params.blockName : undefined,
+            });
+          } else if (subAction === "interact") {
+            res = bridge.p2InteractAt?.({ x: Number(params.x), y: Number(params.y), z: Number(params.z) });
+          } else if (subAction === "attack_entity") {
+            res = bridge.p2AttackEntity?.({
+              entityId: typeof params.entityId === "string" ? params.entityId : undefined,
+            });
+          } else {
+            await send({ ok: false, error: `Unsupported player_2_interact action: ${subAction}` });
+            return;
+          }
+          if (!res || !res.ok) {
+            await send({ ok: false, error: res?.message || `Player 2 action '${subAction}' failed`, data: res });
+            return;
+          }
+          await waitTwoFrames();
+          persistCurrentWorldState({ player2Snapshot: player2Service.toPersistedSnapshot() });
+          await send({ ok: true, data: { ...res, player2: player2Service.getSnapshot() } });
           return;
         }
 
@@ -6741,119 +7164,6 @@ const App: React.FC = () => {
           return;
         }
 
-        if (action === "get_world_state") {
-          const activeW = latestSaveDataRef.current.currentWorld;
-          const live = liveBridgeStateRef.current;
-          const pSnap = voxelActionsRef.current?.getPlayerState?.()?.position;
-          const pos = pSnap ? { x: pSnap.x, y: pSnap.y, z: pSnap.z } : activePlayerPosRef.current;
-          await send({
-            ok: true,
-            data: {
-              worldId: activeW?.id || (live.activeWorldId ? String(live.activeWorldId) : null),
-              worldName: activeW?.name || "",
-              worldType: activeW?.worldType || "normal",
-              isDebugWorld: activeW?.worldType === "debug",
-              gameMode: activeW?.gameMode || "survival",
-              dimension: live.dimension,
-              weather: live.weather,
-              editsCount: Object.keys(activeW?.edits || {}).length,
-              waypointsCount: latestSaveDataRef.current.waypoints.length,
-              worldDropsCount: latestSaveDataRef.current.worldDrops.length,
-              playerPos: pos,
-              isPlaying: Boolean(live.isPlaying && activeW),
-              inMenu: !live.isPlaying || !activeW,
-            },
-          });
-          return;
-        }
-
-        if (action === "get_dimension_info") {
-          const live = liveBridgeStateRef.current;
-          const pSnap = bridge.getPlayerState?.()?.position;
-          const pos = pSnap ? { x: pSnap.x, y: pSnap.y, z: pSnap.z } : activePlayerPosRef.current;
-          await send({
-            ok: true,
-            data: {
-              currentDimension: live.dimension,
-              availableDimensions: ["overworld", "nether", "end"],
-              playerPosition: pos,
-              altitudeY: Math.round(pos.y),
-              portalRules: {
-                overworldToNether: "Obsidian frame 4x5 lit with Flint and Steel",
-                overworldToEnd: "End Portal frame ring",
-              },
-            },
-          });
-          return;
-        }
-
-        if (action === "get_active_players") {
-          const live = liveBridgeStateRef.current;
-          const pSnap = bridge.getPlayerState?.()?.position;
-          const localPos = pSnap ? { x: pSnap.x, y: pSnap.y, z: pSnap.z } : activePlayerPosRef.current;
-          const localPlayer = {
-            id: multiplayerUserIdRef.current || activeSession || "local",
-            name: live.currentUser || googleAccountSummaryRef.current?.displayName || "Player",
-            isLocal: true,
-            dimension: live.dimension,
-            pos: localPos,
-          };
-          const peers = (live.activePlayers || []).map((p) => ({
-            id: p.id,
-            name: p.name,
-            isLocal: false,
-            dimension: p.dimension || live.dimension,
-            pos: p.pos,
-          }));
-          await send({
-            ok: true,
-            data: {
-              totalPlayers: 1 + peers.length,
-              localPlayer,
-              remotePeers: peers,
-            },
-          });
-          return;
-        }
-
-        if (action === "get_game_events") {
-          const live = liveBridgeStateRef.current;
-          await send({
-            ok: true,
-            data: {
-              christmasEventActive: isChristmasEventActive(Date.now()),
-              christmasEndUtc: "2027-01-01T23:59:59.999Z",
-              weather: live.weather,
-              progressionLevel: live.playerProgression.level,
-              progressionXp: live.playerProgression.xp,
-              autonomousAgentActive: live.autonomousStatus.active,
-              autonomousState: live.autonomousStatus.state,
-              autonomousLastAction: live.autonomousStatus.lastAction,
-              recentChatEvents: (live.chatMessages || []).slice(-12),
-            },
-          });
-          return;
-        }
-
-        if (action === "get_system_compatibility") {
-          const live = liveBridgeStateRef.current;
-          await send({
-            ok: true,
-            data: {
-              platform: typeof navigator !== "undefined" ? navigator.platform : "unknown",
-              userAgent: typeof navigator !== "undefined" ? navigator.userAgent : "unknown",
-              deviceMemoryGb: typeof navigator !== "undefined" ? ((navigator as any).deviceMemory ?? null) : null,
-              hardwareConcurrency: typeof navigator !== "undefined" ? (navigator.hardwareConcurrency ?? null) : null,
-              viewport: typeof window !== "undefined" ? { width: window.innerWidth, height: window.innerHeight } : null,
-              isTouchDevice: live.isTouchDevice,
-              isTvBrowser: isPs4OrTvBrowser(),
-              softwareWebGL: isSoftwareWebGL(),
-              perfConfig: live.perfConfig,
-            },
-          });
-          return;
-        }
-
         await send({ ok: false, error: `Unsupported game bridge action: ${action}` });
       });
     };
@@ -6920,6 +7230,7 @@ const App: React.FC = () => {
         const resolvedName = user.displayName || user.email?.split("@")[0] || "Jugador";
         setCurrentUser(resolvedName);
         setActiveSession(user.uid);
+        void ensureGameSessionToken(true);
 
         // Transition immediately so user never suffers infinite loading spinner
         setAppState((prev) => (prev === "login-prompt" || prev === "login" ? "menu" : prev));
@@ -8699,6 +9010,7 @@ const App: React.FC = () => {
         toolEnchantments: activeEnchants,
         worldDrops: activeDrops,
         waypoints: activeWps,
+        player2Snapshot: player2Service.toPersistedSnapshot(),
         updatedAt: Date.now(),
         revision: (activeWorld.revision || 1) + 1,
       };
@@ -8810,6 +9122,7 @@ const App: React.FC = () => {
         waypoints: activeWps,
       } = latestSaveDataRef.current;
       if (appState === "playing" && activeWorld && activeWorld.worldType !== "debug") {
+        player2Service.saveWorldSnapshot();
         const updatedWorld: World = {
           ...activeWorld,
           playerPos: activePlayerPosRef.current,
@@ -8821,6 +9134,7 @@ const App: React.FC = () => {
           toolEnchantments: activeEnchants,
           worldDrops: activeDrops,
           waypoints: activeWps,
+          player2Snapshot: player2Service.toPersistedSnapshot(),
           updatedAt: Date.now(),
           dirtyLocal: true,
         };
@@ -8876,7 +9190,7 @@ const App: React.FC = () => {
   }, [appState, googleUser]);
 
   const handleGoogleLogin = async () => {
-    if (isGoogleLoginLoading) return;
+    if (isGoogleLoginLoading || auth.currentUser) return;
     try {
       resumeAudio();
       setLoginError("");
@@ -8992,6 +9306,14 @@ const App: React.FC = () => {
       if (gameState.health <= 0 && !world.hardcoreDead) gameState.setHealth(20);
       if (gameState.food <= 0) gameState.setFood(20);
       setCurrentWorld(world);
+      const p2Dim: "overworld" | "nether" | "end" =
+        targetDim === "nether" || targetDim === "end" ? targetDim : "overworld";
+      player2Service.syncWorldContext({
+        worldId: world.id,
+        worldName: world.name,
+        dimension: p2Dim,
+        persistedSnapshot: world.player2Snapshot ?? null,
+      });
       setAppState("playing");
     },
     []
@@ -9213,6 +9535,7 @@ const App: React.FC = () => {
     setActiveSession(null);
     setCurrentWorld(null);
     setActiveRealmId(null);
+    player2Service.leaveWorld("Player 1 signed out");
     setWorlds(loadWorlds()); // Reset to offline worlds
     setAppState("login-prompt");
   };
@@ -10493,7 +10816,7 @@ const App: React.FC = () => {
           mcpStorageContextRef.current.chestInventories = nextChests;
           setChestInventories(nextChests);
           if (currentWorld) (currentWorld as any).chestInventories = nextChests;
-          if (isSurvival && Object.keys(recoveredItems).length > 0) {
+          if (!skipInventoryDrop && isSurvival && Object.keys(recoveredItems).length > 0) {
             const curInv = { ...(latestSaveDataRef.current.survivalInventory || {}) };
             for (const [idStr, qty] of Object.entries(recoveredItems)) {
               const idNum = Number(idStr);
@@ -10521,7 +10844,7 @@ const App: React.FC = () => {
             setFurnaceStates(nextFurnaces);
             if (currentWorld) (currentWorld as any).furnaceStates = nextFurnaces;
           }
-          if (isSurvival && Object.keys(recoveredItems).length > 0) {
+          if (!skipInventoryDrop && isSurvival && Object.keys(recoveredItems).length > 0) {
             const curInv = { ...(latestSaveDataRef.current.survivalInventory || {}) };
             for (const [idStr, qty] of Object.entries(recoveredItems)) {
               const idNum = Number(idStr);
@@ -10553,8 +10876,8 @@ const App: React.FC = () => {
               }
             }
           } else {
-            // Only deduct from survival inventory if this was an intentional placement of the held block
-            if (currentBlock === blockType) {
+            // Only deduct from survival inventory if this was an intentional Player 1 placement
+            if (!skipInventoryDrop && currentBlock === blockType) {
               setSurvivalInventory((prev) => {
                 const currentQty = prev[blockType] || 0;
                 if (currentQty <= 0) return prev;
@@ -11016,10 +11339,12 @@ const App: React.FC = () => {
         toolEnchantments: latestSnap.toolEnchantments,
         worldDrops: latestSnap.worldDrops,
         waypoints: latestSnap.waypoints,
+        player2Snapshot: player2Service.toPersistedSnapshot(),
         updatedAt: Date.now(),
         revision: (baseWorld.revision || 1) + 1,
         dirtyLocal: true,
       };
+      player2Service.saveWorldSnapshot();
 
       // 1. Save locally + IndexedDB + backup immediately before leaving
       const next = latestSnap.worlds.map((w) => (w.id === baseWorld.id ? updatedWorld : w));
@@ -11041,6 +11366,7 @@ const App: React.FC = () => {
       }
     }
 
+    player2Service.leaveWorld("Exited world");
     setAimedBlockInfo(null);
     setActiveRealmId(null);
     setAppState("menu");
@@ -11690,6 +12016,7 @@ const App: React.FC = () => {
               "audio",
               "controls",
               "interface",
+              "multiplayer",
               "language",
               "account",
               "security",
@@ -20159,6 +20486,7 @@ const App: React.FC = () => {
       { id: "controls", icon: "fa-gamepad", labelEs: "Controles", labelEn: "Controls", descEs: "Táctil, escala HUD, giroscopio y mando PS4", descEn: "Touch controls, HUD scale, rotation & gamepad" },
       { id: "interface", icon: "fa-tv", labelEs: "Interfaz", labelEn: "Interface", descEs: "Modo TV, overscan, escala UI y vista rápida", descEn: "TV mode, overscan, UI scale & quick look" },
       { id: "language", icon: "fa-globe", labelEs: "Idioma", labelEn: "Language", descEs: "Selecciona el idioma oficial del juego", descEn: "Select the official game language" },
+      { id: "multiplayer", icon: "fa-robot", labelEs: "Multijugador", labelEn: "Multiplayer", descEs: "ChatGPT Jugador 2, modo autónomo y sesión MCP", descEn: "ChatGPT Player 2, autonomous mode & MCP session" },
       { id: "account", icon: "fa-user-shield", labelEs: "Cuenta", labelEn: "Account", descEs: "Sesión Google, códigos de red y jugadores", descEn: "Google session, network codes & active players" },
       { id: "security", icon: "fa-shield-halved", labelEs: "Seguridad", labelEn: "Security", descEs: "Copias de seguridad, exportación y ruido del mundo", descEn: "Backups, recovery bundle & world noise guards" },
     ];
@@ -21921,6 +22249,178 @@ const App: React.FC = () => {
                     })}
                   </div>
                 </div>
+              )}
+
+              {/* 8.5 MULTIJUGADOR -> CHATGPT (JUGADOR 2) */}
+              {settingsSection === "multiplayer" && (
+                <>
+                  <div className="voxel-card p-4 flex flex-col gap-3.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span
+                          className={`w-3 h-3 shrink-0 ${
+                            player2Snapshot.joined ? "bg-emerald-400" : "bg-zinc-500"
+                          }`}
+                        />
+                        <div className="flex flex-col min-w-0">
+                          <span className="text-white font-black text-sm flex items-center gap-2">
+                            <span>🤖 {lang === "es" ? "ChatGPT (Jugador 2)" : "ChatGPT (Player 2)"}</span>
+                          </span>
+                          <span className="text-[11px] font-mono text-zinc-400 truncate">
+                            {currentWorld
+                              ? `${lang === "es" ? "Mundo actual" : "Current world"}: ${currentWorld.name}`
+                              : lang === "es"
+                                ? "En menú principal · Entra a un mundo para invitar a ChatGPT"
+                                : "In main menu · Enter a world to invite ChatGPT"}
+                          </span>
+                        </div>
+                      </div>
+                      <span
+                        className={`text-[11px] font-mono font-black px-2.5 py-1 border ${
+                          player2Snapshot.joined
+                            ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/40"
+                            : "bg-zinc-800 text-zinc-300 border-white/10"
+                        }`}
+                      >
+                        {player2Snapshot.joined
+                          ? (lang === "es" ? "EN EL MUNDO" : "IN WORLD")
+                          : (lang === "es" ? "DESCONECTADO" : "DISCONNECTED")}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                      <div className="voxel-inset p-3 flex flex-col gap-1">
+                        <span className="text-[10px] font-mono uppercase text-zinc-400">
+                          {lang === "es" ? "Conexión MCP" : "MCP Connection"}
+                        </span>
+                        <span
+                          className={`text-xs font-black ${
+                            mcpSnapshot.state === "Connected"
+                              ? "text-emerald-300"
+                              : mcpSnapshot.state === "Connecting" || mcpSnapshot.state === "Reconnecting"
+                                ? "text-amber-300"
+                                : "text-rose-300"
+                          }`}
+                        >
+                          {mcpSnapshot.state}
+                        </span>
+                      </div>
+
+                      <div className="voxel-inset p-3 flex flex-col gap-1">
+                        <span className="text-[10px] font-mono uppercase text-zinc-400">
+                          {lang === "es" ? "Posición Jugador 2" : "Player 2 Position"}
+                        </span>
+                        <span className="text-xs font-mono text-white">
+                          {player2Snapshot.joined
+                            ? `X:${Math.round(player2Snapshot.position.x)} Y:${Math.round(player2Snapshot.position.y - 55)} Z:${Math.round(player2Snapshot.position.z)}`
+                            : (lang === "es" ? "Fuera del mundo" : "Not spawned")}
+                        </span>
+                      </div>
+
+                      <div className="voxel-inset p-3 flex flex-col gap-1">
+                        <span className="text-[10px] font-mono uppercase text-zinc-400">
+                          {lang === "es" ? "Sesión Persistente" : "Persistent Session"}
+                        </span>
+                        <span className="text-xs font-black text-cyan-300">
+                          {mcpSnapshot.paired
+                            ? (lang === "es" ? "Emparejada (Auto-reconexión)" : "Paired (Auto-reconnect)")
+                            : (lang === "es" ? "Sin emparejar" : "Not paired")}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="voxel-inset p-3 flex flex-wrap items-center justify-between gap-2.5">
+                      <div className="flex flex-col min-w-0">
+                        <span className="text-xs font-bold text-white">
+                          {lang === "es" ? "Modo de comportamiento" : "Behavior mode"}
+                        </span>
+                        <span className="text-[11px] text-zinc-400">
+                          {player2Snapshot.behaviorMode === "autonomous"
+                            ? (lang === "es"
+                                ? "Autónomo: explora cerca, acompaña al Jugador 1 y cuida su salud"
+                                : "Autonomous: explores nearby, accompanies Player 1 & eats food")
+                            : (lang === "es"
+                                ? "Por órdenes: espera instrucciones explícitas de ChatGPT vía MCP"
+                                : "Orders: awaits explicit commands from ChatGPT via MCP")}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {(["autonomous", "orders"] as Player2BehaviorMode[]).map((modeOpt) => {
+                          const active = player2Snapshot.behaviorMode === modeOpt;
+                          return (
+                            <button
+                              key={modeOpt}
+                              type="button"
+                              onClick={() => {
+                                resumeAudio();
+                                playUiClickSound("tap");
+                                player2Service.setBehaviorMode(modeOpt);
+                                persistCurrentWorldState({ player2Snapshot: player2Service.toPersistedSnapshot() });
+                              }}
+                              className={`voxel-btn px-3 text-xs ${active ? "voxel-btn-primary" : ""}`}
+                            >
+                              {modeOpt === "autonomous"
+                                ? (lang === "es" ? "Autónomo" : "Autonomous")
+                                : (lang === "es" ? "Órdenes" : "Orders")}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <button
+                        type="button"
+                        disabled={!currentWorld}
+                        onClick={() => {
+                          resumeAudio();
+                          playUiClickSound("confirm");
+                          if (!currentWorld) return;
+                          const dimNorm: "overworld" | "nether" | "end" =
+                            dimension === "nether" || dimension === "end" ? dimension : "overworld";
+                          player2Service.joinWorld({
+                            worldId: currentWorld.id,
+                            worldName: currentWorld.name,
+                            dimension: dimNorm,
+                            player1Position: activePlayerPosRef.current,
+                          });
+                          persistCurrentWorldState({ player2Snapshot: player2Service.toPersistedSnapshot() });
+                          setHudToast(
+                            lang === "es"
+                              ? "🤖 ChatGPT (Jugador 2) se ha unido al mundo"
+                              : "🤖 ChatGPT (Player 2) joined the world"
+                          );
+                          setTimeout(() => setHudToast(null), 2600);
+                        }}
+                        className="voxel-btn voxel-btn-primary px-4 text-xs disabled:opacity-50"
+                      >
+                        <i className="fas fa-user-plus" />
+                        <span>{lang === "es" ? "Invitar ChatGPT al mundo" : "Invite ChatGPT to world"}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={!player2Snapshot.joined}
+                        onClick={() => {
+                          resumeAudio();
+                          playUiClickSound("back");
+                          player2Service.leaveWorld("Disconnected via Ajustes -> Multijugador -> ChatGPT");
+                          persistCurrentWorldState({ player2Snapshot: player2Service.toPersistedSnapshot() });
+                          setHudToast(
+                            lang === "es"
+                              ? "🤖 Jugador 2 desconectado (tu sesión y mundo siguen activos)"
+                              : "🤖 Player 2 disconnected (your session & world stay active)"
+                          );
+                          setTimeout(() => setHudToast(null), 2600);
+                        }}
+                        className="voxel-btn voxel-btn-danger px-4 text-xs disabled:opacity-50"
+                      >
+                        <i className="fas fa-right-from-bracket" />
+                        <span>{lang === "es" ? "Desconectar Jugador 2" : "Disconnect Player 2"}</span>
+                      </button>
+                    </div>
+                  </div>
+                </>
               )}
 
               {/* 9. CUENTA */}

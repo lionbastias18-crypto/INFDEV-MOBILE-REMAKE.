@@ -4,6 +4,7 @@ import {
   EquippedArmorState,
   MinigameConfig,
   OfficialGameMode,
+  Player2PersistedSnapshot,
   Vector3D,
   VillagerPersistedState,
   WorldDifficulty,
@@ -75,6 +76,7 @@ export interface World {
   customModeRules?: CustomModeRules;
   minigameConfig?: MinigameConfig;
   hardcoreDead?: boolean;
+  player2Snapshot?: Player2PersistedSnapshot | null;
 }
 
 const PROFILES_KEY = "infdev_profiles_v1";

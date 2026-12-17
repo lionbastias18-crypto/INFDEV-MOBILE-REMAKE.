@@ -114,6 +114,9 @@ export function registerPreservedLegacyAssets() {
           return {
             ok: false,
             error: typeof parsed === "object" && parsed?.error ? String(parsed.error) : String(text || "Tool failed"),
+            ...(typeof parsed === "object" && typeof parsed?.errorCode === "string"
+              ? { errorCode: parsed.errorCode }
+              : {}),
             errorDetails: typeof parsed === "object" ? parsed : undefined,
           };
         }

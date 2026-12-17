@@ -59,12 +59,25 @@ export type McpGameCommandAction =
   | "get_dimension_info"
   | "get_active_players"
   | "get_game_events"
-  | "get_system_compatibility";
+  | "get_system_compatibility"
+  | "join_world"
+  | "leave_world"
+  | "get_player_2_status"
+  | "get_player_2_position"
+  | "move_player_2"
+  | "follow_player_1"
+  | "set_player_2_behavior"
+  | "get_player_2_inventory"
+  | "player_2_interact"
+  | "get_player_2_memory";
+
+export type BridgeClientVisibility = "active" | "background_suspended" | "multiwindow_blur";
 
 export interface McpGameBridgeResult {
   ok: boolean;
   data?: any;
   error?: string;
+  errorCode?: string;
 }
 
 export interface BridgeWorldMetadata {
@@ -73,6 +86,7 @@ export interface BridgeWorldMetadata {
   dimension: string | null;
   gameMode: string | null;
   isPlaying: boolean;
+  clientVisibility?: BridgeClientVisibility;
 }
 
 export interface BridgeEventEntry {
@@ -85,8 +99,10 @@ export interface BridgeTelemetry {
   uptimeSec: number;
   connected: boolean;
   clientId: string | null;
+  clientVisibility: BridgeClientVisibility | "disconnected";
   connectedAt: number | null;
   commandsDispatched: number;
+  commandsAcked: number;
   commandsSuccessful: number;
   commandsFailed: number;
   commandsTimedOut: number;
@@ -105,6 +121,8 @@ interface ActiveGameClient {
   res: Response;
   keepAliveTimer: ReturnType<typeof setInterval>;
   connectedAt: number;
+  lastAckAt: number | null;
+  clientVisibility: BridgeClientVisibility;
   worldMeta: BridgeWorldMetadata;
 }
 
@@ -121,30 +139,45 @@ interface PendingSseTicket {
 
 interface PendingCommand {
   requestId: string;
+  commandId: string;
   clientId: string;
   action: McpGameCommandAction;
   resolve: (result: McpGameBridgeResult) => void;
   timeoutId: ReturnType<typeof setTimeout>;
+  bgFastFailTimer: ReturnType<typeof setTimeout> | null;
   dispatchedAt: number;
+  ackedAt: number | null;
 }
 
 const SSE_TICKET_TTL_MS = 30_000;
 const MAX_PENDING_TICKETS = 32;
 const MAX_BRIDGE_EVENTS = 40;
+const MAX_COMPLETED_COMMAND_CACHE = 250;
 
 let activeClient: ActiveGameClient | null = null;
 const pendingCommands = new Map<string, PendingCommand>();
 const pendingSseTickets = new Map<string, PendingSseTicket>();
 const recentBridgeEvents: BridgeEventEntry[] = [];
+const completedCommandResults = new Map<string, { at: number; ok: boolean }>();
 const bridgeStartTime = Date.now();
 
 let totalCommandsDispatched = 0;
+let totalCommandsAcked = 0;
 let totalCommandsSuccessful = 0;
 let totalCommandsFailed = 0;
 let totalCommandsTimedOut = 0;
 let totalLatencySumMs = 0;
 let lastCommandAt: number | null = null;
 let lastSuccessfulCommandAt: number | null = null;
+
+function rememberCompletedCommand(commandId: string, ok: boolean): void {
+  completedCommandResults.set(commandId, { at: Date.now(), ok });
+  while (completedCommandResults.size > MAX_COMPLETED_COMMAND_CACHE) {
+    const oldest = completedCommandResults.keys().next().value;
+    if (!oldest) break;
+    completedCommandResults.delete(oldest);
+  }
+}
 
 export function recordBridgeEvent(type: string, detail: string): void {
   recentBridgeEvents.unshift({
@@ -166,7 +199,7 @@ export function resetGameBridgeStateForTests(options: { keepStats?: boolean } = 
     const prev = activeClient;
     activeClient = null;
     clearInterval(prev.keepAliveTimer);
-    rejectPendingForClient(prev.clientId, "Bridge reset for tests");
+    rejectPendingForClient(prev.clientId, "Bridge reset for tests", "BRIDGE_RESET");
     try {
       if (!prev.res.writableEnded) {
         prev.res.end();
@@ -175,14 +208,17 @@ export function resetGameBridgeStateForTests(options: { keepStats?: boolean } = 
   }
   for (const [reqId, pending] of pendingCommands.entries()) {
     clearTimeout(pending.timeoutId);
+    if (pending.bgFastFailTimer) clearTimeout(pending.bgFastFailTimer);
     pendingCommands.delete(reqId);
-    pending.resolve({ ok: false, error: "Bridge reset for tests" });
+    pending.resolve({ ok: false, errorCode: "BRIDGE_RESET", error: "Bridge reset for tests" });
   }
   pendingSseTickets.clear();
+  completedCommandResults.clear();
   mcpSessionMemory.reset();
   if (!options.keepStats) {
     recentBridgeEvents.length = 0;
     totalCommandsDispatched = 0;
+    totalCommandsAcked = 0;
     totalCommandsSuccessful = 0;
     totalCommandsFailed = 0;
     totalCommandsTimedOut = 0;
@@ -210,8 +246,10 @@ export function getBridgeTelemetry(): BridgeTelemetry & {
     paired: connected,
     activeClients: connected ? 1 : 0,
     clientId: connected && activeClient ? activeClient.clientId : null,
+    clientVisibility: connected && activeClient ? activeClient.clientVisibility : "disconnected",
     connectedAt: connected && activeClient ? activeClient.connectedAt : null,
     commandsDispatched: totalCommandsDispatched,
+    commandsAcked: totalCommandsAcked,
     commandsSuccessful: totalCommandsSuccessful,
     commandsFailed: totalCommandsFailed,
     commandsTimedOut: totalCommandsTimedOut,
@@ -232,6 +270,17 @@ export function updateBridgeWorldMeta(
   if (!activeClient || activeClient.clientId !== clientId) return false;
   if (!bridgeToken || !timingSafeEqualStrings(bridgeToken, activeClient.bridgeToken)) return false;
 
+  const validVisibility =
+    meta.clientVisibility === "active" ||
+    meta.clientVisibility === "background_suspended" ||
+    meta.clientVisibility === "multiwindow_blur"
+      ? meta.clientVisibility
+      : undefined;
+
+  if (validVisibility) {
+    activeClient.clientVisibility = validVisibility;
+  }
+
   activeClient.worldMeta = {
     ...activeClient.worldMeta,
     ...(meta.worldId !== undefined ? { worldId: meta.worldId ? String(meta.worldId).slice(0, 80) : null } : {}),
@@ -239,8 +288,12 @@ export function updateBridgeWorldMeta(
     ...(meta.dimension !== undefined ? { dimension: meta.dimension ? String(meta.dimension).slice(0, 32) : null } : {}),
     ...(meta.gameMode !== undefined ? { gameMode: meta.gameMode ? String(meta.gameMode).slice(0, 32) : null } : {}),
     ...(meta.isPlaying !== undefined ? { isPlaying: Boolean(meta.isPlaying) } : {}),
+    clientVisibility: activeClient.clientVisibility,
   };
-  recordBridgeEvent("meta_updated", `Dim: ${activeClient.worldMeta.dimension || "overworld"}, World: ${activeClient.worldMeta.worldName || "unknown"}`);
+  recordBridgeEvent(
+    "meta_updated",
+    `Dim: ${activeClient.worldMeta.dimension || "overworld"}, World: ${activeClient.worldMeta.worldName || "menu"}, Vis: ${activeClient.clientVisibility}`
+  );
   return true;
 }
 
@@ -251,7 +304,9 @@ export function getBridgeStatus(): {
   disconnected: boolean;
   sseStatus: "open" | "disconnected";
   clientId: string | null;
+  clientVisibility: BridgeClientVisibility | "disconnected";
   connectedAt: number | null;
+  lastAckAt: number | null;
   pendingCount: number;
   lastCommandAt: number | null;
   lastSuccessfulCommandAt: number | null;
@@ -269,7 +324,9 @@ export function getBridgeStatus(): {
     disconnected: !connected,
     sseStatus: connected ? "open" : "disconnected",
     clientId: connected && activeClient ? activeClient.clientId : null,
+    clientVisibility: connected && activeClient ? activeClient.clientVisibility : "disconnected",
     connectedAt: connected && activeClient ? activeClient.connectedAt : null,
+    lastAckAt: connected && activeClient ? activeClient.lastAckAt : null,
     pendingCount: pendingCommands.size,
     lastCommandAt,
     lastSuccessfulCommandAt,
@@ -280,12 +337,13 @@ export function getBridgeStatus(): {
   };
 }
 
-function rejectPendingForClient(clientId: string, reason: string) {
+function rejectPendingForClient(clientId: string, reason: string, errorCode = "CLIENT_DISCONNECTED") {
   for (const [reqId, pending] of pendingCommands.entries()) {
     if (pending.clientId === clientId) {
       clearTimeout(pending.timeoutId);
+      if (pending.bgFastFailTimer) clearTimeout(pending.bgFastFailTimer);
       pendingCommands.delete(reqId);
-      pending.resolve({ ok: false, error: reason });
+      pending.resolve({ ok: false, errorCode, error: reason });
     }
   }
 }
@@ -367,6 +425,11 @@ export function createBridgePairingSession(options: {
     dimension: options.worldMeta?.dimension ? String(options.worldMeta.dimension).slice(0, 32) : null,
     gameMode: options.worldMeta?.gameMode ? String(options.worldMeta.gameMode).slice(0, 32) : null,
     isPlaying: Boolean(options.worldMeta?.isPlaying ?? options.worldMeta?.worldId),
+    clientVisibility:
+      options.worldMeta?.clientVisibility === "background_suspended" ||
+      options.worldMeta?.clientVisibility === "multiwindow_blur"
+        ? options.worldMeta.clientVisibility
+        : "active",
   };
 
   pendingSseTickets.set(clientId, {
@@ -425,12 +488,18 @@ export function registerGameBridgeClient(
   }
 ): () => void {
   const cleanId = String(clientId || "").trim().slice(0, 80) || crypto.randomUUID();
+  const initialVis: BridgeClientVisibility =
+    authContext.worldMeta?.clientVisibility === "background_suspended" ||
+    authContext.worldMeta?.clientVisibility === "multiwindow_blur"
+      ? authContext.worldMeta.clientVisibility
+      : "active";
   const cleanWorld: BridgeWorldMetadata = {
     worldId: authContext.worldMeta?.worldId ? String(authContext.worldMeta.worldId).slice(0, 80) : null,
     worldName: authContext.worldMeta?.worldName ? String(authContext.worldMeta.worldName).slice(0, 80) : null,
     dimension: authContext.worldMeta?.dimension ? String(authContext.worldMeta.dimension).slice(0, 32) : null,
     gameMode: authContext.worldMeta?.gameMode ? String(authContext.worldMeta.gameMode).slice(0, 32) : null,
     isPlaying: Boolean(authContext.worldMeta?.isPlaying ?? authContext.worldMeta?.worldId),
+    clientVisibility: initialVis,
   };
 
   // Enforce single active game client at a time to prevent split/duplicate game commands
@@ -438,7 +507,7 @@ export function registerGameBridgeClient(
     const prev = activeClient;
     activeClient = null;
     clearInterval(prev.keepAliveTimer);
-    rejectPendingForClient(prev.clientId, "Replaced by a newer paired game session");
+    rejectPendingForClient(prev.clientId, "Replaced by a newer paired game session", "REPLACED_SESSION");
     try {
       if (!prev.res.writableEnded) {
         prev.res.end();
@@ -471,6 +540,8 @@ export function registerGameBridgeClient(
     res,
     keepAliveTimer,
     connectedAt: Date.now(),
+    lastAckAt: null,
+    clientVisibility: initialVis,
     worldMeta: cleanWorld,
   };
 
@@ -485,7 +556,7 @@ export function registerGameBridgeClient(
     if (activeClient && activeClient.res === res) {
       activeClient = null;
       recordBridgeEvent("sse_disconnected", `Client ${cleanId.slice(0, 14)} disconnected`);
-      rejectPendingForClient(cleanId, "Game session disconnected");
+      rejectPendingForClient(cleanId, "Game session disconnected", "CLIENT_DISCONNECTED");
       mcpSessionMemory.reset();
     }
   };
@@ -498,7 +569,7 @@ export function unpairGameBridgeClient(clientId: string, bridgeToken: string): b
   const target = activeClient;
   activeClient = null;
   clearInterval(target.keepAliveTimer);
-  rejectPendingForClient(clientId, "Game session unpaired");
+  rejectPendingForClient(clientId, "Game session unpaired", "CLIENT_UNPAIRED");
   mcpSessionMemory.reset();
   try {
     if (!target.res.writableEnded) {
@@ -567,13 +638,60 @@ function recordMemoryFromBridgeResult(action: McpGameCommandAction, result: McpG
     "transfer_items",
     "craft_from_inventory",
     "organize_inventory",
+    "join_world",
+    "leave_world",
+    "move_player_2",
+    "follow_player_1",
+    "set_player_2_behavior",
+    "player_2_interact",
   ]);
   if (!result.ok || trackedActions.has(action)) {
     const summary = result.ok
-      ? String(data?.message || data?.direction || data?.recipeId || data?.selectedItem?.name || "ok")
+      ? String(data?.message || data?.direction || data?.recipeId || data?.selectedItem?.name || data?.behaviorMode || "ok")
       : String(result.error || "failed");
     mcpSessionMemory.recordAction(action, result.ok, summary);
   }
+}
+
+export function submitGameBridgeAck(
+  commandOrRequestId: string,
+  clientId: string,
+  bridgeToken: string
+): { accepted: boolean; duplicate?: boolean; reason?: "unauthorized" | "not_found" } {
+  if (!activeClient || activeClient.clientId !== clientId) {
+    return { accepted: false, reason: "unauthorized" };
+  }
+  if (!bridgeToken || !timingSafeEqualStrings(bridgeToken, activeClient.bridgeToken)) {
+    return { accepted: false, reason: "unauthorized" };
+  }
+
+  const pending = pendingCommands.get(commandOrRequestId);
+  if (!pending) {
+    if (completedCommandResults.has(commandOrRequestId)) {
+      return { accepted: true, duplicate: true };
+    }
+    return { accepted: false, reason: "not_found" };
+  }
+  if (pending.clientId !== clientId) return { accepted: false, reason: "unauthorized" };
+
+  if (pending.ackedAt !== null) {
+    return { accepted: true, duplicate: true };
+  }
+
+  const now = Date.now();
+  pending.ackedAt = now;
+  activeClient.lastAckAt = now;
+  if (activeClient.clientVisibility === "background_suspended") {
+    activeClient.clientVisibility = "active";
+    activeClient.worldMeta.clientVisibility = "active";
+  }
+  if (pending.bgFastFailTimer) {
+    clearTimeout(pending.bgFastFailTimer);
+    pending.bgFastFailTimer = null;
+  }
+  totalCommandsAcked++;
+  recordBridgeEvent("cmd_ack", `${pending.action} (${now - pending.dispatchedAt}ms)`);
+  return { accepted: true };
 }
 
 export function submitGameBridgeResult(
@@ -581,7 +699,7 @@ export function submitGameBridgeResult(
   clientId: string,
   bridgeToken: string,
   result: McpGameBridgeResult
-): { accepted: boolean; reason?: "unauthorized" | "not_found" } {
+): { accepted: boolean; duplicate?: boolean; reason?: "unauthorized" | "not_found" } {
   if (!activeClient || activeClient.clientId !== clientId) {
     return { accepted: false, reason: "unauthorized" };
   }
@@ -590,11 +708,19 @@ export function submitGameBridgeResult(
   }
 
   const pending = pendingCommands.get(requestId);
-  if (!pending) return { accepted: false, reason: "not_found" };
+  if (!pending) {
+    if (completedCommandResults.has(requestId)) {
+      return { accepted: true, duplicate: true };
+    }
+    return { accepted: false, reason: "not_found" };
+  }
   if (pending.clientId !== clientId) return { accepted: false, reason: "unauthorized" };
 
   clearTimeout(pending.timeoutId);
+  if (pending.bgFastFailTimer) clearTimeout(pending.bgFastFailTimer);
   pendingCommands.delete(requestId);
+  rememberCompletedCommand(requestId, Boolean(result.ok));
+
   const latency = Date.now() - (pending.dispatchedAt || Date.now());
   totalLatencySumMs += latency;
   if (result.ok) {
@@ -615,52 +741,86 @@ export function dispatchGameCommand(
   params: Record<string, any> = {},
   timeoutMs = 6000
 ): Promise<McpGameBridgeResult> {
-  if (!activeClient || activeClient.res.writableEnded) {
+  if (!activeClient || activeClient.res.writableEnded || activeClient.res.destroyed) {
     return Promise.resolve({
       ok: false,
+      errorCode: "NO_ACTIVE_CLIENT",
       error: "No active game session connected. Open the game and enter a world first.",
     });
   }
 
   const client = activeClient;
   const requestId = crypto.randomUUID();
-  const safeTimeout = Math.max(1000, Math.min(20000, timeoutMs));
+  const commandId = requestId;
+  const safeTimeout = Math.max(1000, Math.min(25000, timeoutMs));
   lastCommandAt = Date.now();
   totalCommandsDispatched++;
   recordBridgeEvent("cmd_dispatch", action);
 
   return new Promise((resolve) => {
     const timeoutId = setTimeout(() => {
+      const current = pendingCommands.get(requestId);
+      if (!current) return;
+      if (current.bgFastFailTimer) clearTimeout(current.bgFastFailTimer);
       pendingCommands.delete(requestId);
       totalCommandsTimedOut++;
-      recordBridgeEvent("cmd_timeout", `${action} (${safeTimeout}ms)`);
-      const timeoutRes = {
+      const acked = current.ackedAt !== null;
+      const errorCode = acked ? "EXECUTION_TIMEOUT" : "ACK_TIMEOUT";
+      recordBridgeEvent("cmd_timeout", `${action} (${safeTimeout}ms, ${errorCode})`);
+      const timeoutRes: McpGameBridgeResult = {
         ok: false,
-        error: `Timed out waiting for game engine response for "${action}"`,
+        errorCode,
+        error: acked
+          ? `Timed out waiting for game engine result for "${action}" after acknowledgment (${safeTimeout}ms)`
+          : `Timed out waiting for INFDEV client acknowledgment for "${action}" (${safeTimeout}ms) — app may be paused in background`,
       };
-      mcpSessionMemory.recordAction(action, false, timeoutRes.error);
+      mcpSessionMemory.recordAction(action, false, timeoutRes.error!);
       resolve(timeoutRes);
     }, safeTimeout);
 
+    let bgFastFailTimer: ReturnType<typeof setTimeout> | null = null;
+    if (client.clientVisibility === "background_suspended" && safeTimeout > 1300) {
+      bgFastFailTimer = setTimeout(() => {
+        const current = pendingCommands.get(requestId);
+        if (!current || current.ackedAt !== null) return;
+        clearTimeout(current.timeoutId);
+        pendingCommands.delete(requestId);
+        totalCommandsTimedOut++;
+        recordBridgeEvent("cmd_bg_suspended", `${action} (fast-fail 1200ms)`);
+        const bgRes: McpGameBridgeResult = {
+          ok: false,
+          errorCode: "CLIENT_BACKGROUND_SUSPENDED",
+          error: `INFDEV está suspendido en segundo plano por Android mientras cambias a otra app (comando "${action}"). Vuelve a abrir INFDEV o usa pantalla dividida.`,
+        };
+        mcpSessionMemory.recordAction(action, false, bgRes.error!);
+        resolve(bgRes);
+      }, 1200);
+    }
+
     pendingCommands.set(requestId, {
       requestId,
+      commandId,
       clientId: client.clientId,
       action,
       resolve,
       timeoutId,
+      bgFastFailTimer,
       dispatchedAt: Date.now(),
+      ackedAt: null,
     });
 
     try {
-      const payload = JSON.stringify({ requestId, action, params });
+      const payload = JSON.stringify({ requestId, commandId, action, params });
       client.res.write(`event: command\ndata: ${payload}\n\n`);
     } catch (err) {
       clearTimeout(timeoutId);
+      if (bgFastFailTimer) clearTimeout(bgFastFailTimer);
       pendingCommands.delete(requestId);
       totalCommandsFailed++;
       recordBridgeEvent("cmd_send_fail", `${action}: ${err instanceof Error ? err.message : "send failed"}`);
       resolve({
         ok: false,
+        errorCode: "SSE_WRITE_FAILED",
         error: err instanceof Error ? err.message : "Failed to send command to game client",
       });
     }

@@ -9,6 +9,8 @@ import android.graphics.Rect;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.Message;
 import android.util.DisplayMetrics;
 import android.view.Gravity;
@@ -353,9 +355,18 @@ public class MainActivity extends BridgeActivity {
     }
 
     private boolean isWebViewSuspended = false;
+    private final Handler bgPauseHandler = new Handler(Looper.getMainLooper());
+    private Runnable pendingWebViewPauseRunnable = null;
 
     private boolean isInMultiWindowModeCompat() {
         return Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInMultiWindowMode();
+    }
+
+    private void cancelPendingWebViewPause() {
+        if (pendingWebViewPauseRunnable != null) {
+            bgPauseHandler.removeCallbacks(pendingWebViewPauseRunnable);
+            pendingWebViewPauseRunnable = null;
+        }
     }
 
     private void suspendWebViewForBackground(boolean pauseTimersAndJs) {
@@ -365,17 +376,29 @@ public class MainActivity extends BridgeActivity {
             "window.dispatchEvent(new Event('app-background'));",
             null
         );
-        if (pauseTimersAndJs && !isWebViewSuspended) {
-            isWebViewSuspended = true;
-            webView.onPause();
-            webView.pauseTimers();
+        flushCookiesSafely();
+        if (pauseTimersAndJs && !isWebViewSuspended && pendingWebViewPauseRunnable == null) {
+            pendingWebViewPauseRunnable = () -> {
+                pendingWebViewPauseRunnable = null;
+                if (getBridge() == null || getBridge().getWebView() == null) return;
+                if (!isWebViewSuspended) {
+                    isWebViewSuspended = true;
+                    final WebView target = getBridge().getWebView();
+                    target.onPause();
+                    target.pauseTimers();
+                }
+            };
+            // Brief window so JS emergency save, cookie persistence, and MCP background beacon complete cleanly
+            bgPauseHandler.postDelayed(pendingWebViewPauseRunnable, 160);
         }
     }
 
     private void resumeWebViewFromBackground() {
+        boolean hadPendingPause = pendingWebViewPauseRunnable != null;
+        cancelPendingWebViewPause();
         if (getBridge() == null || getBridge().getWebView() == null) return;
         final WebView webView = getBridge().getWebView();
-        if (isWebViewSuspended) {
+        if (isWebViewSuspended || hadPendingPause) {
             isWebViewSuspended = false;
             webView.onResume();
             webView.resumeTimers();
