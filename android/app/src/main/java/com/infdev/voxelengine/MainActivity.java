@@ -432,12 +432,14 @@ public class MainActivity extends BridgeActivity {
                 suspendWebViewForBackground(true);
             }
         }
+        flushCookiesSafely();
         super.onPause();
     }
 
     @Override
     public void onStop() {
         suspendWebViewForBackground(true);
+        flushCookiesSafely();
         super.onStop();
     }
 
@@ -558,6 +560,12 @@ public class MainActivity extends BridgeActivity {
         });
     }
 
+    private void flushCookiesSafely() {
+        try {
+            CookieManager.getInstance().flush();
+        } catch (Exception ignored) {}
+    }
+
     @Override
     public void onDestroy() {
         if (!isWebViewSuspended && getBridge() != null && getBridge().getWebView() != null) {
@@ -568,6 +576,7 @@ public class MainActivity extends BridgeActivity {
                 );
             } catch (Exception ignored) {}
         }
+        flushCookiesSafely();
         dismissAuthPopupDialog();
         super.onDestroy();
     }

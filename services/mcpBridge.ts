@@ -101,6 +101,7 @@ interface ActiveGameClient {
   bridgeToken: string;
   resumeToken: string;
   gameSessionId: string;
+  deviceGrantId?: string;
   res: Response;
   keepAliveTimer: ReturnType<typeof setInterval>;
   connectedAt: number;
@@ -113,6 +114,7 @@ interface PendingSseTicket {
   bridgeToken: string;
   resumeToken: string;
   gameSessionId: string;
+  deviceGrantId?: string;
   worldMeta: BridgeWorldMetadata;
   expiresAt: number;
 }
@@ -157,6 +159,37 @@ export function recordBridgeEvent(type: string, detail: string): void {
 
 export function hasActiveBridgeClient(): boolean {
   return activeClient !== null && !activeClient.res.writableEnded && !activeClient.res.destroyed;
+}
+
+export function resetGameBridgeStateForTests(options: { keepStats?: boolean } = {}): void {
+  if (activeClient) {
+    const prev = activeClient;
+    activeClient = null;
+    clearInterval(prev.keepAliveTimer);
+    rejectPendingForClient(prev.clientId, "Bridge reset for tests");
+    try {
+      if (!prev.res.writableEnded) {
+        prev.res.end();
+      }
+    } catch {}
+  }
+  for (const [reqId, pending] of pendingCommands.entries()) {
+    clearTimeout(pending.timeoutId);
+    pendingCommands.delete(reqId);
+    pending.resolve({ ok: false, error: "Bridge reset for tests" });
+  }
+  pendingSseTickets.clear();
+  mcpSessionMemory.reset();
+  if (!options.keepStats) {
+    recentBridgeEvents.length = 0;
+    totalCommandsDispatched = 0;
+    totalCommandsSuccessful = 0;
+    totalCommandsFailed = 0;
+    totalCommandsTimedOut = 0;
+    totalLatencySumMs = 0;
+    lastCommandAt = null;
+    lastSuccessfulCommandAt = null;
+  }
 }
 
 export function getBridgeTelemetry(): BridgeTelemetry & {
@@ -284,6 +317,7 @@ export interface BridgePairingResult {
 export function createBridgePairingSession(options: {
   gameSessionId: string;
   resumeToken?: string;
+  deviceGrantId?: string;
   overrideLock?: boolean;
   worldMeta?: Partial<BridgeWorldMetadata>;
 }): BridgePairingResult {
@@ -296,8 +330,17 @@ export function createBridgePairingSession(options: {
     const sameGameSession = activeClient.gameSessionId === options.gameSessionId;
     const sameResumeToken =
       Boolean(incomingResume) && timingSafeEqualStrings(incomingResume, activeClient.resumeToken);
+    const sameDeviceGrant =
+      Boolean(options.deviceGrantId && activeClient.deviceGrantId) &&
+      timingSafeEqualStrings(options.deviceGrantId!, activeClient.deviceGrantId!);
 
-    if (isSingleSessionLockEnabled() && !options.overrideLock && !sameGameSession && !sameResumeToken) {
+    if (
+      isSingleSessionLockEnabled() &&
+      !options.overrideLock &&
+      !sameGameSession &&
+      !sameResumeToken &&
+      !sameDeviceGrant
+    ) {
       if (activeClient.res.destroyed || activeClient.res.writableEnded) {
         activeClient = null;
       } else {
@@ -332,6 +375,7 @@ export function createBridgePairingSession(options: {
     bridgeToken,
     resumeToken,
     gameSessionId: options.gameSessionId,
+    ...(options.deviceGrantId ? { deviceGrantId: options.deviceGrantId } : {}),
     worldMeta: cleanWorld,
     expiresAt: now + SSE_TICKET_TTL_MS,
   });
@@ -364,6 +408,7 @@ export function consumeBridgeSseTicket(
     bridgeToken: entry.bridgeToken,
     resumeToken: entry.resumeToken,
     gameSessionId: entry.gameSessionId,
+    ...(entry.deviceGrantId ? { deviceGrantId: entry.deviceGrantId } : {}),
     worldMeta: entry.worldMeta,
   };
 }
@@ -375,6 +420,7 @@ export function registerGameBridgeClient(
     bridgeToken: string;
     resumeToken: string;
     gameSessionId: string;
+    deviceGrantId?: string;
     worldMeta?: Partial<BridgeWorldMetadata>;
   }
 ): () => void {
@@ -421,6 +467,7 @@ export function registerGameBridgeClient(
     bridgeToken: authContext.bridgeToken,
     resumeToken: authContext.resumeToken,
     gameSessionId: authContext.gameSessionId,
+    ...(authContext.deviceGrantId ? { deviceGrantId: authContext.deviceGrantId } : {}),
     res,
     keepAliveTimer,
     connectedAt: Date.now(),

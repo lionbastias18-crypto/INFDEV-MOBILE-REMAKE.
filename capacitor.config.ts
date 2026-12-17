@@ -18,7 +18,8 @@ const config: CapacitorConfig = {
       'apis.google.com',
       '*.googleapis.com',
       '*.firebaseio.com',
-      '*.firebase.com'
+      '*.firebase.com',
+      'infdev-mobile-voxel-mcp-5pii.onrender.com'
     ]
   }
 };

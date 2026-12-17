@@ -174,10 +174,15 @@ import {
 } from "./services/geminiService";
 import {
   authorizedFetch,
-  getRuntimePairingCode,
-  setRuntimePairingCode,
   getSessionDiagnostics,
+  resolveApiUrl,
 } from "./services/sessionClient";
+import {
+  McpBridgeCommandPayload,
+  McpBridgeCommandResponse,
+  McpClientSnapshot,
+  mcpClientManager,
+} from "./services/mcpClientManager";
 import { autonomousAgent, AutonomousAgentStatus } from "./services/autonomousAgent";
 import { autonomousCoordinator, UnifiedTelemetrySnapshot } from "./services/autonomousCoordinator";
 import { autonomousMemory } from "./services/autonomousMemory";
@@ -2468,8 +2473,11 @@ const App: React.FC = () => {
   const [audioChannelVolumes, setAudioChannelVolumes] = useState<AudioChannelVolumes>(() => getAudioChannelVolumes());
   const [aimedBlockInfo, setAimedBlockInfo] = useState<{ blockType: BlockType; x: number; y: number; z: number } | null>(null);
   const [debugInspectorCollapsed, setDebugInspectorCollapsed] = useState(false);
-  const [mcpSseStatus, setMcpSseStatus] = useState<"idle" | "connecting" | "connected" | "reconnecting" | "blocked" | "disconnected">("idle");
-  const [mcpLastError, setMcpLastError] = useState<string | null>(null);
+  const [mcpSnapshot, setMcpSnapshot] = useState<McpClientSnapshot>(() => mcpClientManager.getSnapshot());
+  const [mcpPairingInput, setMcpPairingInput] = useState("");
+  const [mcpPairingSubmitting, setMcpPairingSubmitting] = useState(false);
+  const mcpSseStatus = mcpSnapshot.state;
+  const mcpLastError = mcpSnapshot.lastError;
   const [diagnosticsLoading, setDiagnosticsLoading] = useState(false);
   const [diagnosticsSnapshot, setDiagnosticsSnapshot] = useState<{
     checkedAt: number | null;
@@ -3376,12 +3384,28 @@ const App: React.FC = () => {
             "❌ Sintaxis: /mcppair <código_de_emparejamiento>",
           ]);
         } else {
-          setRuntimePairingCode(codeArg);
-          setMcpPairEpoch((n) => n + 1);
           setChatMessages((prev) => [
             ...prev,
-            "🔐 Código de emparejamiento MCP aplicado en memoria. Reconectando puente...",
+            "🔐 Verificando emparejamiento MCP en el servidor...",
           ]);
+          void mcpClientManager.pairWithCode(codeArg).then((snap) => {
+            if (snap.state === "Connected") {
+              setChatMessages((prev) => [
+                ...prev,
+                "✅ Puente MCP: Connected (sesión persistente activa).",
+              ]);
+            } else if (snap.state === "Authentication Required") {
+              setChatMessages((prev) => [
+                ...prev,
+                `🔑 Puente MCP: ${snap.state}. ${snap.lastError || "Código de emparejamiento requerido o inválido."}`,
+              ]);
+            } else {
+              setChatMessages((prev) => [
+                ...prev,
+                `⚠️ Puente MCP: ${snap.state}${snap.lastError ? ` — ${snap.lastError}` : ""}`,
+              ]);
+            }
+          });
         }
       } else {
         setChatMessages((prev) => [
@@ -4410,8 +4434,6 @@ const App: React.FC = () => {
   const mcpMoveResolveRef = useRef<(() => void) | null>(null);
   const mcpJumpTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mcpActionQueueRef = useRef<Promise<void>>(Promise.resolve());
-  const mcpResumeTokenRef = useRef<string>("");
-  const [mcpPairEpoch, setMcpPairEpoch] = useState(0);
   const activeWorldId = currentWorld?.id ?? null;
   const mcpInventoryContextRef = useRef<{
     inventoryItems: BlockType[];
@@ -4449,6 +4471,9 @@ const App: React.FC = () => {
   });
 
   const liveBridgeStateRef = useRef({
+    appState,
+    activeWorldId,
+    isPlaying: appState === "playing" && Boolean(activeWorldId),
     dimension,
     weather,
     activePlayers,
@@ -4461,6 +4486,9 @@ const App: React.FC = () => {
     isTouchDevice,
   });
   liveBridgeStateRef.current = {
+    appState,
+    activeWorldId,
+    isPlaying: appState === "playing" && Boolean(activeWorldId),
     dimension,
     weather,
     activePlayers,
@@ -4478,7 +4506,7 @@ const App: React.FC = () => {
     const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
     try {
       const [healthRes, bridgeRes, telemetryRes, geminiRes] = await Promise.allSettled([
-        fetch("/healthz").then(async (r) => ({ ok: r.ok, data: await r.json().catch(() => null) })),
+        fetch(resolveApiUrl("/healthz"), { credentials: "omit" }).then(async (r) => ({ ok: r.ok, data: await r.json().catch(() => null) })),
         authorizedFetch("/api/mcp-bridge/status").then(async (r) => ({ ok: r.ok, data: await r.json().catch(() => null) })),
         authorizedFetch("/api/mcp-bridge/telemetry").then(async (r) => ({ ok: r.ok, data: await r.json().catch(() => null) })),
         getGeminiServerStatus(),
@@ -4489,16 +4517,17 @@ const App: React.FC = () => {
       const bridge = bridgeRes.status === "fulfilled" ? bridgeRes.value : null;
       const tel = telemetryRes.status === "fulfilled" ? telemetryRes.value : null;
       const gemini = geminiRes.status === "fulfilled" ? geminiRes.value : null;
+      const sessDiag = getSessionDiagnostics();
 
       setDiagnosticsSnapshot({
         checkedAt: Date.now(),
         renderOk: Boolean(health?.ok),
-        renderHost: typeof window !== "undefined" ? window.location.host : "localhost:3000",
+        renderHost: sessDiag.serverOrigin || (typeof window !== "undefined" ? window.location.host : "localhost:3000"),
         latencyMs,
         firebaseAuthOk: Boolean(auth?.currentUser),
         firebaseUid: auth?.currentUser?.uid || null,
         firestorePaused: isFirestoreWritePaused(),
-        sessionDiagnostics: getSessionDiagnostics(),
+        sessionDiagnostics: sessDiag,
         bridgePaired: Boolean(bridge?.data?.paired),
         bridgeActiveCount: Number(bridge?.data?.activeClients ?? 0),
         bridgeWorldId: bridge?.data?.worldId || tel?.data?.worldId || null,
@@ -4521,58 +4550,13 @@ const App: React.FC = () => {
     }
   }, [settingsSection, runSystemDiagnostics]);
 
-  // Connect the live game engine to the MCP server bridge via authenticated pairing + single-use SSE ticket
+  // Connect the persistent MCP client bridge at app startup (Menu + World) with non-blocking SSE & automatic recovery
   useEffect(() => {
-    if (appState !== "playing" || !activeWorldId) {
-      setMcpSseStatus("idle");
-      return;
-    }
-    if (typeof window === "undefined" || typeof EventSource === "undefined") {
-      setMcpSseStatus("disconnected");
+    if (typeof window === "undefined") {
       return;
     }
 
     let closed = false;
-    let activeEventSource: EventSource | null = null;
-    let activeClientId = "";
-    let activeBridgeToken = "";
-    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-    let reconnectAttempt = 0;
-
-    const postBridgeResult = async (requestId: string, result: { ok: boolean; data?: any; error?: string }) => {
-      if (!activeClientId || !activeBridgeToken) return;
-      try {
-        await fetch("/api/mcp-bridge/result", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${activeBridgeToken}`,
-          },
-          body: JSON.stringify({ requestId, clientId: activeClientId, ...result }),
-        });
-      } catch {
-        // Ignore network errors if window or server is closing
-      }
-    };
-
-    const unpairActiveBridge = () => {
-      const cid = activeClientId;
-      const btok = activeBridgeToken;
-      activeClientId = "";
-      activeBridgeToken = "";
-      if (!cid || !btok) return;
-      try {
-        void fetch("/api/mcp-bridge/unpair", {
-          method: "POST",
-          keepalive: true,
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${btok}`,
-          },
-          body: JSON.stringify({ clientId: cid }),
-        });
-      } catch {}
-    };
 
     const waitTwoFrames = () =>
       new Promise<void>((resolve) => {
@@ -4624,13 +4608,23 @@ const App: React.FC = () => {
       }
     };
 
-    const handleCommand = async (payload: { requestId?: string; action?: string; params?: Record<string, any> }) => {
+    const executeCommandInner = async (
+      payload: McpBridgeCommandPayload,
+      send: (res: McpBridgeCommandResponse) => Promise<void>
+    ) => {
       const requestId = String(payload?.requestId || "");
       const action = String(payload?.action || "");
       const params = payload?.params || {};
       if (!requestId || closed) return;
 
-      const send = (res: { ok: boolean; data?: any; error?: string }) => postBridgeResult(requestId, res);
+      const menuSafeActions = new Set(["get_system_compatibility", "get_game_events", "get_world_state"]);
+      if (!liveBridgeStateRef.current.isPlaying && !menuSafeActions.has(action)) {
+        await send({
+          ok: false,
+          error: "INFDEV está en el menú principal. Entra a un mundo para ejecutar acciones en el juego.",
+        });
+        return;
+      }
 
       if (action === "get_player_state") {
         const snapshot = voxelActionsRef.current?.getPlayerState?.();
@@ -4695,7 +4689,7 @@ const App: React.FC = () => {
         setJumping: (jump: boolean) => {
           setIsJumping(jump);
         },
-        isPlaying: () => appState === "playing" && Boolean(voxelActionsRef.current?.getPlayerState?.()?.isAlive),
+        isPlaying: () => liveBridgeStateRef.current.appState === "playing" && Boolean(voxelActionsRef.current?.getPlayerState?.()?.isAlive),
         getBlockAt: (x: number, y: number, z: number) => voxelActionsRef.current?.getBlockAt?.(x, y, z) || null,
         breakBlock: (target?: { x?: number; y?: number; z?: number }) =>
           voxelActionsRef.current?.breakBlock?.(target) || { ok: false, action: "unavailable", message: "Bridge unavailable" },
@@ -6750,12 +6744,12 @@ const App: React.FC = () => {
         if (action === "get_world_state") {
           const activeW = latestSaveDataRef.current.currentWorld;
           const live = liveBridgeStateRef.current;
-          const pSnap = bridge.getPlayerState?.()?.position;
+          const pSnap = voxelActionsRef.current?.getPlayerState?.()?.position;
           const pos = pSnap ? { x: pSnap.x, y: pSnap.y, z: pSnap.z } : activePlayerPosRef.current;
           await send({
             ok: true,
             data: {
-              worldId: activeW?.id || String(activeWorldId),
+              worldId: activeW?.id || (live.activeWorldId ? String(live.activeWorldId) : null),
               worldName: activeW?.name || "",
               worldType: activeW?.worldType || "normal",
               isDebugWorld: activeW?.worldType === "debug",
@@ -6766,7 +6760,8 @@ const App: React.FC = () => {
               waypointsCount: latestSaveDataRef.current.waypoints.length,
               worldDropsCount: latestSaveDataRef.current.worldDrops.length,
               playerPos: pos,
-              isPlaying: true,
+              isPlaying: Boolean(live.isPlaying && activeW),
+              inMenu: !live.isPlaying || !activeW,
             },
           });
           return;
@@ -6863,160 +6858,40 @@ const App: React.FC = () => {
       });
     };
 
-    const onCommand = (ev: MessageEvent) => {
-      try {
-        const parsed = JSON.parse(ev.data);
-        void handleCommand(parsed);
-      } catch {
-        // Ignore malformed SSE payload
+    const handleCommand = async (payload: McpBridgeCommandPayload): Promise<McpBridgeCommandResponse> => {
+      let resolved: McpBridgeCommandResponse = { ok: false, error: "No response produced" };
+      await executeCommandInner(payload, async (res) => {
+        resolved = res;
+      });
+      return resolved;
+    };
+
+    const unsubscribe = mcpClientManager.subscribe((snap) => {
+      if (!closed) {
+        setMcpSnapshot(snap);
       }
-    };
-
-    const scheduleReconnect = () => {
-      if (closed || reconnectTimer) return;
-      setMcpSseStatus("reconnecting");
-      const delayMs = Math.min(15000, Math.round(1500 * Math.pow(1.6, reconnectAttempt)));
-      reconnectAttempt += 1;
-      reconnectTimer = setTimeout(() => {
-        reconnectTimer = null;
-        if (!closed) void connectPairedBridge();
-      }, delayMs);
-    };
-
-    const connectPairedBridge = async () => {
-      if (closed) return;
-      setMcpSseStatus("connecting");
-      try {
-        const pairRes = await authorizedFetch("/api/mcp-bridge/pair", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            worldId: String(activeWorldId),
-            worldName: String(currentWorld?.name || ""),
-            dimension: String(dimension),
-            gameMode: String(currentWorld?.gameMode || "survival"),
-            isPlaying: true,
-            resumeToken: mcpResumeTokenRef.current || undefined,
-            pairingCode: getRuntimePairingCode() || undefined,
-          }),
-        });
-
-        if (closed) return;
-        const pairData = await pairRes.json().catch(() => null);
-        if (!pairRes.ok || !pairData?.ok || !pairData?.clientId || !pairData?.sseTicket || !pairData?.bridgeToken) {
-          setMcpLastError(pairData?.error || `HTTP ${pairRes.status}`);
-          // Stop automatic retries if pairing code / Google account authorization or active-session lock blocked pairing
-          if (pairRes.status === 403 || pairRes.status === 409) {
-            setMcpSseStatus("blocked");
-            return;
-          }
-          scheduleReconnect();
-          return;
-        }
-
-        activeClientId = String(pairData.clientId);
-        activeBridgeToken = String(pairData.bridgeToken);
-        if (typeof pairData.resumeToken === "string" && pairData.resumeToken) {
-          mcpResumeTokenRef.current = pairData.resumeToken;
-        }
-
-        if (activeEventSource) {
-          activeEventSource.removeEventListener("command", onCommand as EventListener);
-          activeEventSource.close();
-          activeEventSource = null;
-        }
-
-        const qs = new URLSearchParams({
-          clientId: activeClientId,
-          ticket: String(pairData.sseTicket),
-        });
-        const es = new EventSource(`/api/mcp-bridge/events?${qs.toString()}`);
-        activeEventSource = es;
-
-        es.addEventListener("connected", () => {
-          reconnectAttempt = 0;
-          setMcpLastError(null);
-          setMcpSseStatus("connected");
-          void fetch("/api/mcp-bridge/meta", {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              Authorization: `Bearer ${activeBridgeToken}`,
-            },
-            body: JSON.stringify({
-              clientId: activeClientId,
-              worldId: String(activeWorldId),
-              worldName: String(currentWorld?.name || ""),
-              dimension: String(liveBridgeStateRef.current.dimension),
-              gameMode: String(currentWorld?.gameMode || "survival"),
-              isPlaying: true,
-            }),
-          }).catch(() => {});
-        });
-        es.addEventListener("command", onCommand as EventListener);
-        es.onerror = () => {
-          if (closed) return;
-          setMcpLastError("SSE stream interrupted");
-          // Single-use SSE tickets cannot be auto-retried by EventSource directly; re-pair cleanly
-          if (activeEventSource === es) {
-            es.removeEventListener("command", onCommand as EventListener);
-            es.close();
-            activeEventSource = null;
-          }
-          scheduleReconnect();
-        };
-      } catch (err) {
-        setMcpLastError(err instanceof Error ? err.message : "Network error");
-        scheduleReconnect();
-      }
-    };
-
-    const handleVisibilityOrOnline = () => {
-      if (closed) return;
-      if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
-      if (!activeEventSource || activeEventSource.readyState === EventSource.CLOSED) {
-        if (reconnectTimer) {
-          clearTimeout(reconnectTimer);
-          reconnectTimer = null;
-        }
-        reconnectAttempt = 0;
-        void connectPairedBridge();
-      }
-    };
-
-    const handlePageHide = () => {
-      if (activeEventSource) {
-        activeEventSource.removeEventListener("command", onCommand as EventListener);
-        activeEventSource.close();
-        activeEventSource = null;
-      }
-      unpairActiveBridge();
-    };
-    window.addEventListener("pagehide", handlePageHide);
-    window.addEventListener("online", handleVisibilityOrOnline);
-    document.addEventListener("visibilitychange", handleVisibilityOrOnline);
-
-    void connectPairedBridge();
+    });
+    mcpClientManager.setCommandHandler(handleCommand);
+    mcpClientManager.start();
 
     return () => {
       closed = true;
-      setMcpSseStatus("disconnected");
-      window.removeEventListener("pagehide", handlePageHide);
-      window.removeEventListener("online", handleVisibilityOrOnline);
-      document.removeEventListener("visibilitychange", handleVisibilityOrOnline);
-      if (reconnectTimer) {
-        clearTimeout(reconnectTimer);
-        reconnectTimer = null;
-      }
-      if (activeEventSource) {
-        activeEventSource.removeEventListener("command", onCommand as EventListener);
-        activeEventSource.close();
-        activeEventSource = null;
-      }
-      unpairActiveBridge();
+      unsubscribe();
+      mcpClientManager.setCommandHandler(null);
+      mcpClientManager.stop();
       cancelActiveMcpMove(true);
     };
-  }, [appState, activeWorldId, dimension, currentWorld?.gameMode, mcpPairEpoch]);
+  }, []);
+
+  useEffect(() => {
+    mcpClientManager.updateWorldMetadata({
+      worldId: activeWorldId ? String(activeWorldId) : null,
+      worldName: currentWorld?.name || null,
+      dimension: String(dimension || "overworld"),
+      gameMode: String(currentWorld?.gameMode || "survival"),
+      isPlaying: appState === "playing" && Boolean(activeWorldId),
+    });
+  }, [appState, activeWorldId, currentWorld?.name, dimension, currentWorld?.gameMode]);
 
   useEffect(() => {
     let mounted = true;
@@ -20876,8 +20751,7 @@ const App: React.FC = () => {
                           type="button"
                           onClick={() => {
                             playUiClickSound("confirm");
-                            setMcpPairEpoch((n) => n + 1);
-                            setTimeout(() => void runSystemDiagnostics(), 450);
+                            void mcpClientManager.reconnect().then(() => void runSystemDiagnostics());
                           }}
                           className="voxel-btn voxel-btn-sky px-3 text-xs"
                         >
@@ -20966,14 +20840,14 @@ const App: React.FC = () => {
                       <div className="voxel-inset p-3 flex flex-col gap-1">
                         <div className="flex items-center justify-between">
                           <span className="text-xs font-black text-white flex items-center gap-1.5">
-                            <i className="fas fa-satellite-dish text-cyan-400" /> SSE Stream
+                            <i className="fas fa-satellite-dish text-cyan-400" /> Puente MCP / ChatGPT
                           </span>
-                          <span className={`text-[10px] font-mono font-black px-2 py-0.5 uppercase ${
-                            mcpSseStatus === "connected"
+                          <span className={`text-[10px] font-mono font-black px-2 py-0.5 ${
+                            mcpSseStatus === "Connected"
                               ? "bg-emerald-500/20 text-emerald-300"
-                              : mcpSseStatus === "connecting" || mcpSseStatus === "reconnecting"
+                              : mcpSseStatus === "Connecting" || mcpSseStatus === "Reconnecting"
                                 ? "bg-amber-500/20 text-amber-300"
-                                : mcpSseStatus === "blocked"
+                                : mcpSseStatus === "Authentication Required" || mcpSseStatus === "Connection Error"
                                   ? "bg-rose-500/20 text-rose-300"
                                   : "bg-zinc-800 text-zinc-400"
                           }`}>
@@ -20981,7 +20855,11 @@ const App: React.FC = () => {
                           </span>
                         </div>
                         <p className="text-[10px] font-mono text-zinc-400 truncate">
-                          {mcpLastError ? `Error: ${mcpLastError}` : currentWorld ? "EventSource listo en mundo" : "Se activa al entrar a un mundo"}
+                          {mcpLastError
+                            ? mcpLastError
+                            : mcpSseStatus === "Connected"
+                              ? `Conectado a ${mcpSnapshot.mcpEndpoint}`
+                              : "Canal en tiempo real activo en menú y mundo"}
                         </p>
                       </div>
 
@@ -22088,6 +21966,135 @@ const App: React.FC = () => {
                       <i className={`${googleUser ? "fab fa-google" : "fas fa-user-shield"}`} />
                       <span>{googleUser ? (lang === "es" ? "Gestionar Google" : "Manage Google") : (lang === "es" ? "Conectar Cuenta" : "Sign In")}</span>
                     </button>
+                  </div>
+
+                  {/* Conexión y Emparejamiento MCP (ChatGPT) */}
+                  <div className="voxel-card p-4 flex flex-col gap-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span
+                          className={`w-3 h-3 shrink-0 ${
+                            mcpSnapshot.state === "Connected"
+                              ? "bg-emerald-400"
+                              : mcpSnapshot.state === "Connecting" || mcpSnapshot.state === "Reconnecting"
+                                ? "bg-amber-400 animate-pulse"
+                                : mcpSnapshot.state === "Authentication Required" || mcpSnapshot.state === "Connection Error"
+                                  ? "bg-rose-400"
+                                  : "bg-zinc-500"
+                          }`}
+                        />
+                        <div className="flex flex-col min-w-0">
+                          <span className="text-white font-black text-sm">
+                            {lang === "es" ? "Conexión MCP (ChatGPT)" : "MCP Connection (ChatGPT)"}
+                          </span>
+                          <span className="text-[11px] font-mono text-zinc-400 truncate">
+                            {mcpSnapshot.mcpEndpoint}
+                          </span>
+                        </div>
+                      </div>
+                      <span
+                        className={`text-[11px] font-mono font-black px-2.5 py-1 border ${
+                          mcpSnapshot.state === "Connected"
+                            ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/40"
+                            : mcpSnapshot.state === "Connecting" || mcpSnapshot.state === "Reconnecting"
+                              ? "bg-amber-500/20 text-amber-300 border-amber-500/40"
+                              : mcpSnapshot.state === "Authentication Required" || mcpSnapshot.state === "Connection Error"
+                                ? "bg-rose-500/20 text-rose-300 border-rose-500/40"
+                                : "bg-zinc-800 text-zinc-300 border-white/10"
+                        }`}
+                      >
+                        {mcpSnapshot.state}
+                      </span>
+                    </div>
+
+                    {mcpSnapshot.lastError && (
+                      <div className="voxel-inset p-2.5 border border-rose-500/30 text-rose-200 text-xs font-mono">
+                        {mcpSnapshot.lastError}
+                      </div>
+                    )}
+
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        const clean = mcpPairingInput.trim();
+                        if (!clean || mcpPairingSubmitting) return;
+                        setMcpPairingSubmitting(true);
+                        setMcpPairingInput("");
+                        void mcpClientManager
+                          .pairWithCode(clean)
+                          .then((snap) => {
+                            if (snap.state === "Connected") {
+                              setHudToast(lang === "es" ? "✅ MCP emparejado y conectado" : "✅ MCP paired & connected");
+                              setTimeout(() => setHudToast(null), 2800);
+                            }
+                          })
+                          .finally(() => setMcpPairingSubmitting(false));
+                      }}
+                      className="flex flex-col sm:flex-row gap-2"
+                    >
+                      <input
+                        type="password"
+                        autoComplete="off"
+                        value={mcpPairingInput}
+                        onChange={(e) => setMcpPairingInput(e.target.value)}
+                        placeholder={
+                          lang === "es"
+                            ? "Código MCP_PAIRING_CODE (oculto por seguridad)"
+                            : "MCP_PAIRING_CODE (hidden for security)"
+                        }
+                        className="flex-1 bg-zinc-950/90 border border-white/15 px-3 py-2 text-xs text-white font-mono focus:outline-none focus:border-emerald-400"
+                      />
+                      <button
+                        type="submit"
+                        disabled={!mcpPairingInput.trim() || mcpPairingSubmitting}
+                        className="voxel-btn voxel-btn-primary px-3.5 text-xs shrink-0 disabled:opacity-50"
+                      >
+                        <i className={`fas ${mcpPairingSubmitting ? "fa-spinner fa-spin" : "fa-link"}`} />
+                        <span>{lang === "es" ? "Emparejar" : "Pair"}</span>
+                      </button>
+                    </form>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                      <span className="text-[11px] font-mono text-zinc-400">
+                        {mcpSnapshot.state === "Connected"
+                          ? `${lang === "es" ? "Sesión persistente activa" : "Persistent session active"}${mcpSnapshot.isPlaying ? " · En mundo" : " · En menú"}`
+                          : mcpSnapshot.state === "Authentication Required"
+                            ? lang === "es"
+                              ? "Introduce MCP_PAIRING_CODE o usa /mcppair"
+                              : "Enter MCP_PAIRING_CODE or use /mcppair"
+                            : lang === "es"
+                              ? "Reconexión automática sin reiniciar el APK"
+                              : "Auto-reconnect without restarting APK"}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            resumeAudio();
+                            playUiClickSound("tap");
+                            void mcpClientManager.reconnect();
+                          }}
+                          className="voxel-btn voxel-btn-sky px-3 text-xs"
+                        >
+                          <i className="fas fa-rotate" />
+                          <span>{lang === "es" ? "Reconectar" : "Reconnect"}</span>
+                        </button>
+                        {(mcpSnapshot.paired || mcpSnapshot.state === "Connected") && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              resumeAudio();
+                              playUiClickSound("back");
+                              void mcpClientManager.unpair();
+                            }}
+                            className="voxel-btn voxel-btn-danger px-3 text-xs"
+                          >
+                            <i className="fas fa-unlink" />
+                            <span>{lang === "es" ? "Desvincular" : "Unlink"}</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
                   </div>
 
                   <div className="voxel-card p-4 flex flex-col gap-3">

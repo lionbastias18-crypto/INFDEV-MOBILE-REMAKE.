@@ -5,6 +5,7 @@ import {
   readRealMemoryTelemetry,
   resolveWindowLayoutMode,
 } from "../services/multitaskingRuntime";
+import { resolveApiUrl } from "../services/sessionClient";
 
 export interface FloatingStatsPanelProps {
   isOpen: boolean;
@@ -161,7 +162,7 @@ export const FloatingStatsPanel: React.FC<FloatingStatsPanelProps> = ({
       controller = new AbortController();
       const t0 = performance.now();
       try {
-        const resp = await fetch("/api/mcp-bridge/ping", {
+        const resp = await fetch(resolveApiUrl("/api/mcp-bridge/ping"), {
           method: "GET",
           cache: "no-store",
           signal: controller.signal,

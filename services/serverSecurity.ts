@@ -19,7 +19,11 @@ const MAX_RATE_BUCKETS = 4000;
 const EPHEMERAL_FALLBACK_SESSION_SECRET = crypto.randomBytes(32).toString("hex");
 
 function getGameSessionSecret(): string {
-  return process.env.GAME_SESSION_SECRET?.trim() || EPHEMERAL_FALLBACK_SESSION_SECRET;
+  return (
+    process.env.GAME_SESSION_SECRET?.trim() ||
+    process.env.MCP_OAUTH_SECRET?.trim() ||
+    EPHEMERAL_FALLBACK_SESSION_SECRET
+  );
 }
 
 export function getMcpAuthToken(): string {
@@ -301,40 +305,49 @@ export function isDirectLoopbackRequest(req: Request): boolean {
   return remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1";
 }
 
-export function verifyBrowserSameOrigin(req: Request): { ok: boolean; reason?: string } {
+const OFFICIAL_CAPACITOR_ORIGINS = new Set<string>([
+  "https://scenic-beaker-7nzsc.firebaseapp.com",
+  "capacitor://localhost",
+  "ionic://localhost",
+  "http://localhost",
+  "https://localhost",
+]);
+
+function isTrustedOriginForRequest(originHeader: string, req: Request): boolean {
+  if (!originHeader) return true;
+  if (OFFICIAL_CAPACITOR_ORIGINS.has(originHeader)) {
+    return true;
+  }
   const allowedOrigins = getAllowedOrigins();
+  if (allowedOrigins.has(originHeader)) {
+    return true;
+  }
+  let originHost = "";
+  try {
+    originHost = new URL(originHeader).host.toLowerCase();
+  } catch {
+    return false;
+  }
+  const forwardedHost = typeof req.headers["x-forwarded-host"] === "string"
+    ? req.headers["x-forwarded-host"].split(",")[0].trim().toLowerCase()
+    : "";
+  const hostHeader = typeof req.headers.host === "string" ? req.headers.host.trim().toLowerCase() : "";
+  return Boolean((forwardedHost && originHost === forwardedHost) || (hostHeader && originHost === hostHeader));
+}
+
+export function verifyBrowserSameOrigin(req: Request): { ok: boolean; reason?: string } {
   const originHeader = typeof req.headers.origin === "string" ? req.headers.origin.trim().replace(/\/+$/, "") : "";
   const secFetchSite = typeof req.headers["sec-fetch-site"] === "string" ? req.headers["sec-fetch-site"].trim().toLowerCase() : "";
 
-  if (originHeader && allowedOrigins.has(originHeader)) {
-    return { ok: true };
+  if (originHeader) {
+    if (isTrustedOriginForRequest(originHeader, req)) {
+      return { ok: true };
+    }
+    return { ok: false, reason: "Origin mismatch" };
   }
 
   if (secFetchSite === "cross-site") {
     return { ok: false, reason: "Cross-site requests are not allowed" };
-  }
-
-  if (originHeader) {
-    let originHost = "";
-    try {
-      const parsed = new URL(originHeader);
-      originHost = parsed.host.toLowerCase();
-    } catch {
-      return { ok: false, reason: "Malformed Origin header" };
-    }
-
-    const forwardedHost = typeof req.headers["x-forwarded-host"] === "string"
-      ? req.headers["x-forwarded-host"].split(",")[0].trim().toLowerCase()
-      : "";
-    const hostHeader = typeof req.headers.host === "string" ? req.headers.host.trim().toLowerCase() : "";
-
-    const matchesHost =
-      (forwardedHost && originHost === forwardedHost) ||
-      (hostHeader && originHost === hostHeader);
-
-    if (!matchesHost) {
-      return { ok: false, reason: "Origin mismatch" };
-    }
   }
 
   return { ok: true };
@@ -350,6 +363,20 @@ export function applyCorsHeadersIfAllowlisted(req: Request, res: Response, metho
     res.setHeader("Access-Control-Allow-Methods", methods);
     res.setHeader("Access-Control-Allow-Headers", headers);
   }
+}
+
+export function applyBridgeCorsHeaders(req: Request, res: Response, methods: string, headers: string): boolean {
+  const origin = typeof req.headers.origin === "string" ? req.headers.origin.trim().replace(/\/+$/, "") : "";
+  if (!origin) return true;
+  if (!isTrustedOriginForRequest(origin, req)) {
+    return false;
+  }
+  res.setHeader("Access-Control-Allow-Origin", origin);
+  res.setHeader("Vary", "Origin");
+  res.setHeader("Access-Control-Allow-Credentials", "true");
+  res.setHeader("Access-Control-Allow-Methods", methods);
+  res.setHeader("Access-Control-Allow-Headers", headers);
+  return true;
 }
 
 // --- Sliding-window in-memory rate limiter ---
@@ -481,15 +508,26 @@ export function verifyGameSessionToken(token: string): GameSessionRecord | null 
   try {
     const parsed = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8")) as {
       sid?: string;
+      iat?: number;
       exp?: number;
     };
     if (!parsed?.sid || typeof parsed.exp !== "number") return null;
-    if (Date.now() > parsed.exp) {
+    const now = Date.now();
+    if (now > parsed.exp || parsed.exp - now > GAME_SESSION_TTL_MS + 60_000) {
       activeSessions.delete(parsed.sid);
       return null;
     }
-    const record = activeSessions.get(parsed.sid);
-    if (!record || Date.now() > record.expiresAt) {
+    let record = activeSessions.get(parsed.sid);
+    if (!record) {
+      pruneExpiredSessions(now);
+      record = {
+        sessionId: parsed.sid,
+        issuedAt: typeof parsed.iat === "number" ? parsed.iat : now,
+        expiresAt: parsed.exp,
+        ip: "recovered",
+      };
+      activeSessions.set(parsed.sid, record);
+    } else if (now > record.expiresAt) {
       activeSessions.delete(parsed.sid);
       return null;
     }
@@ -497,6 +535,165 @@ export function verifyGameSessionToken(token: string): GameSessionRecord | null 
   } catch {
     return null;
   }
+}
+
+// --- Persistent HttpOnly Bridge Pairing Grant (survives APK restarts & Render cold starts) ---
+export const MCP_BRIDGE_GRANT_COOKIE = "infdev_mcp_bridge_grant";
+const BRIDGE_GRANT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const MAX_REVOKED_BRIDGE_GRANTS = 2000;
+const revokedBridgeGrantIds = new Set<string>();
+
+function computePairingPolicyFingerprint(): string {
+  return crypto
+    .createHash("sha256")
+    .update(`${getMcpPairingCode()}|${getMcpAllowedEmail()}`)
+    .digest("hex")
+    .slice(0, 16);
+}
+
+function signBridgeGrantPayload(payloadB64: string): string {
+  return crypto
+    .createHmac("sha256", `${getGameSessionSecret()}:mcp-bridge-grant-v1`)
+    .update(payloadB64)
+    .digest("base64url");
+}
+
+function parseCookieHeader(req: Request, cookieName: string): string {
+  const raw = String(req.headers.cookie || "");
+  if (!raw) return "";
+  const parts = raw.split(";");
+  for (const part of parts) {
+    const idx = part.indexOf("=");
+    if (idx === -1) continue;
+    const k = part.slice(0, idx).trim();
+    if (k === cookieName) {
+      try {
+        return decodeURIComponent(part.slice(idx + 1).trim());
+      } catch {
+        return part.slice(idx + 1).trim();
+      }
+    }
+  }
+  return "";
+}
+
+export function issueBridgeGrantCookieValue(): { grantId: string; token: string; expiresAt: number; maxAgeSec: number } {
+  const now = Date.now();
+  const expiresAt = now + BRIDGE_GRANT_TTL_MS;
+  const grantId = `bg_${crypto.randomUUID()}`;
+  const payload = {
+    v: 1,
+    gid: grantId,
+    pfp: computePairingPolicyFingerprint(),
+    iat: now,
+    exp: expiresAt,
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+  const sig = signBridgeGrantPayload(payloadB64);
+  return {
+    grantId,
+    token: `bg1.${payloadB64}.${sig}`,
+    expiresAt,
+    maxAgeSec: Math.floor(BRIDGE_GRANT_TTL_MS / 1000),
+  };
+}
+
+export function verifyBridgeGrantFromRequest(req: Request): { grantId: string; expiresAt: number } | null {
+  const token = parseCookieHeader(req, MCP_BRIDGE_GRANT_COOKIE);
+  if (!token || !token.startsWith("bg1.")) return null;
+  const parts = token.split(".");
+  if (parts.length !== 3) return null;
+  const [, payloadB64, sigB64] = parts;
+  if (!payloadB64 || !sigB64) return null;
+
+  const expectedSig = signBridgeGrantPayload(payloadB64);
+  if (!timingSafeEqualStrings(sigB64, expectedSig)) return null;
+
+  try {
+    const parsed = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8")) as {
+      v?: number;
+      gid?: string;
+      pfp?: string;
+      exp?: number;
+    };
+    if (
+      parsed.v !== 1 ||
+      typeof parsed.gid !== "string" ||
+      !parsed.gid ||
+      typeof parsed.pfp !== "string" ||
+      typeof parsed.exp !== "number"
+    ) {
+      return null;
+    }
+    if (Date.now() > parsed.exp) return null;
+    if (revokedBridgeGrantIds.has(parsed.gid)) return null;
+    if (!timingSafeEqualStrings(parsed.pfp, computePairingPolicyFingerprint())) return null;
+    return { grantId: parsed.gid, expiresAt: parsed.exp };
+  } catch {
+    return null;
+  }
+}
+
+export function revokeBridgeGrantFromRequest(req: Request): void {
+  const verified = verifyBridgeGrantFromRequest(req);
+  if (!verified) return;
+  if (revokedBridgeGrantIds.size >= MAX_REVOKED_BRIDGE_GRANTS) {
+    const oldest = revokedBridgeGrantIds.keys().next().value;
+    if (oldest) revokedBridgeGrantIds.delete(oldest);
+  }
+  revokedBridgeGrantIds.add(verified.grantId);
+}
+
+export function resetGameBridgeSecurityForTests(options: { clearRevokedGrants?: boolean; clearRateLimits?: boolean } = {}): void {
+  activeSessions.clear();
+  if (options.clearRevokedGrants !== false) {
+    revokedBridgeGrantIds.clear();
+  }
+  if (options.clearRateLimits !== false) {
+    rateBuckets.clear();
+  }
+}
+
+function appendSetCookie(res: Response, cookieLine: string): void {
+  const existing = res.getHeader("Set-Cookie");
+  if (!existing) {
+    res.setHeader("Set-Cookie", cookieLine);
+  } else if (Array.isArray(existing)) {
+    res.setHeader("Set-Cookie", [...existing.map(String), cookieLine]);
+  } else {
+    res.setHeader("Set-Cookie", [String(existing), cookieLine]);
+  }
+}
+
+function isHttpsRequest(req: Request): boolean {
+  const fwdProto = String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim().toLowerCase();
+  if (fwdProto === "https") return true;
+  if (fwdProto === "http") return false;
+  return Boolean(req.secure);
+}
+
+export function setBridgeGrantCookie(req: Request, res: Response, token: string, maxAgeSec: number): void {
+  const https = isHttpsRequest(req);
+  const attrs = [
+    `${MCP_BRIDGE_GRANT_COOKIE}=${encodeURIComponent(token)}`,
+    "Path=/api/mcp-bridge",
+    `Max-Age=${Math.max(60, Math.floor(maxAgeSec))}`,
+    "HttpOnly",
+    ...(https ? ["Secure", "SameSite=None", "Partitioned"] : ["SameSite=Lax"]),
+  ];
+  appendSetCookie(res, attrs.join("; "));
+}
+
+export function clearBridgeGrantCookie(req: Request, res: Response): void {
+  const https = isHttpsRequest(req);
+  const attrs = [
+    `${MCP_BRIDGE_GRANT_COOKIE}=`,
+    "Path=/api/mcp-bridge",
+    "Max-Age=0",
+    "HttpOnly",
+    ...(https ? ["Secure", "SameSite=None", "Partitioned"] : ["SameSite=Lax"]),
+  ];
+  appendSetCookie(res, attrs.join("; "));
 }
 
 export function requireGameSession(req: Request, res: Response): GameSessionRecord | null {

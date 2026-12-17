@@ -37,8 +37,10 @@ import {
 } from "./services/mcpBridge";
 import { mcpSessionMemory } from "./services/mcpSessionMemory";
 import {
+  applyBridgeCorsHeaders,
   applyCorsHeadersIfAllowlisted,
   checkRateLimit,
+  clearBridgeGrantCookie,
   extractBearerToken,
   getAuth0Audience,
   getAuth0Domain,
@@ -48,11 +50,15 @@ import {
   getMcpPairingCode,
   isAuthorizedInternalOrMcpCaller,
   isGeminiGoogleAuthRequired,
+  issueBridgeGrantCookieValue,
   issueGameSession,
   requireGameSession,
   requireMcpAuth,
   resolveMcpOAuthConfig,
+  revokeBridgeGrantFromRequest,
+  setBridgeGrantCookie,
   timingSafeEqualStrings,
+  verifyBridgeGrantFromRequest,
   verifyBrowserSameOrigin,
   verifyFirebaseIdToken,
   verifyGameSessionToken,
@@ -224,6 +230,23 @@ async function startServer() {
 
   app.use(express.json({ limit: "1mb" }));
   app.use(express.urlencoded({ extended: false, limit: "64kb" }));
+
+  // Allow official web + Capacitor APK origins to reach /healthz and /api/* cleanly with credentials
+  app.use(["/healthz", "/api"], (req, res, next) => {
+    const corsOk = applyBridgeCorsHeaders(
+      req,
+      res,
+      "GET, POST, OPTIONS",
+      "Content-Type, Authorization, X-Firebase-Id-Token"
+    );
+    if (req.method === "OPTIONS") {
+      if (!corsOk) {
+        return res.status(403).json({ ok: false, error: "Forbidden CORS origin" });
+      }
+      return res.status(204).end();
+    }
+    return next();
+  });
 
   // Render health check endpoint (no secrets exposed)
   app.get("/healthz", (_req, res) => {
@@ -594,7 +617,7 @@ async function startServer() {
     });
   });
 
-  // --- MCP Browser Game Bridge (Secure Pairing + Single-Use SSE Ticket + Bearer Result Auth) ---
+  // --- MCP Browser Game Bridge (Secure Pairing + Persistent HttpOnly Grant + Single-Use SSE Ticket) ---
   app.get("/api/mcp-bridge/status", async (req, res) => {
     const isMcpOrLoopback = await isAuthorizedInternalOrMcpCaller(req);
     const bearer = extractBearerToken(req);
@@ -602,7 +625,14 @@ async function startServer() {
     if (!isMcpOrLoopback && !hasGameSession) {
       return res.status(401).json({ ok: false, error: "Unauthorized" });
     }
-    return res.json(getBridgeStatus());
+    const grant = verifyBridgeGrantFromRequest(req);
+    const pairingRequired = Boolean(getMcpPairingCode() || getMcpAllowedEmail());
+    return res.json({
+      ...getBridgeStatus(),
+      pairingRequired,
+      pairingGrantValid: Boolean(grant),
+      pairingGrantExpiresAt: grant?.expiresAt ?? null,
+    });
   });
 
   app.post("/api/mcp-bridge/pair", async (req, res) => {
@@ -626,7 +656,9 @@ async function startServer() {
 
     const requiredPairingCode = getMcpPairingCode();
     const allowedEmail = getMcpAllowedEmail();
+    const existingGrant = verifyBridgeGrantFromRequest(req);
     let pairingOverride = false;
+    let pairingMethod: "open" | "pairing_code" | "firebase_email" | "persistent_grant" = "open";
 
     if (requiredPairingCode || allowedEmail) {
       let authorized = false;
@@ -634,6 +666,7 @@ async function startServer() {
       if (requiredPairingCode && pairingCode && timingSafeEqualStrings(pairingCode, requiredPairingCode)) {
         authorized = true;
         pairingOverride = true;
+        pairingMethod = "pairing_code";
       }
 
       if (!authorized && allowedEmail) {
@@ -642,21 +675,38 @@ async function startServer() {
         if (verified && verified.emailVerified && verified.email === allowedEmail) {
           authorized = true;
           pairingOverride = true;
+          pairingMethod = "firebase_email";
         }
       }
 
+      // Recover existing paired APK / browser installation via HMAC-signed HttpOnly cookie grant
+      if (!authorized && existingGrant) {
+        authorized = true;
+        pairingOverride = true;
+        pairingMethod = "persistent_grant";
+      }
+
       if (!authorized) {
+        clearBridgeGrantCookie(req, res);
         return res.status(403).json({
           ok: false,
           pairingRequired: true,
-          error: "Pairing authorization required (use /mcppair <code> or sign in with the authorized Google account).",
+          authRequired: true,
+          error: pairingCode
+            ? "Código de emparejamiento MCP incorrecto o no autorizado."
+            : "Pairing authorization required (introduce tu MCP_PAIRING_CODE o inicia sesión con Google autorizado).",
         });
       }
+    } else if (existingGrant) {
+      pairingMethod = "persistent_grant";
     }
 
+    const issuedNewGrant = existingGrant ? null : issueBridgeGrantCookieValue();
+    const activeGrant = existingGrant || issuedNewGrant!;
     const paired = createBridgePairingSession({
       gameSessionId: session.sessionId,
       resumeToken,
+      deviceGrantId: activeGrant.grantId,
       overrideLock: pairingOverride,
       worldMeta: {
         worldId: typeof body.worldId === "string" ? body.worldId : null,
@@ -671,6 +721,12 @@ async function startServer() {
       return res.status(paired.status || 409).json({ ok: false, error: paired.error || "Pairing rejected" });
     }
 
+    // Issue/refresh HttpOnly persistent grant cookie when newly paired or when no valid cookie was present
+    if (!existingGrant || pairingMethod === "pairing_code" || pairingMethod === "firebase_email") {
+      const freshGrant = issuedNewGrant ?? issueBridgeGrantCookieValue();
+      setBridgeGrantCookie(req, res, freshGrant.token, freshGrant.maxAgeSec);
+    }
+
     return res.json({
       ok: true,
       clientId: paired.clientId,
@@ -678,6 +734,8 @@ async function startServer() {
       bridgeToken: paired.bridgeToken,
       resumeToken: paired.resumeToken,
       expiresInMs: paired.expiresInMs,
+      pairingMethod,
+      pairingPersistent: true,
     });
   });
 
@@ -698,6 +756,7 @@ async function startServer() {
       bridgeToken: paired.bridgeToken,
       resumeToken: paired.resumeToken,
       gameSessionId: paired.gameSessionId,
+      deviceGrantId: paired.deviceGrantId,
       worldMeta: paired.worldMeta,
     });
     req.on("close", cleanup);
@@ -745,12 +804,30 @@ async function startServer() {
   });
 
   app.post("/api/mcp-bridge/unpair", (req, res) => {
-    const bridgeToken = extractBearerToken(req);
+    const bearer = extractBearerToken(req);
     const clientId = typeof req.body?.clientId === "string" ? req.body.clientId.trim() : "";
-    if (!bridgeToken || !clientId) {
+    const clearGrantOnly = req.body?.clearGrantOnly === true;
+
+    if (clearGrantOnly) {
+      const originCheck = verifyBrowserSameOrigin(req);
+      if (!originCheck.ok) {
+        return res.status(403).json({ ok: false, error: originCheck.reason || "Forbidden origin" });
+      }
+      const session = requireGameSession(req, res);
+      if (!session) return;
+      revokeBridgeGrantFromRequest(req);
+      clearBridgeGrantCookie(req, res);
+      return res.status(200).json({ ok: true, grantCleared: true });
+    }
+
+    if (!bearer || !clientId) {
       return res.status(401).json({ ok: false, error: "Unauthorized" });
     }
-    const unpaired = unpairGameBridgeClient(clientId, bridgeToken);
+    const unpaired = unpairGameBridgeClient(clientId, bearer);
+    if (unpaired) {
+      revokeBridgeGrantFromRequest(req);
+      clearBridgeGrantCookie(req, res);
+    }
     return res.status(unpaired ? 200 : 404).json({ ok: unpaired });
   });
 
