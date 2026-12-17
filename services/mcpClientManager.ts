@@ -78,7 +78,18 @@ export interface McpClientManagerDeps {
 }
 
 const PAIRED_HINT_KEY = "infdev_mcp_paired_hint_v1";
+const SEEN_COMMANDS_STORAGE_KEY = "infdev_mcp_seen_cmds_v1";
 const HEARTBEAT_WATCHDOG_DEFAULT_MS = 45_000;
+const MAX_SEEN_COMMAND_IDS = 200;
+const MAX_PENDING_DELIVERIES = 50;
+const PENDING_DELIVERY_TTL_MS = 5 * 60_000;
+
+interface PendingDeliveryItem {
+  kind: "ack" | "result";
+  commandId: string;
+  result?: McpBridgeCommandResponse;
+  queuedAt: number;
+}
 
 function readPairedHint(): boolean {
   if (typeof window === "undefined") return false;
@@ -126,6 +137,8 @@ export class McpClientManager {
   private onHeartbeatListener: ((ev: any) => void) | null = null;
   private onCommandListener: ((ev: any) => void) | null = null;
   private seenCommandIds = new Set<string>();
+  private pendingDeliveries: PendingDeliveryItem[] = [];
+  private flushingDeliveries = false;
 
   private inflightConnect: Promise<McpClientSnapshot> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -321,6 +334,9 @@ export class McpClientManager {
       if (this.snapshot.state === "Connected" && this.activeClientId && this.activeBridgeToken) {
         void this.pushWorldMeta();
       }
+    }
+    if (this.snapshot.state === "Connected" && this.activeClientId && this.activeBridgeToken) {
+      void this.flushPendingDeliveries();
     }
     if (this.snapshot.state === "Authentication Required") return;
     if (!this.isOnlineFn()) {
@@ -561,25 +577,103 @@ export class McpClientManager {
     }, delayMs);
   }
 
+  private hydrateSeenCommandIds(): void {
+    if (typeof window === "undefined") return;
+    try {
+      const raw = window.localStorage?.getItem(SEEN_COMMANDS_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        for (const id of parsed.slice(-MAX_SEEN_COMMAND_IDS)) {
+          if (typeof id === "string" && id) this.seenCommandIds.add(id);
+        }
+      }
+    } catch {}
+  }
+
+  private persistSeenCommandIds(): void {
+    if (typeof window === "undefined") return;
+    try {
+      window.localStorage?.setItem(
+        SEEN_COMMANDS_STORAGE_KEY,
+        JSON.stringify(Array.from(this.seenCommandIds).slice(-MAX_SEEN_COMMAND_IDS))
+      );
+    } catch {}
+  }
+
   private rememberSeenCommandId(cmdId: string): boolean {
+    if (this.seenCommandIds.size === 0) {
+      this.hydrateSeenCommandIds();
+    }
     if (this.seenCommandIds.has(cmdId)) return false;
     this.seenCommandIds.add(cmdId);
-    while (this.seenCommandIds.size > 200) {
+    while (this.seenCommandIds.size > MAX_SEEN_COMMAND_IDS) {
       const oldest = this.seenCommandIds.values().next().value;
       if (!oldest) break;
       this.seenCommandIds.delete(oldest);
     }
+    this.persistSeenCommandIds();
     return true;
   }
 
-  private async postBridgeAck(
+  public clearSeenCommandCacheForTests(): void {
+    this.seenCommandIds.clear();
+    this.pendingDeliveries = [];
+    if (typeof window !== "undefined") {
+      try {
+        window.localStorage?.removeItem(SEEN_COMMANDS_STORAGE_KEY);
+      } catch {}
+    }
+  }
+
+  private queuePendingDelivery(item: PendingDeliveryItem): void {
+    const now = Date.now();
+    this.pendingDeliveries = this.pendingDeliveries.filter(
+      (x) =>
+        now - x.queuedAt < PENDING_DELIVERY_TTL_MS &&
+        !(x.kind === item.kind && x.commandId === item.commandId)
+    );
+    this.pendingDeliveries.push(item);
+    while (this.pendingDeliveries.length > MAX_PENDING_DELIVERIES) {
+      this.pendingDeliveries.shift();
+    }
+  }
+
+  public async flushPendingDeliveries(): Promise<void> {
+    if (this.flushingDeliveries) return;
+    if (!this.activeClientId || !this.activeBridgeToken || this.pendingDeliveries.length === 0) return;
+    this.flushingDeliveries = true;
+    try {
+      const now = Date.now();
+      const snapshotQueue = this.pendingDeliveries.filter((x) => now - x.queuedAt < PENDING_DELIVERY_TTL_MS);
+      const remaining: PendingDeliveryItem[] = [];
+      for (const item of snapshotQueue) {
+        if (!this.activeClientId || !this.activeBridgeToken) {
+          remaining.push(item);
+          continue;
+        }
+        if (item.kind === "ack") {
+          const outcome = await this.sendAckHttp(item.commandId, this.activeClientId, this.activeBridgeToken);
+          if (outcome === "retry") remaining.push(item);
+        } else if (item.result) {
+          const outcome = await this.sendResultHttp(item.commandId, this.activeClientId, this.activeBridgeToken, item.result);
+          if (outcome === "retry") remaining.push(item);
+        }
+      }
+      this.pendingDeliveries = remaining;
+    } finally {
+      this.flushingDeliveries = false;
+    }
+  }
+
+  private async sendAckHttp(
     commandId: string,
     clientId: string,
     bridgeToken: string
-  ): Promise<void> {
-    if (!commandId || !clientId || !bridgeToken) return;
+  ): Promise<"ok" | "drop" | "retry"> {
+    if (!commandId || !clientId || !bridgeToken) return "drop";
     try {
-      await this.fetchImpl(resolveApiUrl("/api/mcp-bridge/ack"), {
+      const res = await this.fetchImpl(resolveApiUrl("/api/mcp-bridge/ack"), {
         method: "POST",
         credentials: "include",
         keepalive: true,
@@ -589,20 +683,22 @@ export class McpClientManager {
         },
         body: JSON.stringify({ commandId, requestId: commandId, clientId }),
       });
+      if (res.ok || res.status === 400 || res.status === 404) return "ok";
+      return "retry";
     } catch {
-      // Non-fatal reception ACK attempt
+      return "retry";
     }
   }
 
-  private async postBridgeResult(
+  private async sendResultHttp(
     requestId: string,
     clientId: string,
     bridgeToken: string,
     result: McpBridgeCommandResponse
-  ): Promise<void> {
-    if (!clientId || !bridgeToken) return;
+  ): Promise<"ok" | "drop" | "retry"> {
+    if (!clientId || !bridgeToken) return "drop";
     try {
-      await this.fetchImpl(resolveApiUrl("/api/mcp-bridge/result"), {
+      const res = await this.fetchImpl(resolveApiUrl("/api/mcp-bridge/result"), {
         method: "POST",
         credentials: "include",
         keepalive: true,
@@ -612,8 +708,33 @@ export class McpClientManager {
         },
         body: JSON.stringify({ requestId, commandId: requestId, clientId, ...result }),
       });
+      if (res.ok || res.status === 400 || res.status === 404) return "ok";
+      return "retry";
     } catch {
-      // Ignore network drop while submitting command result
+      return "retry";
+    }
+  }
+
+  private async postBridgeAck(
+    commandId: string,
+    clientId: string,
+    bridgeToken: string
+  ): Promise<void> {
+    const outcome = await this.sendAckHttp(commandId, clientId, bridgeToken);
+    if (outcome === "retry") {
+      this.queuePendingDelivery({ kind: "ack", commandId, queuedAt: Date.now() });
+    }
+  }
+
+  private async postBridgeResult(
+    requestId: string,
+    clientId: string,
+    bridgeToken: string,
+    result: McpBridgeCommandResponse
+  ): Promise<void> {
+    const outcome = await this.sendResultHttp(requestId, clientId, bridgeToken, result);
+    if (outcome === "retry") {
+      this.queuePendingDelivery({ kind: "result", commandId: requestId, result, queuedAt: Date.now() });
     }
   }
 
@@ -786,6 +907,7 @@ export class McpClientManager {
             lastError: null,
           });
           void this.pushWorldMeta();
+          void this.flushPendingDeliveries();
           finishResolve();
         };
 

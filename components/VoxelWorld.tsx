@@ -11,6 +11,7 @@ import { applyCharacterProceduralPose } from '../services/characterAnimator';
 import GeminiAutonomousAgent, { AutonomousAgentCombatState, HitEntityOptions } from './GeminiAutonomousAgent';
 import ChatGptPlayer2 from './ChatGptPlayer2';
 import { player2Service } from '../services/player2Service';
+import { resolveSafeSpawnNearPlayer1, type SafeSpawnResolution } from '../services/player2Physics';
 import { gameState } from '../store';
 import { createNoise2D, createNoise3D } from 'simplex-noise';
 import { isSoftwareWebGL } from '../utils/webglUtils';
@@ -1030,6 +1031,7 @@ export interface VoxelActionsBridge {
     before: { yawDeg: number; pitchDeg: number };
     after: { yawDeg: number; pitchDeg: number };
   };
+  p2ResolveSpawnPosition?: () => SafeSpawnResolution;
 }
 
 interface VoxelWorldProps {
@@ -14115,6 +14117,12 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
             before: res.before,
             after: res.after,
           };
+        },
+        p2ResolveSpawnPosition: (): SafeSpawnResolution => {
+          return resolveSafeSpawnNearPlayer1(playerPosRef.current, {
+            checkSolid,
+            isChunkLoaded: (cx, cz) => Boolean(chunksRef.current[`${cx},${cz}`]),
+          });
         },
         p2BreakBlockAt: (opts: { x: number; y: number; z: number }): McpActionResult => {
           const p2 = player2Service.getSnapshot();

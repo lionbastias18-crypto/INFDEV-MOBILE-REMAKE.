@@ -787,6 +787,7 @@ export interface Player2MemoryEntry {
 }
 
 export interface Player2PersistedSnapshot {
+  wasJoined?: boolean;
   behaviorMode: Player2BehaviorMode;
   appearance: Player2AppearanceConfig;
   position: Vector3D;

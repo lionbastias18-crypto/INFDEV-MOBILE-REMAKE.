@@ -73,9 +73,49 @@ export type McpGameCommandAction =
 
 export type BridgeClientVisibility = "active" | "background_suspended" | "multiwindow_blur";
 
+export type BridgeCommandState =
+  | "DISPATCHED"
+  | "RECEIVED"
+  | "EXECUTED"
+  | "FAILED"
+  | "UNKNOWN";
+
 export interface McpGameBridgeResult {
   ok: boolean;
   data?: any;
+  error?: string;
+  errorCode?: string;
+  commandId?: string;
+  commandStatus?: BridgeCommandState;
+  possiblyExecuted?: boolean;
+  shouldRetryAutomatically?: boolean;
+  ackLatencyMs?: number | null;
+  executionLatencyMs?: number | null;
+}
+
+export interface CommandLifecycleRecord {
+  commandId: string;
+  requestId: string;
+  clientId: string;
+  gameSessionId: string;
+  resumeToken: string;
+  deviceGrantId?: string;
+  action: McpGameCommandAction;
+  state: BridgeCommandState;
+  dispatchedAt: number;
+  receivedAt: number | null;
+  completedAt: number | null;
+  timedOutAt: number | null;
+  expiresAt: number;
+  ackLatencyMs: number | null;
+  executionLatencyMs: number | null;
+  totalLatencyMs: number | null;
+  duplicateAckCount: number;
+  duplicateResultCount: number;
+  lateAckAccepted: boolean;
+  lateResultAccepted: boolean;
+  executedWithoutAck: boolean;
+  resultOk: boolean | null;
   error?: string;
   errorCode?: string;
 }
@@ -106,9 +146,31 @@ export interface BridgeTelemetry {
   commandsSuccessful: number;
   commandsFailed: number;
   commandsTimedOut: number;
+  lateAcksAccepted: number;
+  lateResultsAccepted: number;
+  executedWithoutAck: number;
+  duplicateAcksIgnored: number;
+  duplicateResultsIgnored: number;
   averageLatencyMs: number;
+  averageAckLatencyMs: number;
   recentEvents: BridgeEventEntry[];
+  recentCommands: Array<{
+    commandId: string;
+    action: McpGameCommandAction;
+    state: BridgeCommandState;
+    dispatchedAt: number;
+    receivedAt: number | null;
+    completedAt: number | null;
+    ackLatencyMs: number | null;
+    executionLatencyMs: number | null;
+    totalLatencyMs: number | null;
+    lateAckAccepted: boolean;
+    lateResultAccepted: boolean;
+    executedWithoutAck: boolean;
+    errorCode?: string;
+  }>;
   pendingCommandsCount: number;
+  trackedCommandRecordsCount: number;
   world: BridgeWorldMetadata | null;
 }
 
@@ -152,13 +214,14 @@ interface PendingCommand {
 const SSE_TICKET_TTL_MS = 30_000;
 const MAX_PENDING_TICKETS = 32;
 const MAX_BRIDGE_EVENTS = 40;
-const MAX_COMPLETED_COMMAND_CACHE = 250;
+const MAX_COMMAND_RECORDS = 400;
+const COMMAND_RECORD_RETENTION_MS = 10 * 60_000;
 
 let activeClient: ActiveGameClient | null = null;
 const pendingCommands = new Map<string, PendingCommand>();
 const pendingSseTickets = new Map<string, PendingSseTicket>();
 const recentBridgeEvents: BridgeEventEntry[] = [];
-const completedCommandResults = new Map<string, { at: number; ok: boolean }>();
+const commandRecords = new Map<string, CommandLifecycleRecord>();
 const bridgeStartTime = Date.now();
 
 let totalCommandsDispatched = 0;
@@ -166,17 +229,52 @@ let totalCommandsAcked = 0;
 let totalCommandsSuccessful = 0;
 let totalCommandsFailed = 0;
 let totalCommandsTimedOut = 0;
+let totalLateAcksAccepted = 0;
+let totalLateResultsAccepted = 0;
+let totalExecutedWithoutAck = 0;
+let totalDuplicateAcksIgnored = 0;
+let totalDuplicateResultsIgnored = 0;
 let totalLatencySumMs = 0;
+let totalAckLatencySumMs = 0;
 let lastCommandAt: number | null = null;
 let lastSuccessfulCommandAt: number | null = null;
 
-function rememberCompletedCommand(commandId: string, ok: boolean): void {
-  completedCommandResults.set(commandId, { at: Date.now(), ok });
-  while (completedCommandResults.size > MAX_COMPLETED_COMMAND_CACHE) {
-    const oldest = completedCommandResults.keys().next().value;
-    if (!oldest) break;
-    completedCommandResults.delete(oldest);
+function pruneCommandRecords(now = Date.now()): void {
+  for (const [id, rec] of commandRecords.entries()) {
+    if (rec.expiresAt <= now && !pendingCommands.has(id)) {
+      commandRecords.delete(id);
+    }
   }
+  while (commandRecords.size > MAX_COMMAND_RECORDS) {
+    const oldest = commandRecords.keys().next().value;
+    if (!oldest) break;
+    commandRecords.delete(oldest);
+  }
+}
+
+export function getBridgeCommandStatus(commandId: string): CommandLifecycleRecord | null {
+  pruneCommandRecords();
+  const rec = commandRecords.get(String(commandId || "").trim());
+  return rec ? { ...rec } : null;
+}
+
+function isCallerAuthorizedForRecord(
+  record: CommandLifecycleRecord,
+  clientId: string,
+  active: ActiveGameClient
+): boolean {
+  if (record.clientId === clientId && clientId === active.clientId) return true;
+  if (clientId !== active.clientId) return false;
+  if (record.resumeToken && active.resumeToken && timingSafeEqualStrings(record.resumeToken, active.resumeToken)) {
+    return true;
+  }
+  if (record.deviceGrantId && active.deviceGrantId && timingSafeEqualStrings(record.deviceGrantId, active.deviceGrantId)) {
+    return true;
+  }
+  if (record.gameSessionId && active.gameSessionId && record.gameSessionId === active.gameSessionId) {
+    return true;
+  }
+  return false;
 }
 
 export function recordBridgeEvent(type: string, detail: string): void {
@@ -213,7 +311,7 @@ export function resetGameBridgeStateForTests(options: { keepStats?: boolean } = 
     pending.resolve({ ok: false, errorCode: "BRIDGE_RESET", error: "Bridge reset for tests" });
   }
   pendingSseTickets.clear();
-  completedCommandResults.clear();
+  commandRecords.clear();
   mcpSessionMemory.reset();
   if (!options.keepStats) {
     recentBridgeEvents.length = 0;
@@ -222,7 +320,13 @@ export function resetGameBridgeStateForTests(options: { keepStats?: boolean } = 
     totalCommandsSuccessful = 0;
     totalCommandsFailed = 0;
     totalCommandsTimedOut = 0;
+    totalLateAcksAccepted = 0;
+    totalLateResultsAccepted = 0;
+    totalExecutedWithoutAck = 0;
+    totalDuplicateAcksIgnored = 0;
+    totalDuplicateResultsIgnored = 0;
     totalLatencySumMs = 0;
+    totalAckLatencySumMs = 0;
     lastCommandAt = null;
     lastSuccessfulCommandAt = null;
   }
@@ -234,11 +338,31 @@ export function getBridgeTelemetry(): BridgeTelemetry & {
   worldId: string | null;
   protocol: string;
 } {
+  pruneCommandRecords();
   const connected = hasActiveBridgeClient();
   const uptimeSec = Math.floor((Date.now() - bridgeStartTime) / 1000);
   const totalCompleted = totalCommandsSuccessful + totalCommandsFailed;
   const averageLatencyMs = totalCompleted > 0 ? Math.round(totalLatencySumMs / totalCompleted) : 0;
+  const averageAckLatencyMs = totalCommandsAcked > 0 ? Math.round(totalAckLatencySumMs / totalCommandsAcked) : 0;
   const world = connected && activeClient ? activeClient.worldMeta : null;
+  const recentCommands = Array.from(commandRecords.values())
+    .slice(-20)
+    .reverse()
+    .map((r) => ({
+      commandId: r.commandId,
+      action: r.action,
+      state: r.state,
+      dispatchedAt: r.dispatchedAt,
+      receivedAt: r.receivedAt,
+      completedAt: r.completedAt,
+      ackLatencyMs: r.ackLatencyMs,
+      executionLatencyMs: r.executionLatencyMs,
+      totalLatencyMs: r.totalLatencyMs,
+      lateAckAccepted: r.lateAckAccepted,
+      lateResultAccepted: r.lateResultAccepted,
+      executedWithoutAck: r.executedWithoutAck,
+      ...(r.errorCode ? { errorCode: r.errorCode } : {}),
+    }));
 
   return {
     uptimeSec,
@@ -253,9 +377,17 @@ export function getBridgeTelemetry(): BridgeTelemetry & {
     commandsSuccessful: totalCommandsSuccessful,
     commandsFailed: totalCommandsFailed,
     commandsTimedOut: totalCommandsTimedOut,
+    lateAcksAccepted: totalLateAcksAccepted,
+    lateResultsAccepted: totalLateResultsAccepted,
+    executedWithoutAck: totalExecutedWithoutAck,
+    duplicateAcksIgnored: totalDuplicateAcksIgnored,
+    duplicateResultsIgnored: totalDuplicateResultsIgnored,
     averageLatencyMs,
+    averageAckLatencyMs,
     recentEvents: recentBridgeEvents.slice(0, 25),
+    recentCommands,
     pendingCommandsCount: pendingCommands.size,
+    trackedCommandRecordsCount: commandRecords.size,
     world,
     worldId: world?.worldId || null,
     protocol: "mcp/2025-06-18",
@@ -338,12 +470,29 @@ export function getBridgeStatus(): {
 }
 
 function rejectPendingForClient(clientId: string, reason: string, errorCode = "CLIENT_DISCONNECTED") {
+  const now = Date.now();
   for (const [reqId, pending] of pendingCommands.entries()) {
     if (pending.clientId === clientId) {
       clearTimeout(pending.timeoutId);
       if (pending.bgFastFailTimer) clearTimeout(pending.bgFastFailTimer);
       pendingCommands.delete(reqId);
-      pending.resolve({ ok: false, errorCode, error: reason });
+      const rec = commandRecords.get(pending.commandId);
+      if (rec && rec.state !== "EXECUTED" && rec.state !== "FAILED") {
+        rec.state = "UNKNOWN";
+        rec.timedOutAt = rec.timedOutAt ?? now;
+        rec.errorCode = errorCode;
+        rec.error = reason;
+      }
+      pending.resolve({
+        ok: false,
+        commandId: pending.commandId,
+        commandStatus: "UNKNOWN",
+        possiblyExecuted: true,
+        shouldRetryAutomatically: false,
+        ackLatencyMs: rec?.ackLatencyMs ?? null,
+        errorCode,
+        error: `${reason} (commandId=${pending.commandId}, estado=UNKNOWN; puede haberse ejecutado antes de la desconexión)`,
+      });
     }
   }
 }
@@ -657,7 +806,14 @@ export function submitGameBridgeAck(
   commandOrRequestId: string,
   clientId: string,
   bridgeToken: string
-): { accepted: boolean; duplicate?: boolean; reason?: "unauthorized" | "not_found" } {
+): {
+  accepted: boolean;
+  duplicate?: boolean;
+  late?: boolean;
+  commandStatus?: BridgeCommandState;
+  ackLatencyMs?: number | null;
+  reason?: "unauthorized" | "not_found";
+} {
   if (!activeClient || activeClient.clientId !== clientId) {
     return { accepted: false, reason: "unauthorized" };
   }
@@ -665,33 +821,69 @@ export function submitGameBridgeAck(
     return { accepted: false, reason: "unauthorized" };
   }
 
+  pruneCommandRecords();
+  const record = commandRecords.get(commandOrRequestId);
   const pending = pendingCommands.get(commandOrRequestId);
-  if (!pending) {
-    if (completedCommandResults.has(commandOrRequestId)) {
-      return { accepted: true, duplicate: true };
-    }
+
+  if (!record) {
     return { accepted: false, reason: "not_found" };
   }
-  if (pending.clientId !== clientId) return { accepted: false, reason: "unauthorized" };
-
-  if (pending.ackedAt !== null) {
-    return { accepted: true, duplicate: true };
+  if (!isCallerAuthorizedForRecord(record, clientId, activeClient)) {
+    return { accepted: false, reason: "unauthorized" };
   }
 
   const now = Date.now();
-  pending.ackedAt = now;
+  if (record.receivedAt !== null) {
+    record.duplicateAckCount += 1;
+    totalDuplicateAcksIgnored += 1;
+    return {
+      accepted: true,
+      duplicate: true,
+      late: false,
+      commandStatus: record.state,
+      ackLatencyMs: record.ackLatencyMs,
+    };
+  }
+
+  const isLate = record.state === "UNKNOWN" || Boolean(record.timedOutAt) || !pending;
+  record.receivedAt = now;
+  record.ackLatencyMs = Math.max(0, now - record.dispatchedAt);
+  totalAckLatencySumMs += record.ackLatencyMs;
+  totalCommandsAcked++;
   activeClient.lastAckAt = now;
+
   if (activeClient.clientVisibility === "background_suspended") {
     activeClient.clientVisibility = "active";
     activeClient.worldMeta.clientVisibility = "active";
   }
-  if (pending.bgFastFailTimer) {
-    clearTimeout(pending.bgFastFailTimer);
-    pending.bgFastFailTimer = null;
+
+  if (pending) {
+    pending.ackedAt = now;
+    if (pending.bgFastFailTimer) {
+      clearTimeout(pending.bgFastFailTimer);
+      pending.bgFastFailTimer = null;
+    }
   }
-  totalCommandsAcked++;
-  recordBridgeEvent("cmd_ack", `${pending.action} (${now - pending.dispatchedAt}ms)`);
-  return { accepted: true };
+
+  if (record.state === "DISPATCHED" || record.state === "UNKNOWN") {
+    record.state = "RECEIVED";
+  }
+
+  if (isLate) {
+    record.lateAckAccepted = true;
+    totalLateAcksAccepted++;
+    recordBridgeEvent("cmd_late_ack", `${record.action} (${record.ackLatencyMs}ms, late)`);
+  } else {
+    recordBridgeEvent("cmd_ack", `${record.action} (${record.ackLatencyMs}ms)`);
+  }
+
+  return {
+    accepted: true,
+    duplicate: false,
+    late: isLate,
+    commandStatus: record.state,
+    ackLatencyMs: record.ackLatencyMs,
+  };
 }
 
 export function submitGameBridgeResult(
@@ -699,7 +891,14 @@ export function submitGameBridgeResult(
   clientId: string,
   bridgeToken: string,
   result: McpGameBridgeResult
-): { accepted: boolean; duplicate?: boolean; reason?: "unauthorized" | "not_found" } {
+): {
+  accepted: boolean;
+  duplicate?: boolean;
+  late?: boolean;
+  executedWithoutAck?: boolean;
+  commandStatus?: BridgeCommandState;
+  reason?: "unauthorized" | "not_found";
+} {
   if (!activeClient || activeClient.clientId !== clientId) {
     return { accepted: false, reason: "unauthorized" };
   }
@@ -707,33 +906,92 @@ export function submitGameBridgeResult(
     return { accepted: false, reason: "unauthorized" };
   }
 
+  pruneCommandRecords();
+  const record = commandRecords.get(requestId);
   const pending = pendingCommands.get(requestId);
-  if (!pending) {
-    if (completedCommandResults.has(requestId)) {
-      return { accepted: true, duplicate: true };
-    }
+
+  if (!record) {
     return { accepted: false, reason: "not_found" };
   }
-  if (pending.clientId !== clientId) return { accepted: false, reason: "unauthorized" };
+  if (!isCallerAuthorizedForRecord(record, clientId, activeClient)) {
+    return { accepted: false, reason: "unauthorized" };
+  }
 
-  clearTimeout(pending.timeoutId);
-  if (pending.bgFastFailTimer) clearTimeout(pending.bgFastFailTimer);
-  pendingCommands.delete(requestId);
-  rememberCompletedCommand(requestId, Boolean(result.ok));
+  if (record.state === "EXECUTED" || record.state === "FAILED") {
+    record.duplicateResultCount += 1;
+    totalDuplicateResultsIgnored += 1;
+    return {
+      accepted: true,
+      duplicate: true,
+      late: false,
+      commandStatus: record.state,
+    };
+  }
 
-  const latency = Date.now() - (pending.dispatchedAt || Date.now());
-  totalLatencySumMs += latency;
+  const now = Date.now();
+  const isLate = record.state === "UNKNOWN" || Boolean(record.timedOutAt) || !pending;
+  const executedWithoutAck = record.receivedAt === null;
+
+  if (pending) {
+    clearTimeout(pending.timeoutId);
+    if (pending.bgFastFailTimer) clearTimeout(pending.bgFastFailTimer);
+    pendingCommands.delete(requestId);
+  }
+
+  record.completedAt = now;
+  record.totalLatencyMs = Math.max(0, now - record.dispatchedAt);
+  record.executionLatencyMs = record.receivedAt !== null ? Math.max(0, now - record.receivedAt) : null;
+  record.resultOk = Boolean(result.ok);
+  record.error = result.error;
+  record.errorCode = result.errorCode;
+  record.state = result.ok ? "EXECUTED" : "FAILED";
+  record.expiresAt = now + COMMAND_RECORD_RETENTION_MS;
+
+  if (isLate) {
+    record.lateResultAccepted = true;
+    totalLateResultsAccepted++;
+  }
+  if (executedWithoutAck) {
+    record.executedWithoutAck = true;
+    totalExecutedWithoutAck++;
+  }
+
+  totalLatencySumMs += record.totalLatencyMs;
   if (result.ok) {
     totalCommandsSuccessful++;
-    lastSuccessfulCommandAt = Date.now();
-    recordBridgeEvent("cmd_ok", `${pending.action} (${latency}ms)`);
+    lastSuccessfulCommandAt = now;
+    recordBridgeEvent(
+      isLate ? "cmd_late_ok" : "cmd_ok",
+      `${record.action} (${record.totalLatencyMs}ms${executedWithoutAck ? ", no_ack" : ""})`
+    );
   } else {
     totalCommandsFailed++;
-    recordBridgeEvent("cmd_err", `${pending.action}: ${result.error || "failed"}`);
+    recordBridgeEvent(
+      isLate ? "cmd_late_err" : "cmd_err",
+      `${record.action}: ${result.error || "failed"}`
+    );
   }
-  recordMemoryFromBridgeResult(pending.action, result);
-  pending.resolve(result);
-  return { accepted: true };
+
+  const enrichedResult: McpGameBridgeResult = {
+    ...result,
+    commandId: record.commandId,
+    commandStatus: record.state,
+    ackLatencyMs: record.ackLatencyMs,
+    executionLatencyMs: record.executionLatencyMs,
+  };
+
+  recordMemoryFromBridgeResult(record.action, enrichedResult);
+  if (pending) {
+    pending.resolve(enrichedResult);
+  }
+
+  return {
+    accepted: true,
+    duplicate: false,
+    late: isLate,
+    executedWithoutAck,
+    commandStatus: record.state,
+  };
 }
 
 export function dispatchGameCommand(
@@ -749,13 +1007,41 @@ export function dispatchGameCommand(
     });
   }
 
+  pruneCommandRecords();
   const client = activeClient;
+  const now = Date.now();
   const requestId = crypto.randomUUID();
   const commandId = requestId;
   const safeTimeout = Math.max(1000, Math.min(25000, timeoutMs));
-  lastCommandAt = Date.now();
+  lastCommandAt = now;
   totalCommandsDispatched++;
   recordBridgeEvent("cmd_dispatch", action);
+
+  const lifecycleRecord: CommandLifecycleRecord = {
+    commandId,
+    requestId,
+    clientId: client.clientId,
+    gameSessionId: client.gameSessionId,
+    resumeToken: client.resumeToken,
+    ...(client.deviceGrantId ? { deviceGrantId: client.deviceGrantId } : {}),
+    action,
+    state: "DISPATCHED",
+    dispatchedAt: now,
+    receivedAt: null,
+    completedAt: null,
+    timedOutAt: null,
+    expiresAt: now + COMMAND_RECORD_RETENTION_MS,
+    ackLatencyMs: null,
+    executionLatencyMs: null,
+    totalLatencyMs: null,
+    duplicateAckCount: 0,
+    duplicateResultCount: 0,
+    lateAckAccepted: false,
+    lateResultAccepted: false,
+    executedWithoutAck: false,
+    resultOk: null,
+  };
+  commandRecords.set(commandId, lifecycleRecord);
 
   return new Promise((resolve) => {
     const timeoutId = setTimeout(() => {
@@ -764,16 +1050,33 @@ export function dispatchGameCommand(
       if (current.bgFastFailTimer) clearTimeout(current.bgFastFailTimer);
       pendingCommands.delete(requestId);
       totalCommandsTimedOut++;
-      const acked = current.ackedAt !== null;
+
+      const rec = commandRecords.get(requestId);
+      const tNow = Date.now();
+      const acked = current.ackedAt !== null || rec?.receivedAt !== null;
       const errorCode = acked ? "EXECUTION_TIMEOUT" : "ACK_TIMEOUT";
-      recordBridgeEvent("cmd_timeout", `${action} (${safeTimeout}ms, ${errorCode})`);
+      if (rec && rec.state !== "EXECUTED" && rec.state !== "FAILED") {
+        rec.state = "UNKNOWN";
+        rec.timedOutAt = tNow;
+        rec.errorCode = errorCode;
+        rec.expiresAt = tNow + COMMAND_RECORD_RETENTION_MS;
+      }
+
+      recordBridgeEvent("cmd_timeout_unknown", `${action} (${safeTimeout}ms, ${errorCode} -> UNKNOWN)`);
       const timeoutRes: McpGameBridgeResult = {
         ok: false,
+        commandId,
+        commandStatus: "UNKNOWN",
+        possiblyExecuted: true,
+        shouldRetryAutomatically: false,
+        ackLatencyMs: rec?.ackLatencyMs ?? null,
+        executionLatencyMs: null,
         errorCode,
         error: acked
-          ? `Timed out waiting for game engine result for "${action}" after acknowledgment (${safeTimeout}ms)`
-          : `Timed out waiting for INFDEV client acknowledgment for "${action}" (${safeTimeout}ms) — app may be paused in background`,
+          ? `Estado UNKNOWN: el cliente recibió "${action}" (${commandId}), pero venció la confirmación de ejecución (${safeTimeout}ms). La acción pudo haberse ejecutado; resultado pendiente de confirmación. NO repitas automáticamente movimientos, saltos ni acciones.`
+          : `Estado UNKNOWN: no llegó ACK ni resultado a tiempo para "${action}" (${commandId}, ${safeTimeout}ms). No implica que fallara: la acción pudo haberse ejecutado y la confirmación sigue pendiente. NO repitas automáticamente movimientos, saltos ni acciones.`,
       };
+      if (rec) rec.error = timeoutRes.error;
       mcpSessionMemory.recordAction(action, false, timeoutRes.error!);
       resolve(timeoutRes);
     }, safeTimeout);
@@ -786,12 +1089,29 @@ export function dispatchGameCommand(
         clearTimeout(current.timeoutId);
         pendingCommands.delete(requestId);
         totalCommandsTimedOut++;
-        recordBridgeEvent("cmd_bg_suspended", `${action} (fast-fail 1200ms)`);
+
+        const rec = commandRecords.get(requestId);
+        const tNow = Date.now();
+        if (rec && rec.state !== "EXECUTED" && rec.state !== "FAILED") {
+          rec.state = "UNKNOWN";
+          rec.timedOutAt = tNow;
+          rec.errorCode = "CLIENT_BACKGROUND_SUSPENDED";
+          rec.expiresAt = tNow + COMMAND_RECORD_RETENTION_MS;
+        }
+
+        recordBridgeEvent("cmd_bg_suspended", `${action} (fast-fail 1200ms -> UNKNOWN)`);
         const bgRes: McpGameBridgeResult = {
           ok: false,
+          commandId,
+          commandStatus: "UNKNOWN",
+          possiblyExecuted: true,
+          shouldRetryAutomatically: false,
+          ackLatencyMs: rec?.ackLatencyMs ?? null,
+          executionLatencyMs: null,
           errorCode: "CLIENT_BACKGROUND_SUSPENDED",
-          error: `INFDEV está suspendido en segundo plano por Android mientras cambias a otra app (comando "${action}"). Vuelve a abrir INFDEV o usa pantalla dividida.`,
+          error: `Estado UNKNOWN: INFDEV estaba suspendido en segundo plano por Android al enviar "${action}" (${commandId}). La acción podría procesarse al reanudar la app; resultado pendiente de confirmación.`,
         };
+        if (rec) rec.error = bgRes.error;
         mcpSessionMemory.recordAction(action, false, bgRes.error!);
         resolve(bgRes);
       }, 1200);
@@ -805,7 +1125,7 @@ export function dispatchGameCommand(
       resolve,
       timeoutId,
       bgFastFailTimer,
-      dispatchedAt: Date.now(),
+      dispatchedAt: now,
       ackedAt: null,
     });
 
@@ -817,11 +1137,20 @@ export function dispatchGameCommand(
       if (bgFastFailTimer) clearTimeout(bgFastFailTimer);
       pendingCommands.delete(requestId);
       totalCommandsFailed++;
-      recordBridgeEvent("cmd_send_fail", `${action}: ${err instanceof Error ? err.message : "send failed"}`);
+      const errMsg = err instanceof Error ? err.message : "Failed to send command to game client";
+      lifecycleRecord.state = "FAILED";
+      lifecycleRecord.completedAt = Date.now();
+      lifecycleRecord.errorCode = "SSE_WRITE_FAILED";
+      lifecycleRecord.error = errMsg;
+      recordBridgeEvent("cmd_send_fail", `${action}: ${errMsg}`);
       resolve({
         ok: false,
+        commandId,
+        commandStatus: "FAILED",
+        possiblyExecuted: false,
+        shouldRetryAutomatically: false,
         errorCode: "SSE_WRITE_FAILED",
-        error: err instanceof Error ? err.message : "Failed to send command to game client",
+        error: errMsg,
       });
     }
   });

@@ -6,6 +6,7 @@ import { CHUNK_SIZE, WORLD_HEIGHT } from '../constants';
 import { BlockType, EntityData, Vector3D } from '../types';
 import { CharacterModel, resolveCharacterSkin } from './CharacterModel';
 import { player2Service, Player2RuntimeSnapshot } from '../services/player2Service';
+import { stepPlayer2Physics } from '../services/player2Physics';
 import { playStepSound } from '../services/audioService';
 
 export interface ChatGptPlayer2Props {
@@ -15,15 +16,6 @@ export interface ChatGptPlayer2Props {
   entitiesRef?: React.MutableRefObject<Record<string, EntityData[]>>;
   lang: 'es' | 'en';
 }
-
-const P2_AABB_POOL = Array.from({ length: 64 }, () => ({
-  minX: 0,
-  minY: 0,
-  minZ: 0,
-  maxX: 0,
-  maxY: 0,
-  maxZ: 0,
-}));
 
 const BASE_WALK_SPEED = 4.6;
 const BASE_SPRINT_SPEED = 6.2;
@@ -36,6 +28,12 @@ export const ChatGptPlayer2: React.FC<ChatGptPlayer2Props> = ({
 }) => {
   const [snap, setSnap] = useState<Player2RuntimeSnapshot>(() => player2Service.getSnapshot());
   useEffect(() => player2Service.subscribe(setSnap), []);
+  useEffect(() => {
+    player2Service.markRenderMounted(true);
+    return () => {
+      player2Service.markRenderMounted(false);
+    };
+  }, []);
 
   const groupRef = useRef<THREE.Group>(null);
   const headGroupRef = useRef<THREE.Group>(null);
@@ -67,26 +65,32 @@ export const ChatGptPlayer2: React.FC<ChatGptPlayer2Props> = ({
   const patrolTargetRef = useRef<{ x: number; z: number; untilMs: number } | null>(null);
   const lastUiEmitMsRef = useRef(0);
   const lastEatCheckMsRef = useRef(0);
-  const prevVelYRef = useRef(0);
-  const wasGroundedRef = useRef(true);
   const wasJoinedRef = useRef(snap.joined);
+  const initialSeqs = player2Service.getSyncSeqs();
+  const lastTeleportSeqRef = useRef(initialSeqs.teleportSeq);
+  const lastLookSeqRef = useRef(initialSeqs.lookSeq);
+  const lastJumpSeqRef = useRef(initialSeqs.jumpSeq);
 
-  // Sync local physics refs whenever Player 2 joins or teleports externally
+  // Sync local physics refs ONLY when Player 2 joins or teleports externally
   useEffect(() => {
     const cur = player2Service.getSnapshot();
+    const seqs = player2Service.getSyncSeqs();
     const justJoined = cur.joined && !wasJoinedRef.current;
     wasJoinedRef.current = cur.joined;
     const dx = cur.position.x - posRef.current.x;
     const dy = cur.position.y - posRef.current.y;
     const dz = cur.position.z - posRef.current.z;
-    if (justJoined || Math.hypot(dx, dy, dz) > 1.8) {
+    if (justJoined || seqs.teleportSeq !== lastTeleportSeqRef.current || Math.hypot(dx, dy, dz) > 2.5) {
+      lastTeleportSeqRef.current = seqs.teleportSeq;
       posRef.current = { ...cur.position };
       velYRef.current = 0;
+      isGroundedRef.current = cur.isGrounded;
       patrolTargetRef.current = null;
+      yawRadRef.current = (cur.rotation.yawDeg * Math.PI) / 180;
+      pitchRadRef.current = (cur.rotation.pitchDeg * Math.PI) / 180;
+      lastLookSeqRef.current = seqs.lookSeq;
     }
-    yawRadRef.current = (cur.rotation.yawDeg * Math.PI) / 180;
-    pitchRadRef.current = (cur.rotation.pitchDeg * Math.PI) / 180;
-  }, [snap.joined, snap.worldId, snap.joinedAt, snap.rotation.yawDeg, snap.rotation.pitchDeg]);
+  }, [snap.joined, snap.worldId, snap.joinedAt]);
 
   const getBlockAt = (x: number, y: number, z: number): BlockType => {
     const wx = Math.round(x);
@@ -117,11 +121,26 @@ export const ChatGptPlayer2: React.FC<ChatGptPlayer2Props> = ({
       swingProgressRef.current = 1.0;
     }
 
-    // Sync yaw/pitch if turn command arrived via applyLookDelta
-    const targetSnapYawRad = (liveSnap.rotation.yawDeg * Math.PI) / 180;
-    const targetSnapPitchRad = (liveSnap.rotation.pitchDeg * Math.PI) / 180;
-    yawRadRef.current = targetSnapYawRad;
-    pitchRadRef.current = targetSnapPitchRad;
+    // Apply external teleport, look delta, or jump triggers using monotonic sequence IDs (no per-frame quantized yaw overwrite)
+    const seqs = player2Service.getSyncSeqs();
+    if (seqs.teleportSeq !== lastTeleportSeqRef.current) {
+      lastTeleportSeqRef.current = seqs.teleportSeq;
+      pos.x = liveSnap.position.x;
+      pos.y = liveSnap.position.y;
+      pos.z = liveSnap.position.z;
+      velYRef.current = 0;
+      patrolTargetRef.current = null;
+    }
+    if (seqs.lookSeq !== lastLookSeqRef.current) {
+      lastLookSeqRef.current = seqs.lookSeq;
+      yawRadRef.current = (liveSnap.rotation.yawDeg * Math.PI) / 180;
+      pitchRadRef.current = (liveSnap.rotation.pitchDeg * Math.PI) / 180;
+    }
+    let jumpRequested = false;
+    if (seqs.jumpSeq !== lastJumpSeqRef.current) {
+      lastJumpSeqRef.current = seqs.jumpSeq;
+      jumpRequested = true;
+    }
 
     // Respawn near Player 1 if Player 2 died
     if (!liveSnap.isAlive) {
@@ -131,6 +150,7 @@ export const ChatGptPlayer2: React.FC<ChatGptPlayer2Props> = ({
       pos.y = respawned.y;
       pos.z = respawned.z;
       velYRef.current = 0;
+      player2Service.markRenderTick();
       return;
     }
 
@@ -165,14 +185,8 @@ export const ChatGptPlayer2: React.FC<ChatGptPlayer2Props> = ({
         if (activeOrder.mode === 'direction') {
           const dist = Math.max(0.5, Number(activeOrder.distanceBlocks ?? 2.5));
           orderDeadlineMsRef.current = nowMs + Math.min(12000, Math.max(900, (dist / (BASE_WALK_SPEED * sp)) * 1000 + 450));
-          if (activeOrder.jump && (isGroundedRef.current || isInWater)) {
-            velYRef.current = 8.0;
-          }
         } else {
           orderDeadlineMsRef.current = nowMs + 16000;
-          if (activeOrder.jump && (isGroundedRef.current || isInWater)) {
-            velYRef.current = 8.0;
-          }
         }
       }
     }
@@ -336,113 +350,43 @@ export const ChatGptPlayer2: React.FC<ChatGptPlayer2Props> = ({
       yawRadRef.current += diff * Math.min(1, minDelta * 9);
     }
 
-    if (isInWater) {
-      vx *= 0.78;
-      vz *= 0.78;
-      const targetVy = waistBlk === BlockType.WATER ? 3.2 : 0.4;
-      velYRef.current += (targetVy - velYRef.current) * Math.min(1, minDelta * 6);
-    } else {
-      velYRef.current -= 24.0 * minDelta;
-      if (velYRef.current < -32) velYRef.current = -32;
-    }
-
-    const dx = vx * minDelta;
-    const dz = vz * minDelta;
-    const dy = velYRef.current * minDelta;
-
-    const r = 0.28;
-    const hBottom = 1.5;
-    const hTop = 0.28;
-    const eps = 0.001;
-
-    const minBx = Math.floor(Math.min(pos.x, pos.x + dx) - r - 1);
-    const maxBx = Math.floor(Math.max(pos.x, pos.x + dx) + r + 1);
-    const minBy = Math.floor(Math.min(pos.y, pos.y + dy) - hBottom - 1);
-    const maxBy = Math.floor(Math.max(pos.y, pos.y + dy) + hTop + 2);
-    const minBz = Math.floor(Math.min(pos.z, pos.z + dz) - r - 1);
-    const maxBz = Math.floor(Math.max(pos.z, pos.z + dz) + r + 1);
-
-    let boxCount = 0;
-    for (let bx = minBx; bx <= maxBx; bx++) {
-      for (let by = minBy; by <= maxBy; by++) {
-        for (let bz = minBz; bz <= maxBz; bz++) {
-          if (checkSolid(bx, by, bz) && boxCount < P2_AABB_POOL.length) {
-            const box = P2_AABB_POOL[boxCount++];
-            box.minX = bx - 0.5;
-            box.minY = by - 0.5;
-            box.minZ = bz - 0.5;
-            box.maxX = bx + 0.5;
-            box.maxY = by + 0.5;
-            box.maxZ = bz + 0.5;
-          }
-        }
-      }
-    }
-
-    let nx = pos.x;
-    let ny = pos.y + dy;
-    let nz = pos.z;
-
-    wasGroundedRef.current = isGroundedRef.current;
-    prevVelYRef.current = velYRef.current;
-    isGroundedRef.current = false;
-
-    for (let i = 0; i < boxCount; i++) {
-      const b = P2_AABB_POOL[i];
-      if (nx + r > b.minX && nx - r < b.maxX && nz + r > b.minZ && nz - r < b.maxZ) {
-        if (ny - hBottom < b.maxY && ny + hTop > b.minY) {
-          if (dy <= 0 && pos.y - hBottom >= b.maxY - 0.25) {
-            ny = b.maxY + hBottom + eps;
-            velYRef.current = 0;
-            isGroundedRef.current = true;
-          } else if (dy > 0 && pos.y + hTop <= b.minY + 0.25) {
-            ny = b.minY - hTop - eps;
-            velYRef.current = 0;
-          }
-        }
-      }
-    }
-
-    if (!wasGroundedRef.current && isGroundedRef.current && !isInWater && prevVelYRef.current < -14.5) {
-      const fallDmg = Math.max(1, Math.floor((-prevVelYRef.current - 13.5) * 1.1));
-      player2Service.applyDamage(fallDmg, 'fall');
-    }
-
-    let hitWall = false;
-    nx += dx;
-    for (let i = 0; i < boxCount; i++) {
-      const b = P2_AABB_POOL[i];
-      if (nx + r > b.minX && nx - r < b.maxX && ny - hBottom + 0.05 < b.maxY && ny + hTop - 0.05 > b.minY && nz + r > b.minZ && nz - r < b.maxZ) {
-        hitWall = true;
-        if (dx > 0) nx = b.minX - r - eps;
-        else if (dx < 0) nx = b.maxX + r + eps;
-      }
-    }
-
-    nz += dz;
-    for (let i = 0; i < boxCount; i++) {
-      const b = P2_AABB_POOL[i];
-      if (nx + r > b.minX && nx - r < b.maxX && ny - hBottom + 0.05 < b.maxY && ny + hTop - 0.05 > b.minY && nz + r > b.minZ && nz - r < b.maxZ) {
-        hitWall = true;
-        if (dz > 0) nz = b.minZ - r - eps;
-        else if (dz < 0) nz = b.maxZ + r + eps;
-      }
-    }
-
-    if (hitWall && isMoving && (isGroundedRef.current || isInWater)) {
-      velYRef.current = 7.7;
-      stuckTimerRef.current += minDelta;
-    } else if (isMoving && Math.hypot(nx - pos.x, nz - pos.z) < 0.005 * minDelta * 60) {
-      stuckTimerRef.current += minDelta;
-    } else {
-      stuckTimerRef.current = 0;
-    }
-
     if (stuckTimerRef.current > 2.4 && liveSnap.behaviorMode === 'autonomous') {
       stuckTimerRef.current = 0;
       patrolTargetRef.current = null;
-      if (isGroundedRef.current) velYRef.current = 8.0;
+      jumpRequested = true;
     }
+
+    const phys = stepPlayer2Physics({
+      position: pos,
+      velY: velYRef.current,
+      isGrounded: isGroundedRef.current,
+      isMoving,
+      vx,
+      vz,
+      delta: minDelta,
+      isInWater,
+      waistInWater: waistBlk === BlockType.WATER,
+      jumpRequested,
+      checkSolid,
+    });
+
+    if (phys.fallDamage > 0) {
+      player2Service.applyDamage(phys.fallDamage, 'fall');
+    }
+
+    if (phys.hitWall && isMoving) {
+      stuckTimerRef.current += minDelta;
+    } else if (isMoving && Math.hypot(phys.position.x - pos.x, phys.position.z - pos.z) < 0.005 * minDelta * 60) {
+      stuckTimerRef.current += minDelta;
+    } else {
+      stuckTimerRef.current = 0;
+    }
+
+    const nx = phys.position.x;
+    const ny = phys.position.y;
+    const nz = phys.position.z;
+    velYRef.current = phys.velY;
+    isGroundedRef.current = phys.isGrounded;
 
     pos.x = nx;
     pos.y = ny;
@@ -523,6 +467,7 @@ export const ChatGptPlayer2: React.FC<ChatGptPlayer2Props> = ({
       isMoving,
       emitReact: shouldEmitReact,
     });
+    player2Service.markRenderTick();
   });
 
   if (!snap.joined) return null;

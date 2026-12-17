@@ -17,6 +17,7 @@ import {
   consumeBridgeSseTicket,
   createBridgePairingSession,
   dispatchGameCommand,
+  getBridgeCommandStatus,
   getBridgeTelemetry,
   registerGameBridgeClient,
   resetGameBridgeStateForTests,
@@ -26,6 +27,7 @@ import {
   updateBridgeWorldMeta,
 } from "../services/mcpBridge";
 import { McpClientManager, type EventSourceLike } from "../services/mcpClientManager";
+import { resolveSafeSpawnNearPlayer1, stepPlayer2Physics } from "../services/player2Physics";
 import { player2Service } from "../services/player2Service";
 import {
   applyBridgeCorsHeaders,
@@ -415,7 +417,13 @@ function buildFullBridgeApp() {
     if (!outcome.accepted) {
       return res.status(outcome.reason === "unauthorized" ? 401 : 404).json({ accepted: false });
     }
-    return res.status(200).json({ accepted: true, duplicate: Boolean(outcome.duplicate) });
+    return res.status(200).json({
+      accepted: true,
+      duplicate: Boolean(outcome.duplicate),
+      late: Boolean(outcome.late),
+      commandStatus: outcome.commandStatus,
+      ackLatencyMs: outcome.ackLatencyMs ?? null,
+    });
   });
 
   app.post("/api/mcp-bridge/result", (req, res) => {
@@ -433,7 +441,23 @@ function buildFullBridgeApp() {
     if (!outcome.accepted) {
       return res.status(outcome.reason === "unauthorized" ? 401 : 404).json({ accepted: false });
     }
-    return res.status(200).json({ accepted: true, duplicate: Boolean(outcome.duplicate) });
+    return res.status(200).json({
+      accepted: true,
+      duplicate: Boolean(outcome.duplicate),
+      late: Boolean(outcome.late),
+      executedWithoutAck: Boolean(outcome.executedWithoutAck),
+      commandStatus: outcome.commandStatus,
+    });
+  });
+
+  app.get("/api/mcp-bridge/command/:commandId", async (req, res) => {
+    const isMcp = await isAuthorizedInternalOrMcpCaller(req);
+    const bearer = extractBearerToken(req);
+    const hasSession = Boolean(bearer && verifyGameSessionToken(bearer));
+    if (!isMcp && !hasSession) return res.status(401).json({ ok: false });
+    const status = getBridgeCommandStatus(String(req.params.commandId || "").trim());
+    if (!status) return res.status(404).json({ ok: false, error: "Command record not found" });
+    return res.json({ ok: true, command: status });
   });
 
   app.post("/api/mcp-bridge/unpair", (req, res) => {
@@ -1008,7 +1032,8 @@ describe("INFDEV ChatGPT Player 2 + Persistent Session + Bridge Resilience Suite
     assert.equal(exported.inventory[BlockType.IRON_INGOT], 7);
     assert.equal(exported.inventory[BlockType.WOOD], 11);
 
-    // Simulate full app close + reopen & reload world snapshot
+    // Simulate save & exit then reopen & reload world snapshot -> Player 2 automatically rejoins!
+    player2Service.leaveWorld("Exited world", { skipSnapshotSave: true });
     player2Service.resetForTests();
     player2Service.syncWorldContext({
       worldId: "world_save_1",
@@ -1018,7 +1043,7 @@ describe("INFDEV ChatGPT Player 2 + Persistent Session + Bridge Resilience Suite
     });
 
     const restored = player2Service.getSnapshot();
-    assert.equal(restored.joined, false);
+    assert.equal(restored.joined, true);
     assert.equal(restored.behaviorMode, "orders");
     assert.equal(restored.appearance.skinId, "dragon");
     assert.equal(restored.appearance.accentColor, "#38bdf8");
@@ -1027,5 +1052,406 @@ describe("INFDEV ChatGPT Player 2 + Persistent Session + Bridge Resilience Suite
     assert.ok(restored.inventory.some((i) => i.id === BlockType.WOOD && i.count === 11));
     assert.ok(player2Service.getMemory(20).entries.some((m) => m.summary.includes("Mined 4 oak logs")));
     assert.equal(BLOCK_NAMES[BlockType.IRON_INGOT] !== undefined, true);
+
+    // Explicit leave_world marks wasJoined: false so Player 2 does NOT auto-spawn on next open
+    const explicitLeft = player2Service.leaveWorld("Explicit leave");
+    assert.equal(explicitLeft.wasJoined, true);
+    const exportedAfterLeave = player2Service.toPersistedSnapshot();
+    assert.equal(exportedAfterLeave.wasJoined, false);
+    player2Service.resetForTests();
+    player2Service.syncWorldContext({
+      worldId: "world_save_1",
+      worldName: "Ciudad Guardada",
+      dimension: "overworld",
+      persistedSnapshot: exportedAfterLeave,
+    });
+    assert.equal(player2Service.getSnapshot().joined, false);
+  });
+
+  it("9. Preserves expired command correlation as UNKNOWN, accepts late ACK and late result, and blocks auto-retry in MCP tools", async () => {
+    process.env.MCP_OAUTH_PROVIDER = "self";
+    process.env.MCP_AUTH_TOKEN = "master_tok_late_ack";
+    process.env.MCP_OAUTH_SECRET = "late_ack_oauth_secret_32chars_01";
+
+    const { server, base } = await startTestServer();
+    try {
+      setServerOriginOverrideForTests(base);
+
+      const paired = createBridgePairingSession({
+        gameSessionId: "sess_late_1",
+        worldMeta: {
+          worldId: "w_late",
+          worldName: "Bridge Late Test",
+          isPlaying: true,
+          clientVisibility: "active",
+        },
+      });
+      assert.equal(paired.ok, true);
+
+      const sseController = new AbortController();
+      const sseRes = await fetch(
+        `${base}/api/mcp-bridge/events?clientId=${encodeURIComponent(paired.clientId!)}&ticket=${encodeURIComponent(paired.sseTicket!)}`,
+        { signal: sseController.signal }
+      );
+      assert.equal(sseRes.status, 200);
+      const reader = sseRes.body!.getReader();
+      const decoder = new TextDecoder();
+      const seenCommands: string[] = [];
+      void (async () => {
+        try {
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            const text = decoder.decode(value, { stream: true });
+            const regex = /"commandId":"([^"]+)"/g;
+            let m: RegExpExecArray | null;
+            while ((m = regex.exec(text)) !== null) {
+              seenCommands.push(m[1]);
+            }
+          }
+        } catch {}
+      })();
+      await new Promise((r) => setTimeout(r, 40));
+
+      // Dispatch move_player and allow ACK timeout (1050ms) -> state becomes UNKNOWN, non-retryable
+      const timedOut = await dispatchGameCommand("move_player", { direction: "forward", durationMs: 300 }, 1050);
+      assert.equal(timedOut.ok, false);
+      assert.equal(timedOut.errorCode, "ACK_TIMEOUT");
+      assert.equal(timedOut.commandStatus, "UNKNOWN");
+      assert.equal(timedOut.possiblyExecuted, true);
+      assert.equal(timedOut.shouldRetryAutomatically, false);
+      assert.ok(timedOut.commandId);
+
+      const unknownRec = getBridgeCommandStatus(timedOut.commandId!);
+      assert.equal(unknownRec?.state, "UNKNOWN");
+
+      // Late ACK arrives after timeout -> accepted & promotes state UNKNOWN -> RECEIVED
+      await new Promise((r) => setTimeout(r, 30));
+      const lateAckRes = submitGameBridgeAck(timedOut.commandId!, paired.clientId!, paired.bridgeToken!);
+      assert.equal(lateAckRes.accepted, true);
+      assert.equal(lateAckRes.late, true);
+      assert.equal(lateAckRes.duplicate, false);
+      assert.equal(lateAckRes.commandStatus, "RECEIVED");
+      assert.ok(typeof lateAckRes.ackLatencyMs === "number" && lateAckRes.ackLatencyMs >= 1000);
+      assert.equal(getBridgeCommandStatus(timedOut.commandId!)?.state, "RECEIVED");
+
+      // Late result arrives after late ACK -> accepted & promotes RECEIVED -> EXECUTED
+      const lateResultRes = submitGameBridgeResult(timedOut.commandId!, paired.clientId!, paired.bridgeToken!, {
+        ok: true,
+        data: { moved: 1.4, lateRecovered: true },
+      });
+      assert.equal(lateResultRes.accepted, true);
+      assert.equal(lateResultRes.late, true);
+      assert.equal(lateResultRes.executedWithoutAck, false);
+      assert.equal(lateResultRes.commandStatus, "EXECUTED");
+
+      const finalRec = getBridgeCommandStatus(timedOut.commandId!);
+      assert.equal(finalRec?.state, "EXECUTED");
+      assert.equal(finalRec?.lateAckAccepted, true);
+      assert.equal(finalRec?.lateResultAccepted, true);
+      assert.equal(getBridgeTelemetry().lateAcksAccepted, 1);
+      assert.equal(getBridgeTelemetry().lateResultsAccepted, 1);
+
+      // Verify MCP HTTP tool surfaces UNKNOWN metadata cleanly and execute_action_sequence aborts on UNKNOWN
+      const initRes = await fetch(`${base}/mcp`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${process.env.MCP_AUTH_TOKEN}`,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } }),
+      });
+      const sid = initRes.headers.get("mcp-session-id")!;
+
+      const p2TimeoutTool = await callMcpToolHttp(base, process.env.MCP_AUTH_TOKEN!, sid, 2, "move_player_2", {
+        direction: "stop",
+        jump: true,
+      });
+      assert.equal(p2TimeoutTool.body.result?.isError, true);
+      const errText = String(p2TimeoutTool.body.result?.content?.[0]?.text || "");
+      const errJson = JSON.parse(errText);
+      assert.equal(errJson.commandStatus, "UNKNOWN");
+      assert.equal(errJson.possiblyExecuted, true);
+      assert.equal(errJson.shouldRetryAutomatically, false);
+
+      sseController.abort();
+    } finally {
+      server.close();
+    }
+  });
+
+  it("10. Supports execution without ACK and guarantees duplicate ACK / duplicate result idempotency", async () => {
+    process.env.MCP_OAUTH_PROVIDER = "self";
+    process.env.MCP_AUTH_TOKEN = "master_tok_idemp";
+    process.env.MCP_OAUTH_SECRET = "idemp_oauth_secret_32chars_01234";
+
+    const { server, base } = await startTestServer();
+    try {
+      setServerOriginOverrideForTests(base);
+
+      const paired = createBridgePairingSession({
+        gameSessionId: "sess_idemp",
+        worldMeta: {
+          worldId: "w_idemp",
+          worldName: "Idempotency World",
+          isPlaying: true,
+          clientVisibility: "active",
+        },
+      });
+      const sseController = new AbortController();
+      const sseRes = await fetch(
+        `${base}/api/mcp-bridge/events?clientId=${encodeURIComponent(paired.clientId!)}&ticket=${encodeURIComponent(paired.sseTicket!)}`,
+        { signal: sseController.signal }
+      );
+      const reader = sseRes.body!.getReader();
+      const decoder = new TextDecoder();
+      const seenCommands: string[] = [];
+      void (async () => {
+        try {
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            const text = decoder.decode(value, { stream: true });
+            const regex = /"commandId":"([^"]+)"/g;
+            let m: RegExpExecArray | null;
+            while ((m = regex.exec(text)) !== null) {
+              seenCommands.push(m[1]);
+            }
+          }
+        } catch {}
+      })();
+      await new Promise((r) => setTimeout(r, 40));
+
+      // Dispatch command and submit result directly WITHOUT ACK
+      const cmdPromise = dispatchGameCommand("attack", {}, 3000);
+      await new Promise((r) => setTimeout(r, 60));
+      const cmdId = seenCommands[seenCommands.length - 1];
+      assert.ok(cmdId);
+
+      const directRes = submitGameBridgeResult(cmdId, paired.clientId!, paired.bridgeToken!, {
+        ok: true,
+        data: { hit: true },
+      });
+      assert.equal(directRes.accepted, true);
+      assert.equal(directRes.executedWithoutAck, true);
+      assert.equal(directRes.commandStatus, "EXECUTED");
+
+      const resolved = await cmdPromise;
+      assert.equal(resolved.ok, true);
+      assert.equal(resolved.commandStatus, "EXECUTED");
+
+      // Duplicate result is accepted idempotently without double counting success
+      const dupResult = submitGameBridgeResult(cmdId, paired.clientId!, paired.bridgeToken!, {
+        ok: true,
+        data: { hit: true },
+      });
+      assert.equal(dupResult.accepted, true);
+      assert.equal(dupResult.duplicate, true);
+      assert.equal(dupResult.commandStatus, "EXECUTED");
+
+      // Second command with normal ACK + duplicate ACK check
+      const cmdPromise2 = dispatchGameCommand("place_block", {}, 3000);
+      await new Promise((r) => setTimeout(r, 60));
+      const cmdId2 = seenCommands[seenCommands.length - 1];
+      const ack1 = submitGameBridgeAck(cmdId2, paired.clientId!, paired.bridgeToken!);
+      const ack2 = submitGameBridgeAck(cmdId2, paired.clientId!, paired.bridgeToken!);
+      assert.equal(ack1.duplicate, false);
+      assert.equal(ack1.commandStatus, "RECEIVED");
+      assert.equal(ack2.accepted, true);
+      assert.equal(ack2.duplicate, true);
+      submitGameBridgeResult(cmdId2, paired.clientId!, paired.bridgeToken!, { ok: true, data: { placed: true } });
+      await cmdPromise2;
+
+      const tel = getBridgeTelemetry();
+      assert.equal(tel.executedWithoutAck, 1);
+      assert.equal(tel.duplicateResultsIgnored, 1);
+      assert.equal(tel.duplicateAcksIgnored, 1);
+      assert.equal(tel.commandsSuccessful, 2);
+
+      sseController.abort();
+    } finally {
+      server.close();
+    }
+  });
+
+  it("11. Queues failed ACK/result on background suspension, flushes after APK reconnect with rotated clientId, and deduplicates replay", async () => {
+    process.env.MCP_OAUTH_PROVIDER = "self";
+    process.env.MCP_AUTH_TOKEN = "master_tok_resume_flush";
+    process.env.MCP_OAUTH_SECRET = "resume_flush_oauth_secret_32ch_01";
+
+    const { server, base } = await startTestServer();
+    try {
+      setServerOriginOverrideForTests(base);
+      const jar = new TestCookieJar();
+      let failDeliveryHttp = false;
+      const baseFetch = createCookieFetch(jar, {
+        origin: "https://scenic-beaker-7nzsc.firebaseapp.com",
+        secFetchSite: "cross-site",
+        forwardedProto: "https",
+      });
+      const flakyFetch: typeof fetch = async (input, init) => {
+        const urlStr = typeof input === "string" ? input : input.toString();
+        if (failDeliveryHttp && (urlStr.includes("/api/mcp-bridge/ack") || urlStr.includes("/api/mcp-bridge/result"))) {
+          throw new Error("Simulated Android network freeze");
+        }
+        return baseFetch(input, init);
+      };
+
+      const mgr = new McpClientManager({
+        fetchImpl: flakyFetch,
+        createEventSource: (url) => new NodeSseEventSource(url, flakyFetch),
+        baseReconnectMs: 80,
+      });
+      activeManagers.push(mgr);
+
+      let execCount = 0;
+      let capturedCmdId = "";
+      mgr.setCommandHandler(async (payload) => {
+        execCount += 1;
+        capturedCmdId = String(payload.commandId || payload.requestId || "");
+        return { ok: true, data: { executedCount: execCount } };
+      });
+
+      mgr.start();
+      const snap1 = await mgr.connect();
+      assert.equal(snap1.state, "Connected");
+      const oldClientId = snap1.clientId!;
+
+      // Suspend HTTP deliveries so ACK & result fail and get queued locally, while command times out on server into UNKNOWN
+      failDeliveryHttp = true;
+      const cmdOutcome = await dispatchGameCommand("interact", {}, 1050);
+      assert.equal(cmdOutcome.ok, false);
+      assert.equal(cmdOutcome.commandStatus, "UNKNOWN");
+      assert.ok(capturedCmdId.length > 0);
+      assert.equal(execCount, 1);
+      assert.equal(getBridgeCommandStatus(capturedCmdId)?.state, "UNKNOWN");
+
+      // Re-enable network and force SSE reconnect -> clientId & bridgeToken rotate, resumeToken matches!
+      failDeliveryHttp = false;
+      const reconnected = await mgr.reconnect();
+      assert.equal(reconnected.state, "Connected");
+      assert.notEqual(reconnected.clientId, oldClientId);
+
+      // Give flushPendingDeliveries() a moment to finish asynchronous HTTP POSTs
+      await new Promise((r) => setTimeout(r, 80));
+
+      const afterFlush = getBridgeCommandStatus(capturedCmdId);
+      assert.equal(afterFlush?.state, "EXECUTED");
+      assert.equal(afterFlush?.lateAckAccepted, true);
+      assert.equal(afterFlush?.lateResultAccepted, true);
+      assert.equal(execCount, 1);
+
+      // Re-receiving duplicate commandId via persisted cache must not execute twice
+      const esListeners = (mgr as any).onCommandListener;
+      assert.equal(typeof esListeners, "function");
+      esListeners({ data: JSON.stringify({ commandId: capturedCmdId, requestId: capturedCmdId, action: "interact", params: {} }) });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(execCount, 1);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("12. Verifies real Player 2 grounded spawn, physics/jump (including stop+jump), and strict P1/P2 isolation", async () => {
+    const p1Pos = { x: 0, y: 72, z: 0 };
+    const p1Inventory: Record<number, number> = { [BlockType.STONE]: 32 };
+
+    // Terrain: solid floor at y = 70 across nearby blocks, air above
+    const checkSolid = (_x: number, y: number, _z: number) => y <= 70;
+
+    // Case A: Unloaded chunk honestly reports chunkLoaded=false, groundFound=false
+    const unloadedSpawn = resolveSafeSpawnNearPlayer1(p1Pos, {
+      checkSolid,
+      isChunkLoaded: () => false,
+    });
+    assert.equal(unloadedSpawn.chunkLoaded, false);
+    assert.equal(unloadedSpawn.groundFound, false);
+
+    // Case B: Loaded chunk resolves exact grounded surface above block y=70 (70 + 0.5 + 1.502 = 72.002)
+    const loadedSpawn = resolveSafeSpawnNearPlayer1(p1Pos, {
+      checkSolid,
+      isChunkLoaded: () => true,
+    });
+    assert.equal(loadedSpawn.chunkLoaded, true);
+    assert.equal(loadedSpawn.groundFound, true);
+    assert.equal(loadedSpawn.floorBlockY, 70);
+    assert.ok(Math.abs(loadedSpawn.position.y - 72.002) < 0.01);
+
+    player2Service.syncWorldContext({
+      worldId: "world_phys_1",
+      worldName: "Physics Test",
+      dimension: "overworld",
+    });
+    player2Service.joinWorld({
+      worldId: "world_phys_1",
+      worldName: "Physics Test",
+      dimension: "overworld",
+      player1Position: p1Pos,
+      spawnPosition: loadedSpawn.position,
+      behaviorMode: "orders",
+    });
+
+    // Without ChatGptPlayer2 mounted, waitForVerifiedSpawn honestly returns verified=false
+    const unmountedCheck = await player2Service.waitForVerifiedSpawn(60);
+    assert.equal(unmountedCheck.verified, false);
+    assert.equal(unmountedCheck.renderMounted, false);
+
+    // Simulate ChatGptPlayer2 mounting in VoxelWorld Canvas & ticking a frame
+    player2Service.markRenderMounted(true);
+    setTimeout(() => player2Service.markRenderTick(), 15);
+    const mountedCheck = await player2Service.waitForVerifiedSpawn(300);
+    assert.equal(mountedCheck.verified, true);
+    assert.equal(mountedCheck.renderMounted, true);
+    assert.ok(player2Service.getSnapshot().spawnVerified);
+
+    // Test stop + jump increments jumpSeq cleanly and physics applies real upward jump velocity
+    const beforeSeq = player2Service.getSyncSeqs().jumpSeq;
+    player2Service.issueMoveOrder({ mode: "direction", direction: "stop", jump: true });
+    assert.equal(player2Service.getSyncSeqs().jumpSeq, beforeSeq + 1);
+
+    // Step physics on ground (settled), then jump -> height increases, then falls back onto floor without sinking
+    let pos = { ...loadedSpawn.position };
+    let velY = 0;
+    let grounded = true;
+    const jumpStep = stepPlayer2Physics({
+      position: pos,
+      velY,
+      isGrounded: grounded,
+      isMoving: false,
+      vx: 0,
+      vz: 0,
+      delta: 0.03,
+      isInWater: false,
+      waistInWater: false,
+      jumpRequested: true,
+      checkSolid,
+    });
+    assert.equal(jumpStep.jumped, true);
+    assert.ok(jumpStep.position.y > loadedSpawn.position.y, "Player 2 should rise on jump");
+    assert.ok(jumpStep.velY > 5, "Jump impulse should remain upward after 30ms");
+
+    // Horizontal movement toward solid wall stops cleanly at AABB boundary & triggers auto-step jump
+    const wallAtX4 = (x: number, y: number, _z: number) => y <= 70 || (Math.round(x) === 4 && y === 71);
+    const wallStep = stepPlayer2Physics({
+      position: { x: 3.65, y: 72.001, z: 1.5 },
+      velY: 0,
+      isGrounded: true,
+      isMoving: true,
+      vx: 4.6,
+      vz: 0,
+      delta: 0.04,
+      isInWater: false,
+      waistInWater: false,
+      jumpRequested: false,
+      checkSolid: wallAtX4,
+    });
+    assert.equal(wallStep.hitWall, true);
+    assert.equal(wallStep.jumped, true);
+    assert.ok(wallStep.position.x <= 3.5 - 0.28 + 0.001, "Player 2 AABB must not penetrate wall block at x=4");
+
+    // Player 1 position and inventory remain untouched
+    assert.deepEqual(p1Pos, { x: 0, y: 72, z: 0 });
+    assert.equal(p1Inventory[BlockType.STONE], 32);
   });
 });
+

@@ -53,6 +53,9 @@ export interface Player2RuntimeSnapshot {
   joinedAt: number | null;
   lastUpdatedAt: number;
   lastActionAt: number | null;
+  renderMounted: boolean;
+  renderTicks: number;
+  spawnVerified: boolean;
 }
 
 export interface Player2WorldBindingResult {
@@ -107,7 +110,15 @@ export class Player2Service {
   private lastUpdatedAt = Date.now();
   private lastActionAt: number | null = null;
   private attackSwingSeq = 0;
+  private teleportSeq = 0;
+  private lookSeq = 0;
+  private jumpSeq = 0;
+  private renderMounted = false;
+  private renderTicks = 0;
+  private lastRenderTickAt: number | null = null;
+  private spawnVerified = false;
   private listeners = new Set<(snap: Player2RuntimeSnapshot) => void>();
+  private renderTickWaiters = new Set<() => void>();
 
   public subscribe(listener: (snap: Player2RuntimeSnapshot) => void): () => void {
     this.listeners.add(listener);
@@ -167,6 +178,93 @@ export class Player2Service {
 
   public getAttackSwingSeq(): number {
     return this.attackSwingSeq;
+  }
+
+  public getSyncSeqs(): { teleportSeq: number; lookSeq: number; jumpSeq: number } {
+    return {
+      teleportSeq: this.teleportSeq,
+      lookSeq: this.lookSeq,
+      jumpSeq: this.jumpSeq,
+    };
+  }
+
+  public markRenderMounted(mounted: boolean): void {
+    this.renderMounted = mounted;
+    if (!mounted) {
+      this.renderTicks = 0;
+      this.spawnVerified = false;
+    }
+  }
+
+  public markRenderTick(): void {
+    this.renderTicks += 1;
+    this.lastRenderTickAt = Date.now();
+    const verifiedNow = Boolean(this.joined && this.renderMounted);
+    if (verifiedNow && !this.spawnVerified) {
+      this.spawnVerified = true;
+      this.emit();
+    } else {
+      this.spawnVerified = verifiedNow;
+    }
+    if (this.renderTickWaiters.size > 0) {
+      for (const resolve of Array.from(this.renderTickWaiters)) {
+        try {
+          resolve();
+        } catch {}
+      }
+      this.renderTickWaiters.clear();
+    }
+  }
+
+  public waitForVerifiedSpawn(timeoutMs = 1000): Promise<{
+    verified: boolean;
+    renderMounted: boolean;
+    renderTicks: number;
+  }> {
+    if (!this.joined) {
+      return Promise.resolve({
+        verified: false,
+        renderMounted: this.renderMounted,
+        renderTicks: this.renderTicks,
+      });
+    }
+    const joinedAt = this.joinedAt ?? 0;
+    if (this.renderMounted && this.lastRenderTickAt !== null && this.lastRenderTickAt >= joinedAt) {
+      this.spawnVerified = true;
+      return Promise.resolve({
+        verified: true,
+        renderMounted: true,
+        renderTicks: this.renderTicks,
+      });
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.renderTickWaiters.delete(onTick);
+        const ok = Boolean(
+          this.joined &&
+            this.renderMounted &&
+            this.lastRenderTickAt !== null &&
+            this.lastRenderTickAt >= joinedAt
+        );
+        if (ok) this.spawnVerified = true;
+        resolve({
+          verified: ok,
+          renderMounted: this.renderMounted,
+          renderTicks: this.renderTicks,
+        });
+      };
+      const onTick = () => {
+        if (this.joined && this.renderMounted && (this.lastRenderTickAt ?? 0) >= joinedAt) {
+          done();
+        }
+      };
+      this.renderTickWaiters.add(onTick);
+      const timer = setTimeout(done, Math.max(50, timeoutMs));
+    });
   }
 
   public triggerAttackSwing(): void {
@@ -235,6 +333,9 @@ export class Player2Service {
       joinedAt: this.joinedAt,
       lastUpdatedAt: this.lastUpdatedAt,
       lastActionAt: this.lastActionAt,
+      renderMounted: this.renderMounted,
+      renderTicks: this.renderTicks,
+      spawnVerified: this.joined && this.spawnVerified,
     };
   }
 
@@ -267,7 +368,7 @@ export class Player2Service {
 
     if (!opts.worldId) {
       if (this.joined) {
-        this.leaveWorld("Exited active world");
+        this.leaveWorld("Exited active world", { skipSnapshotSave: true });
       }
       return;
     }
@@ -276,6 +377,18 @@ export class Player2Service {
       const saved = opts.persistedSnapshot || this.loadSavedWorldSnapshot(opts.worldId);
       if (saved) {
         this.restorePersistedSnapshot(saved);
+        if (saved.wasJoined) {
+          this.joined = true;
+          this.joinedAt = Date.now();
+          this.spawnVerified = false;
+          this.isFollowingPlayer1 = this.behaviorMode === "autonomous";
+          this.teleportSeq += 1;
+          this.lookSeq += 1;
+        } else {
+          this.joined = false;
+        }
+      } else {
+        this.joined = false;
       }
     }
     this.lastUpdatedAt = Date.now();
@@ -287,6 +400,7 @@ export class Player2Service {
     worldName: string;
     dimension: "overworld" | "nether" | "end";
     player1Position: Vector3D;
+    spawnPosition?: Vector3D;
     behaviorMode?: Player2BehaviorMode;
     appearance?: Partial<Player2AppearanceConfig>;
     followPlayer1?: boolean;
@@ -323,7 +437,7 @@ export class Player2Service {
       this.food = 20;
     }
 
-    // Spawn at a safe non-overlapping offset 2.5 blocks from Player 1
+    // Spawn at resolved safe ground offset (or fallback 2.5 blocks from Player 1)
     const distFromSaved = saved
       ? Math.hypot(
           saved.position.x - opts.player1Position.x,
@@ -332,11 +446,19 @@ export class Player2Service {
         )
       : Infinity;
     if (!saved || distFromSaved > 96 || distFromSaved < 1.2) {
-      this.position = {
-        x: Number((opts.player1Position.x + 2.5).toFixed(3)),
-        y: Number(opts.player1Position.y.toFixed(3)),
-        z: Number((opts.player1Position.z + 1.5).toFixed(3)),
-      };
+      if (opts.spawnPosition) {
+        this.position = {
+          x: Number(opts.spawnPosition.x.toFixed(3)),
+          y: Number(opts.spawnPosition.y.toFixed(3)),
+          z: Number(opts.spawnPosition.z.toFixed(3)),
+        };
+      } else {
+        this.position = {
+          x: Number((opts.player1Position.x + 2.5).toFixed(3)),
+          y: Number(opts.player1Position.y.toFixed(3)),
+          z: Number((opts.player1Position.z + 1.5).toFixed(3)),
+        };
+      }
     }
 
     this.joined = true;
@@ -344,11 +466,15 @@ export class Player2Service {
     this.worldName = opts.worldName;
     this.dimension = opts.dimension;
     this.velocity = { x: 0, y: 0, z: 0 };
+    this.isGrounded = true;
     this.isMoving = false;
     this.isFollowingPlayer1 = opts.followPlayer1 ?? this.behaviorMode === "autonomous";
     this.activeOrder = null;
     this.activeOrderLabel = null;
     this.joinedAt = Date.now();
+    this.spawnVerified = false;
+    this.teleportSeq += 1;
+    this.lookSeq += 1;
     this.lastUpdatedAt = Date.now();
     this.lastActionAt = this.lastUpdatedAt;
 
@@ -363,9 +489,13 @@ export class Player2Service {
     return { alreadyJoined: false, snapshot: this.getSnapshot() };
   }
 
-  public leaveWorld(reason = "Disconnected Player 2"): { wasJoined: boolean; snapshot: Player2RuntimeSnapshot } {
+  public leaveWorld(
+    reason = "Disconnected Player 2",
+    opts?: { skipSnapshotSave?: boolean }
+  ): { wasJoined: boolean; snapshot: Player2RuntimeSnapshot } {
     const wasJoined = this.joined;
     this.joined = false;
+    this.spawnVerified = false;
     this.isMoving = false;
     this.isFollowingPlayer1 = false;
     this.velocity = { x: 0, y: 0, z: 0 };
@@ -374,7 +504,9 @@ export class Player2Service {
     this.lastUpdatedAt = Date.now();
     if (wasJoined) {
       this.pushMemory("lifecycle", reason, true, this.position);
-      this.saveWorldSnapshot();
+      if (!opts?.skipSnapshotSave) {
+        this.saveWorldSnapshot();
+      }
     }
     this.emit();
     return { wasJoined, snapshot: this.getSnapshot() };
@@ -466,6 +598,11 @@ export class Player2Service {
     speed?: number;
     jump?: boolean;
   }): void {
+    const wantJump = Boolean(order.jump);
+    if (wantJump) {
+      this.jumpSeq += 1;
+    }
+
     if (order.mode === "direction" && order.direction === "stop") {
       this.activeOrder = null;
       this.activeOrderLabel = null;
@@ -475,7 +612,12 @@ export class Player2Service {
       this.velocity.z = 0;
       this.lastActionAt = Date.now();
       this.lastUpdatedAt = Date.now();
-      this.pushMemory("movement", "Player 2 stopped movement", true, this.position);
+      this.pushMemory(
+        "movement",
+        wantJump ? "Player 2 stopped & jumped" : "Player 2 stopped movement",
+        true,
+        this.position
+      );
       this.emit();
       return;
     }
@@ -489,7 +631,7 @@ export class Player2Service {
       target: order.target ? { ...order.target } : undefined,
       distanceBlocks: order.distanceBlocks,
       speed,
-      jump: Boolean(order.jump),
+      jump: wantJump,
       requestedAt: Date.now(),
     };
     this.activeOrderLabel =
@@ -520,6 +662,7 @@ export class Player2Service {
     const nextPitch = Math.max(-75, Math.min(75, this.pitchDeg + pitchDeltaDeg));
     this.yawDeg = nextYaw;
     this.pitchDeg = nextPitch;
+    this.lookSeq += 1;
     this.lastUpdatedAt = Date.now();
     this.lastActionAt = this.lastUpdatedAt;
     const after = { yawDeg: Number(this.yawDeg.toFixed(2)), pitchDeg: Number(this.pitchDeg.toFixed(2)) };
@@ -641,6 +784,7 @@ export class Player2Service {
     this.velocity = { x: 0, y: 0, z: 0 };
     this.health = this.maxHealth;
     this.food = 20;
+    this.teleportSeq += 1;
     this.lastUpdatedAt = Date.now();
     this.pushMemory("lifecycle", "Player 2 respawned near Player 1", true, this.position);
     this.emit();
@@ -673,6 +817,7 @@ export class Player2Service {
 
   public toPersistedSnapshot(): Player2PersistedSnapshot {
     return {
+      wasJoined: this.joined,
       behaviorMode: this.behaviorMode,
       appearance: {
         ...this.appearance,
@@ -784,6 +929,14 @@ export class Player2Service {
     this.lastUpdatedAt = Date.now();
     this.lastActionAt = null;
     this.attackSwingSeq = 0;
+    this.teleportSeq = 0;
+    this.lookSeq = 0;
+    this.jumpSeq = 0;
+    this.renderMounted = false;
+    this.renderTicks = 0;
+    this.lastRenderTickAt = null;
+    this.spawnVerified = false;
+    this.renderTickWaiters.clear();
     this.emit();
   }
 }

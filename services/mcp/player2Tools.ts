@@ -6,11 +6,23 @@ import type { McpToolDefinition, ToolHandlerResult } from "./types";
 
 function bridgeResultToToolResult(res: McpGameBridgeResult, fallbackSummary: string): ToolHandlerResult {
   if (!res.ok) {
+    const errorDetails: Record<string, any> = {
+      ...(res.data && typeof res.data === "object" ? res.data : {}),
+      ...(res.errorCode ? { errorCode: res.errorCode } : {}),
+      ...(res.commandId ? { commandId: res.commandId } : {}),
+      ...(res.commandStatus ? { commandStatus: res.commandStatus } : {}),
+      ...(res.possiblyExecuted !== undefined ? { possiblyExecuted: res.possiblyExecuted } : {}),
+      ...(res.shouldRetryAutomatically !== undefined
+        ? { shouldRetryAutomatically: res.shouldRetryAutomatically }
+        : {}),
+      ...(res.ackLatencyMs !== undefined ? { ackLatencyMs: res.ackLatencyMs } : {}),
+      ...(res.executionLatencyMs !== undefined ? { executionLatencyMs: res.executionLatencyMs } : {}),
+    };
     return {
       ok: false,
       error: res.error || "Player 2 command failed",
       ...(res.errorCode ? { errorCode: res.errorCode } : {}),
-      ...(res.data ? { errorDetails: res.data } : {}),
+      ...(Object.keys(errorDetails).length > 0 ? { errorDetails } : {}),
     };
   }
   return {

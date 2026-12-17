@@ -402,13 +402,13 @@ public class MainActivity extends BridgeActivity {
             isWebViewSuspended = false;
             webView.onResume();
             webView.resumeTimers();
-            webView.evaluateJavascript(
-                "window.dispatchEvent(new Event('app-foreground'));",
-                null
-            );
         } else {
             webView.onResume();
         }
+        webView.post(() -> webView.evaluateJavascript(
+            "window.dispatchEvent(new Event('app-foreground'));",
+            null
+        ));
     }
 
     @Override

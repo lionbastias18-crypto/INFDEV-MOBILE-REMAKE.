@@ -4882,6 +4882,7 @@ const App: React.FC = () => {
           return;
         }
         const p1Pos = voxelActionsRef.current?.getPlayerState?.()?.position || activePlayerPosRef.current;
+        const resolvedSpawn = voxelActionsRef.current?.p2ResolveSpawnPosition?.();
         const liveDim = liveBridgeStateRef.current.dimension;
         const dimNorm: "overworld" | "nether" | "end" =
           liveDim === "nether" || liveDim === "end" ? liveDim : "overworld";
@@ -4890,6 +4891,7 @@ const App: React.FC = () => {
           worldName: activeW.name,
           dimension: dimNorm,
           player1Position: { x: p1Pos.x, y: p1Pos.y, z: p1Pos.z },
+          spawnPosition: resolvedSpawn?.groundFound ? resolvedSpawn.position : undefined,
           behaviorMode: params.behaviorMode === "orders" ? "orders" : params.behaviorMode === "autonomous" ? "autonomous" : undefined,
           followPlayer1: typeof params.followPlayer1 === "boolean" ? params.followPlayer1 : undefined,
           appearance: {
@@ -4898,12 +4900,18 @@ const App: React.FC = () => {
             ...(typeof params.accentColor === "string" ? { accentColor: params.accentColor } : {}),
           },
         });
+        const spawnCheck = await player2Service.waitForVerifiedSpawn(900);
         persistCurrentWorldState({ player2Snapshot: player2Service.toPersistedSnapshot() });
         await send({
           ok: true,
           data: {
             alreadyJoined: joinRes.alreadyJoined,
-            player2: joinRes.snapshot,
+            spawnVerified: spawnCheck.verified,
+            renderMounted: spawnCheck.renderMounted,
+            renderTicks: spawnCheck.renderTicks,
+            groundVerified: Boolean(resolvedSpawn?.groundFound),
+            chunkLoaded: Boolean(resolvedSpawn?.chunkLoaded),
+            player2: player2Service.getSnapshot(),
           },
         });
         return;
@@ -11366,7 +11374,7 @@ const App: React.FC = () => {
       }
     }
 
-    player2Service.leaveWorld("Exited world");
+    player2Service.leaveWorld("Exited world", { skipSnapshotSave: true });
     setAimedBlockInfo(null);
     setActiveRealmId(null);
     setAppState("menu");
@@ -22378,11 +22386,13 @@ const App: React.FC = () => {
                           if (!currentWorld) return;
                           const dimNorm: "overworld" | "nether" | "end" =
                             dimension === "nether" || dimension === "end" ? dimension : "overworld";
+                          const resolvedSpawn = voxelActionsRef.current?.p2ResolveSpawnPosition?.();
                           player2Service.joinWorld({
                             worldId: currentWorld.id,
                             worldName: currentWorld.name,
                             dimension: dimNorm,
                             player1Position: activePlayerPosRef.current,
+                            spawnPosition: resolvedSpawn?.groundFound ? resolvedSpawn.position : undefined,
                           });
                           persistCurrentWorldState({ player2Snapshot: player2Service.toPersistedSnapshot() });
                           setHudToast(

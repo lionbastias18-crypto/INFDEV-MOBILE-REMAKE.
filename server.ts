@@ -27,6 +27,7 @@ import {
   consumeBridgeSseTicket,
   createBridgePairingSession,
   dispatchGameCommand,
+  getBridgeCommandStatus,
   getBridgeStatus,
   getBridgeTelemetry,
   McpGameCommandAction,
@@ -791,7 +792,13 @@ async function startServer() {
       return res.status(404).json({ accepted: false, error: "Pending command not found or already completed" });
     }
 
-    return res.status(200).json({ accepted: true, duplicate: Boolean(outcome.duplicate) });
+    return res.status(200).json({
+      accepted: true,
+      duplicate: Boolean(outcome.duplicate),
+      late: Boolean(outcome.late),
+      commandStatus: outcome.commandStatus,
+      ackLatencyMs: outcome.ackLatencyMs ?? null,
+    });
   });
 
   app.post("/api/mcp-bridge/result", (req, res) => {
@@ -834,7 +841,27 @@ async function startServer() {
       return res.status(404).json({ accepted: false, error: "Pending request not found or expired" });
     }
 
-    return res.status(200).json({ accepted: true, duplicate: Boolean(outcome.duplicate) });
+    return res.status(200).json({
+      accepted: true,
+      duplicate: Boolean(outcome.duplicate),
+      late: Boolean(outcome.late),
+      executedWithoutAck: Boolean(outcome.executedWithoutAck),
+      commandStatus: outcome.commandStatus,
+    });
+  });
+
+  app.get("/api/mcp-bridge/command/:commandId", async (req, res) => {
+    const isMcpOrLoopback = await isAuthorizedInternalOrMcpCaller(req);
+    const bearer = extractBearerToken(req);
+    const hasGameSession = Boolean(bearer && verifyGameSessionToken(bearer));
+    if (!isMcpOrLoopback && !hasGameSession) {
+      return res.status(401).json({ ok: false, error: "Unauthorized" });
+    }
+    const record = getBridgeCommandStatus(String(req.params.commandId || ""));
+    if (!record) {
+      return res.status(404).json({ ok: false, error: "Command record not found or expired" });
+    }
+    return res.json({ ok: true, command: record });
   });
 
   app.post("/api/mcp-bridge/unpair", (req, res) => {

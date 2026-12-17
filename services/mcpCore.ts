@@ -146,6 +146,12 @@ export async function callRunningGame(
           ok: false,
           error: json.error || `Game bridge returned HTTP ${res.status}`,
           errorCode: json.errorCode,
+          commandId: json.commandId,
+          commandStatus: json.commandStatus,
+          possiblyExecuted: json.possiblyExecuted,
+          shouldRetryAutomatically: json.shouldRetryAutomatically,
+          ackLatencyMs: json.ackLatencyMs,
+          executionLatencyMs: json.executionLatencyMs,
           data: json.data,
         };
       }
@@ -1603,6 +1609,24 @@ export const MCP_PROMPTS = [
   },
 ];
 
+function buildBridgeErrorDetails(
+  res: Partial<McpGameBridgeResult>,
+  extra?: Record<string, any>
+): Record<string, any> | undefined {
+  const details: Record<string, any> = {
+    ...(extra || {}),
+    ...(res.data && typeof res.data === "object" ? res.data : {}),
+  };
+  if (res.errorCode) details.errorCode = res.errorCode;
+  if (res.commandId) details.commandId = res.commandId;
+  if (res.commandStatus) details.commandStatus = res.commandStatus;
+  if (res.possiblyExecuted !== undefined) details.possiblyExecuted = res.possiblyExecuted;
+  if (res.shouldRetryAutomatically !== undefined) details.shouldRetryAutomatically = res.shouldRetryAutomatically;
+  if (res.ackLatencyMs !== undefined) details.ackLatencyMs = res.ackLatencyMs;
+  if (res.executionLatencyMs !== undefined) details.executionLatencyMs = res.executionLatencyMs;
+  return Object.keys(details).length > 0 ? details : undefined;
+}
+
 function toolErrorResponse(id: string | number | null, message: string, details?: Record<string, any>): JsonRpcResponse {
   return {
     jsonrpc: "2.0",
@@ -1775,7 +1799,7 @@ export async function handleMcpRequest(req: JsonRpcRequest): Promise<JsonRpcResp
           return invalidParams(id, "get_player_state takes no arguments");
         }
         const res = await callRunningGame("get_player_state", {}, 4000);
-        if (!res.ok) return toolErrorResponse(id, res.error || "Failed to read player state", res.errorCode ? { errorCode: res.errorCode } : undefined);
+        if (!res.ok) return toolErrorResponse(id, res.error || "Failed to read player state", buildBridgeErrorDetails(res));
         return toolSuccessResponse(id, res.data);
       }
 
@@ -1797,7 +1821,7 @@ export async function handleMcpRequest(req: JsonRpcRequest): Promise<JsonRpcResp
           },
           timeoutBudget
         );
-        if (!res.ok) return toolErrorResponse(id, res.error || "Failed to move player");
+        if (!res.ok) return toolErrorResponse(id, res.error || "Failed to move player", buildBridgeErrorDetails(res));
         return toolSuccessResponse(id, res.data);
       }
 
@@ -1871,7 +1895,7 @@ export async function handleMcpRequest(req: JsonRpcRequest): Promise<JsonRpcResp
           return toolErrorResponse(
             id,
             res.error || "Failed to rotate camera",
-            res.errorCode ? { errorCode: res.errorCode } : undefined
+            buildBridgeErrorDetails(res)
           );
         }
         return toolSuccessResponse(id, res.data);
@@ -1882,7 +1906,7 @@ export async function handleMcpRequest(req: JsonRpcRequest): Promise<JsonRpcResp
           return invalidParams(id, "attack takes no arguments");
         }
         const res = await callRunningGame("attack", {}, 4000);
-        if (!res.ok) return toolErrorResponse(id, res.error || "Attack could not be completed", res.data);
+        if (!res.ok) return toolErrorResponse(id, res.error || "Attack could not be completed", buildBridgeErrorDetails(res));
         return toolSuccessResponse(id, res.data);
       }
 
@@ -1891,7 +1915,7 @@ export async function handleMcpRequest(req: JsonRpcRequest): Promise<JsonRpcResp
           return invalidParams(id, "place_block takes no arguments");
         }
         const res = await callRunningGame("place_block", {}, 4000);
-        if (!res.ok) return toolErrorResponse(id, res.error || "Block placement could not be completed", res.data);
+        if (!res.ok) return toolErrorResponse(id, res.error || "Block placement could not be completed", buildBridgeErrorDetails(res));
         return toolSuccessResponse(id, res.data);
       }
 
@@ -1900,7 +1924,7 @@ export async function handleMcpRequest(req: JsonRpcRequest): Promise<JsonRpcResp
           return invalidParams(id, "interact takes no arguments");
         }
         const res = await callRunningGame("interact", {}, 4000);
-        if (!res.ok) return toolErrorResponse(id, res.error || "Interaction could not be completed", res.data);
+        if (!res.ok) return toolErrorResponse(id, res.error || "Interaction could not be completed", buildBridgeErrorDetails(res));
         return toolSuccessResponse(id, res.data);
       }
 
@@ -1931,7 +1955,7 @@ export async function handleMcpRequest(req: JsonRpcRequest): Promise<JsonRpcResp
           maxEntities = args.maxEntities;
         }
         const res = await callRunningGame("observe_environment", { radius, maxBlocks, maxEntities }, 5000);
-        if (!res.ok) return toolErrorResponse(id, res.error || "Failed to observe environment");
+        if (!res.ok) return toolErrorResponse(id, res.error || "Failed to observe environment", buildBridgeErrorDetails(res));
         return toolSuccessResponse(id, res.data);
       }
 
@@ -1940,7 +1964,7 @@ export async function handleMcpRequest(req: JsonRpcRequest): Promise<JsonRpcResp
           return invalidParams(id, "get_inventory takes no arguments");
         }
         const res = await callRunningGame("get_inventory", {}, 4000);
-        if (!res.ok) return toolErrorResponse(id, res.error || "Failed to inspect inventory");
+        if (!res.ok) return toolErrorResponse(id, res.error || "Failed to inspect inventory", buildBridgeErrorDetails(res));
         return toolSuccessResponse(id, res.data);
       }
 
@@ -1948,7 +1972,7 @@ export async function handleMcpRequest(req: JsonRpcRequest): Promise<JsonRpcResp
         const check = validateSelectItemArgs(args);
         if (!check.ok) return invalidParams(id, check.error || "Invalid parameters");
         const res = await callRunningGame("select_item", check.value || {}, 4000);
-        if (!res.ok) return toolErrorResponse(id, res.error || "Failed to select item", res.data);
+        if (!res.ok) return toolErrorResponse(id, res.error || "Failed to select item", buildBridgeErrorDetails(res));
         return toolSuccessResponse(id, res.data);
       }
 
@@ -1972,7 +1996,7 @@ export async function handleMcpRequest(req: JsonRpcRequest): Promise<JsonRpcResp
           maxCount = args.maxCount;
         }
         const res = await callRunningGame("get_nearby_entities", { radius, maxCount }, 4000);
-        if (!res.ok) return toolErrorResponse(id, res.error || "Failed to read nearby entities");
+        if (!res.ok) return toolErrorResponse(id, res.error || "Failed to read nearby entities", buildBridgeErrorDetails(res));
         return toolSuccessResponse(id, res.data);
       }
 
@@ -1993,7 +2017,7 @@ export async function handleMcpRequest(req: JsonRpcRequest): Promise<JsonRpcResp
           { x: Math.round(args.x), y: Math.round(args.y), z: Math.round(args.z) },
           4000
         );
-        if (!res.ok) return toolErrorResponse(id, res.error || "Failed to inspect block");
+        if (!res.ok) return toolErrorResponse(id, res.error || "Failed to inspect block", buildBridgeErrorDetails(res));
         return toolSuccessResponse(id, res.data);
       }
 
@@ -2001,7 +2025,7 @@ export async function handleMcpRequest(req: JsonRpcRequest): Promise<JsonRpcResp
         const check = validateBreakBlockArgs(args);
         if (!check.ok) return invalidParams(id, check.error || "Invalid parameters");
         const res = await callRunningGame("break_block", check.value || {}, 5000);
-        if (!res.ok) return toolErrorResponse(id, res.error || "Failed to break block", res.data);
+        if (!res.ok) return toolErrorResponse(id, res.error || "Failed to break block", buildBridgeErrorDetails(res));
         return toolSuccessResponse(id, res.data);
       }
 
@@ -2010,7 +2034,7 @@ export async function handleMcpRequest(req: JsonRpcRequest): Promise<JsonRpcResp
           return invalidParams(id, "get_survival_status takes no arguments");
         }
         const res = await callRunningGame("get_survival_status", {}, 4000);
-        if (!res.ok) return toolErrorResponse(id, res.error || "Failed to read survival status");
+        if (!res.ok) return toolErrorResponse(id, res.error || "Failed to read survival status", buildBridgeErrorDetails(res));
         return toolSuccessResponse(id, res.data);
       }
 
@@ -2053,7 +2077,7 @@ export async function handleMcpRequest(req: JsonRpcRequest): Promise<JsonRpcResp
           },
           5000
         );
-        if (!res.ok) return toolErrorResponse(id, res.error || "Crafting failed", res.data);
+        if (!res.ok) return toolErrorResponse(id, res.error || "Crafting failed", buildBridgeErrorDetails(res));
         return toolSuccessResponse(id, res.data);
       }
 
@@ -2075,9 +2099,11 @@ export async function handleMcpRequest(req: JsonRpcRequest): Promise<JsonRpcResp
         ]);
 
         if (!survivalRes.ok || !envRes.ok || !invRes.ok) {
+          const failedRes = !survivalRes.ok ? survivalRes : !envRes.ok ? envRes : invRes;
           return toolErrorResponse(
             id,
-            survivalRes.error || envRes.error || invRes.error || "Cannot generate plan without an active game session"
+            survivalRes.error || envRes.error || invRes.error || "Cannot generate plan without an active game session",
+            buildBridgeErrorDetails(failedRes)
           );
         }
 
@@ -2222,6 +2248,7 @@ export async function handleMcpRequest(req: JsonRpcRequest): Promise<JsonRpcResp
           });
         }
 
+        let lastUnknownDetails: Record<string, any> | null = null;
         const smallCompleted: Array<{ step: number; tool: string; ok: boolean; result: any }> = [];
         const report = await autonomousCoordinator.runBatchedTaskPlan(validatedSteps, {
           goalId,
@@ -2229,6 +2256,7 @@ export async function handleMcpRequest(req: JsonRpcRequest): Promise<JsonRpcResp
           batchSize,
           resumeFromCheckpoint,
           stopOnError,
+          shouldAbort: () => Boolean(lastUnknownDetails),
           executor: async (step, idx) => {
             const stepResp = await handleMcpRequest({
               jsonrpc: "2.0",
@@ -2244,6 +2272,15 @@ export async function handleMcpRequest(req: JsonRpcRequest): Promise<JsonRpcResp
                 try {
                   const j = JSON.parse(textPayload);
                   parsedErr = j.error || parsedErr;
+                  if (j.commandStatus === "UNKNOWN" || j.shouldRetryAutomatically === false) {
+                    lastUnknownDetails = {
+                      ...(j.commandId ? { commandId: j.commandId } : {}),
+                      ...(j.commandStatus ? { commandStatus: j.commandStatus } : {}),
+                      ...(j.possiblyExecuted !== undefined ? { possiblyExecuted: j.possiblyExecuted } : {}),
+                      ...(j.shouldRetryAutomatically !== undefined ? { shouldRetryAutomatically: j.shouldRetryAutomatically } : {}),
+                      ...(j.errorCode ? { errorCode: j.errorCode } : {}),
+                    };
+                  }
                 } catch {}
               }
               return { ok: false, error: String(parsedErr) };
@@ -2265,11 +2302,12 @@ export async function handleMcpRequest(req: JsonRpcRequest): Promise<JsonRpcResp
           },
         });
 
-        if (!report.ok && report.status === "failed") {
+        if (!report.ok && (report.status === "failed" || report.status === "cancelled")) {
           return toolErrorResponse(
             id,
             `Sequence stopped at step ${report.nextCursor + 1}: ${report.lastError || "Step failed"}`,
             {
+              ...(lastUnknownDetails || {}),
               status: report.status,
               batchId: report.batchId,
               goalId: report.goalId,
@@ -2330,7 +2368,11 @@ export async function handleMcpRequest(req: JsonRpcRequest): Promise<JsonRpcResp
 
         const initialRes = await callRunningGame("get_player_state", {}, 4000);
         if (!initialRes.ok || !initialRes.data) {
-          return toolErrorResponse(id, initialRes.error || "Game not connected or player state unavailable");
+          return toolErrorResponse(
+            id,
+            initialRes.error || "Game not connected or player state unavailable",
+            buildBridgeErrorDetails(initialRes)
+          );
         }
         if (!initialRes.data.isAlive) {
           return toolErrorResponse(id, "Player is dead and cannot navigate");
@@ -2386,12 +2428,23 @@ export async function handleMcpRequest(req: JsonRpcRequest): Promise<JsonRpcResp
             const firstTurn = Math.max(-MAX_YAW_DELTA_DEG, Math.min(MAX_YAW_DELTA_DEG, yawTurn));
             const look1 = await callRunningGame("look_around", { yawDeltaDeg: firstTurn, pitchDeltaDeg: 0 }, 4000);
             if (!look1.ok) {
-              return toolErrorResponse(id, look1.error || "Navigation failed during camera alignment");
+              return toolErrorResponse(
+                id,
+                look1.error || "Navigation failed during camera alignment",
+                buildBridgeErrorDetails(look1, { stepsTaken, lastPosition: pos })
+              );
             }
             const remTurn = yawTurn - firstTurn;
             if (Math.abs(remTurn) > 6) {
               const secondTurn = Math.max(-MAX_YAW_DELTA_DEG, Math.min(MAX_YAW_DELTA_DEG, remTurn));
-              await callRunningGame("look_around", { yawDeltaDeg: secondTurn, pitchDeltaDeg: 0 }, 4000);
+              const look2 = await callRunningGame("look_around", { yawDeltaDeg: secondTurn, pitchDeltaDeg: 0 }, 4000);
+              if (!look2.ok) {
+                return toolErrorResponse(
+                  id,
+                  look2.error || "Navigation failed during camera alignment",
+                  buildBridgeErrorDetails(look2, { stepsTaken, lastPosition: pos })
+                );
+              }
             }
           }
 
@@ -2411,10 +2464,11 @@ export async function handleMcpRequest(req: JsonRpcRequest): Promise<JsonRpcResp
             stepDurationMs + 3500
           );
           if (!moveRes.ok || !moveRes.data) {
-            return toolErrorResponse(id, moveRes.error || "Navigation aborted during movement", {
-              stepsTaken,
-              lastPosition: pos,
-            });
+            return toolErrorResponse(
+              id,
+              moveRes.error || "Navigation aborted during movement",
+              buildBridgeErrorDetails(moveRes, { stepsTaken, lastPosition: pos })
+            );
           }
 
           stepsTaken += 1;
@@ -2437,9 +2491,11 @@ export async function handleMcpRequest(req: JsonRpcRequest): Promise<JsonRpcResp
 
           const stateAfterRes = await callRunningGame("get_player_state", {}, 4000);
           if (!stateAfterRes.ok || !stateAfterRes.data) {
-            return toolErrorResponse(id, stateAfterRes.error || "Lost game connection during navigation", {
-              stepsTaken,
-            });
+            return toolErrorResponse(
+              id,
+              stateAfterRes.error || "Lost game connection during navigation",
+              buildBridgeErrorDetails(stateAfterRes, { stepsTaken })
+            );
           }
           currentState = stateAfterRes.data;
           if (!currentState.isAlive) {
@@ -3002,9 +3058,16 @@ export async function handleMcpRequest(req: JsonRpcRequest): Promise<JsonRpcResp
             isPlaying: bridgeStatus.isPlaying,
             pendingCount: bridgeStatus.pendingCount,
             commandsDispatched: telemetry.commandsDispatched,
+            commandsAcked: telemetry.commandsAcked,
             commandsSuccessful: telemetry.commandsSuccessful,
             commandsFailed: telemetry.commandsFailed,
             commandsTimedOut: telemetry.commandsTimedOut,
+            lateAcksAccepted: telemetry.lateAcksAccepted,
+            lateResultsAccepted: telemetry.lateResultsAccepted,
+            executedWithoutAck: telemetry.executedWithoutAck,
+            duplicateAcksIgnored: telemetry.duplicateAcksIgnored,
+            duplicateResultsIgnored: telemetry.duplicateResultsIgnored,
+            averageAckLatencyMs: telemetry.averageAckLatencyMs,
             averageLatencyMs: telemetry.averageLatencyMs,
           },
         });

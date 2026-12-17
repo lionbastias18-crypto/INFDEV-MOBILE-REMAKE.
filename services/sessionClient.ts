@@ -155,6 +155,11 @@ export function resetClientSessionCache(): void {
   cachedSessionToken = null;
   cachedSessionExpiresAt = 0;
   inflightSessionPromise = null;
+  if (typeof window !== "undefined") {
+    try {
+      window.localStorage?.removeItem("infdev_mcp_seen_cmds_v1");
+    } catch {}
+  }
 }
 
 export interface SessionDiagnostics {
