@@ -7,10 +7,12 @@ import {
   dispatchGameCommand,
   getBridgeStatus,
   getBridgeTelemetry,
+  getRecommendedBridgeTimeoutMs,
   hasActiveBridgeClient,
   McpGameBridgeResult,
   McpGameCommandAction,
 } from "./mcpBridge";
+import { multiplayerRegistry } from "./multiplayerAuthority";
 import { mcpSessionMemory, SessionMemorySnapshot } from "./mcpSessionMemory";
 import { autonomousCoordinator } from "./autonomousCoordinator";
 import { autonomousMemory } from "./autonomousMemory";
@@ -95,11 +97,28 @@ export function getAllBlocksCatalog() {
 export async function callRunningGame(
   action: McpGameCommandAction,
   params: Record<string, any> = {},
-  timeoutMs = 6000
+  timeoutMs?: number,
+  options?: { signal?: AbortSignal }
 ): Promise<McpGameBridgeResult> {
+  const effectiveTimeoutMs =
+    typeof timeoutMs === "number" && Number.isFinite(timeoutMs)
+      ? timeoutMs
+      : getRecommendedBridgeTimeoutMs(action);
+
+  if (options?.signal?.aborted) {
+    return {
+      ok: false,
+      error: `Command "${action}" was cancelled before dispatch.`,
+      errorCode: "CANCELLED",
+      commandStatus: "FAILED",
+      possiblyExecuted: false,
+      shouldRetryAutomatically: false,
+    };
+  }
+
   // When running inside server.ts (HTTP transport), use the in-process SSE bridge directly
   if (hasActiveBridgeClient()) {
-    return dispatchGameCommand(action, params, timeoutMs);
+    return dispatchGameCommand(action, params, effectiveTimeoutMs, options);
   }
 
   // When running in stdio mode (npm run mcp) or fallback, bridge through local server.ts (port 3000 by default)
@@ -117,7 +136,11 @@ export async function callRunningGame(
   let lastError = "No active game server found";
   for (const bridgeUrl of candidateUrls) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), Math.max(1500, timeoutMs + 1500));
+    const onParentAbort = () => controller.abort(options?.signal?.reason || "cancelled");
+    if (options?.signal) {
+      options.signal.addEventListener("abort", onParentAbort, { once: true });
+    }
+    const timer = setTimeout(() => controller.abort("timeout"), Math.max(1500, effectiveTimeoutMs + 1500));
 
     try {
       const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -128,7 +151,7 @@ export async function callRunningGame(
       const res = await fetch(bridgeUrl, {
         method: "POST",
         headers,
-        body: JSON.stringify({ action, params, timeoutMs }),
+        body: JSON.stringify({ action, params, timeoutMs: effectiveTimeoutMs }),
         signal: controller.signal,
       });
       const contentType = res.headers.get("content-type") || "";
@@ -157,9 +180,22 @@ export async function callRunningGame(
       }
       return json;
     } catch (err) {
+      if (options?.signal?.aborted) {
+        return {
+          ok: false,
+          error: `Command "${action}" was cancelled while in flight; execution outcome is UNKNOWN.`,
+          errorCode: "CANCELLED_INFLIGHT",
+          commandStatus: "UNKNOWN",
+          possiblyExecuted: true,
+          shouldRetryAutomatically: false,
+        };
+      }
       lastError = err instanceof Error ? err.message : String(err);
     } finally {
       clearTimeout(timer);
+      if (options?.signal) {
+        options.signal.removeEventListener("abort", onParentAbort);
+      }
     }
   }
 
@@ -3130,11 +3166,41 @@ export async function handleMcpRequest(req: JsonRpcRequest): Promise<JsonRpcResp
         if (Object.keys(args).length > 0) {
           return invalidParams(id, "get_active_players takes no arguments");
         }
-        const callRes = await callRunningGame("get_active_players", {}, 4500);
-        if (!callRes.ok) {
-          return toolErrorResponse(id, callRes.error || "Failed to inspect active players");
+        const callRes = await callRunningGame("get_active_players", {}, getRecommendedBridgeTimeoutMs("get_active_players"));
+        if (callRes.ok && callRes.data && typeof callRes.data === "object") {
+          const d = callRes.data as Record<string, any>;
+          const registryPlayers = multiplayerRegistry.getAllConnectedPlayers();
+          const players = Array.isArray(d.players) && d.players.length > 0 ? d.players : registryPlayers;
+          return toolSuccessResponse(id, {
+            ...d,
+            source: "live_bridge",
+            players,
+            totalPlayers: Math.max(Number(d.totalPlayers || 0), players.length),
+          });
         }
-        return toolSuccessResponse(id, callRes.data);
+        const cachedPlayers = multiplayerRegistry.getAllConnectedPlayers();
+        if (cachedPlayers.length > 0) {
+          const localPlayer = cachedPlayers.find((p) => p.role === "player_1") || null;
+          const player2 = cachedPlayers.find((p) => p.role === "player_2") || null;
+          const remotePeers = cachedPlayers.filter((p) => p.role === "remote_peer");
+          return toolSuccessResponse(id, {
+            ok: true,
+            source: "registry_cache",
+            bridgeConnected: false,
+            bridgeError: callRes.error || "Live game bridge unavailable",
+            totalPlayers: cachedPlayers.length,
+            players: cachedPlayers,
+            localPlayer,
+            player2,
+            remotePeers,
+          });
+        }
+        return toolErrorResponse(id, callRes.error || "Failed to inspect active players", {
+          source: "registry_cache",
+          bridgeConnected: false,
+          totalPlayers: 0,
+          players: [],
+        });
       }
 
       if (name === "get_game_events") {

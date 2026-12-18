@@ -20,6 +20,10 @@ import {
 import { mcpSessions } from "./services/mcp/sessionManager";
 import { mcpRegistry } from "./services/mcp/toolRegistry";
 import {
+  getUnifiedConnectionDetectorReport,
+  recoverConnectionDetectorState,
+} from "./services/mcp/connectionDetector";
+import {
   McpAuthContext,
   SUPPORTED_MCP_PROTOCOL_VERSIONS,
 } from "./services/mcp/types";
@@ -297,6 +301,15 @@ async function startServer() {
   app.get("/.well-known/openid-configuration/mcp", handleWellKnownOpenIdConfiguration);
 
   // --- Self-Hosted OAuth 2.0 + PKCE + Dynamic Client Registration (for ChatGPT Custom Connectors) ---
+  const sendOAuthCorsPreflight = (_req: express.Request, res: express.Response) => {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, Accept");
+    return res.status(204).end();
+  };
+  app.options("/oauth/register", sendOAuthCorsPreflight);
+  app.options("/oauth/token", sendOAuthCorsPreflight);
+  app.options("/oauth/revoke", sendOAuthCorsPreflight);
   app.post("/oauth/register", handleOAuthRegister);
   app.get("/oauth/authorize", handleOAuthAuthorizeGet);
   app.post("/oauth/authorize", handleOAuthAuthorizePost);
@@ -933,6 +946,30 @@ async function startServer() {
     return res.json(mcpSessionMemory.getSnapshot());
   });
 
+  app.get("/api/mcp/detector", async (req, res) => {
+    const isMcpOrLoopback = await isAuthorizedInternalOrMcpCaller(req);
+    const bearer = extractBearerToken(req);
+    const hasGameSession = Boolean(bearer && verifyGameSessionToken(bearer));
+    if (!isMcpOrLoopback && !hasGameSession) {
+      return res.status(401).json({ ok: false, error: "Unauthorized" });
+    }
+    return res.json({
+      ok: true,
+      ...getUnifiedConnectionDetectorReport(),
+    });
+  });
+
+  app.post("/api/mcp/recover", async (req, res) => {
+    if (!(await isAuthorizedInternalOrMcpCaller(req))) {
+      return res.status(401).json({ ok: false, error: "Unauthorized: valid MCP_AUTH_TOKEN, OAuth JWT or local loopback required" });
+    }
+    const recovery = recoverConnectionDetectorState();
+    return res.json({
+      ok: true,
+      ...recovery,
+    });
+  });
+
   app.post("/api/mcp-bridge/command", async (req, res) => {
     if (!(await isAuthorizedInternalOrMcpCaller(req))) {
       return res.status(401).json({ ok: false, error: "Unauthorized: valid MCP_AUTH_TOKEN, OAuth JWT or local loopback required" });
@@ -994,6 +1031,7 @@ async function startServer() {
       "get_world_state",
       "get_dimension_info",
       "get_active_players",
+      "get_player_info",
       "get_game_events",
       "get_system_compatibility",
       "join_world",
@@ -1013,8 +1051,8 @@ async function startServer() {
 
     const safeTimeout =
       typeof timeoutMs === "number" && Number.isFinite(timeoutMs)
-        ? Math.max(1000, Math.min(20000, Math.round(timeoutMs)))
-        : 6000;
+        ? Math.max(1000, Math.min(25000, Math.round(timeoutMs)))
+        : undefined;
 
     const result = await dispatchGameCommand(
       action as McpGameCommandAction,

@@ -88,15 +88,76 @@ export function validateBlockActionBounds(packet: BlockActionPacket): { ok: bool
   return { ok: true };
 }
 
+export type CanonicalPlayerEntityType = "player";
+export type CanonicalPlayerRole = "player_1" | "player_2" | "remote_peer";
+
+export interface CanonicalPlayerRecord {
+  id: string;
+  sessionId: string;
+  entityType: CanonicalPlayerEntityType;
+  role: CanonicalPlayerRole;
+  name: string;
+  isLocal: boolean;
+  isCompanion: boolean;
+  connected: boolean;
+  worldId: string;
+  dimension: "overworld" | "nether" | "end";
+  position: Vector3D;
+  rotation: { yawDeg: number; pitchDeg: number };
+  health?: number;
+  behaviorMode?: "autonomous" | "orders";
+  joinedAt: number;
+  lastSeenAt: number;
+}
+
 interface TrackedPlayerState {
   playerId: string;
+  sessionId: string;
+  entityType: CanonicalPlayerEntityType;
+  role: CanonicalPlayerRole;
+  name: string;
+  isLocal: boolean;
+  isCompanion: boolean;
+  connected: boolean;
   worldId: string;
   lastSeq: number;
   pos: Vector3D;
+  rotation: { yawDeg: number; pitchDeg: number };
+  health?: number;
+  behaviorMode?: "autonomous" | "orders";
   dimension: "overworld" | "nether" | "end";
+  joinedAt: number;
   lastSeenAt: number;
   windowStartMs: number;
   windowActionCount: number;
+}
+
+function toCanonicalPlayer(state: TrackedPlayerState): CanonicalPlayerRecord {
+  return {
+    id: state.playerId,
+    sessionId: state.sessionId,
+    entityType: "player",
+    role: state.role,
+    name: state.name,
+    isLocal: state.isLocal,
+    isCompanion: state.isCompanion,
+    connected: state.connected,
+    worldId: state.worldId,
+    dimension: state.dimension,
+    position: {
+      x: Number(state.pos.x.toFixed(3)),
+      y: Number(state.pos.y.toFixed(3)),
+      z: Number(state.pos.z.toFixed(3)),
+    },
+    rotation: {
+      yawDeg: Number((state.rotation?.yawDeg ?? 0).toFixed(2)),
+      pitchDeg: Number((state.rotation?.pitchDeg ?? 0).toFixed(2)),
+    },
+    ...(typeof state.health === "number" ? { health: state.health } : {}),
+    ...(state.behaviorMode ? { behaviorMode: state.behaviorMode } : {}),
+    joinedAt: state.joinedAt,
+    lastSeenAt: state.lastSeenAt,
+  };
 }
 
 export class MultiplayerAuthorityRegistry {
@@ -191,10 +252,24 @@ export class MultiplayerAuthorityRegistry {
 
     worldMap.set(packet.playerId, {
       playerId: packet.playerId,
+      sessionId: prev?.sessionId || `sess_${packet.playerId}`,
+      entityType: "player",
+      role: prev?.role || (packet.playerId === "chatgpt_player_2" ? "player_2" : "remote_peer"),
+      name: prev?.name || packet.playerId,
+      isLocal: prev?.isLocal ?? false,
+      isCompanion: prev?.isCompanion ?? packet.playerId === "chatgpt_player_2",
+      connected: true,
       worldId: packet.worldId,
       lastSeq: packet.seq,
       pos: { x: packet.pos.x, y: packet.pos.y, z: packet.pos.z },
+      rotation: {
+        yawDeg: typeof packet.yaw === "number" && Number.isFinite(packet.yaw) ? packet.yaw : (prev?.rotation.yawDeg ?? 0),
+        pitchDeg: typeof packet.pitch === "number" && Number.isFinite(packet.pitch) ? packet.pitch : (prev?.rotation.pitchDeg ?? 0),
+      },
+      health: prev?.health,
+      behaviorMode: prev?.behaviorMode,
       dimension: nextDim,
+      joinedAt: prev?.joinedAt ?? nowMs,
       lastSeenAt: nowMs,
       windowStartMs: prev ? prev.windowStartMs : nowMs,
       windowActionCount: prev ? prev.windowActionCount : 1,
@@ -223,10 +298,19 @@ export class MultiplayerAuthorityRegistry {
     } else {
       worldMap.set(packet.playerId, {
         playerId: packet.playerId,
+        sessionId: `sess_${packet.playerId}`,
+        entityType: "player",
+        role: packet.playerId === "chatgpt_player_2" ? "player_2" : "remote_peer",
+        name: packet.playerId,
+        isLocal: false,
+        isCompanion: packet.playerId === "chatgpt_player_2",
+        connected: true,
         worldId: packet.worldId,
         lastSeq: packet.seq,
         pos: packet.playerPos || { x: packet.x, y: packet.y, z: packet.z },
+        rotation: { yawDeg: 0, pitchDeg: 0 },
         dimension: "overworld",
+        joinedAt: nowMs,
         lastSeenAt: nowMs,
         windowStartMs: nowMs,
         windowActionCount: 1,
@@ -280,6 +364,142 @@ export class MultiplayerAuthorityRegistry {
     return { ok: true };
   }
 
+  public registerOrUpdatePlayer(
+    input: {
+      worldId: string;
+      id: string;
+      sessionId?: string;
+      role: CanonicalPlayerRole;
+      name: string;
+      isLocal?: boolean;
+      isCompanion?: boolean;
+      connected?: boolean;
+      dimension?: "overworld" | "nether" | "end";
+      position: Vector3D;
+      rotation?: { yawDeg?: number; pitchDeg?: number };
+      health?: number;
+      behaviorMode?: "autonomous" | "orders";
+    },
+    nowMs = Date.now()
+  ): { ok: true; player: CanonicalPlayerRecord; deduplicated: boolean } | { ok: false; reason: string } {
+    const cleanWorldId = String(input.worldId || "").trim().slice(0, 128);
+    const cleanId = String(input.id || "").trim().slice(0, 128);
+    if (!cleanWorldId || !cleanId) {
+      return { ok: false, reason: "Missing worldId or player id" };
+    }
+    if (!isValidWorldCoord(input.position?.x, input.position?.y, input.position?.z)) {
+      return { ok: false, reason: "Player coordinates out of valid bounds" };
+    }
+
+    const worldMap = this.getOrCreateWorld(cleanWorldId);
+    const prev = worldMap.get(cleanId);
+    const deduplicated = Boolean(prev);
+
+    const nextDim: "overworld" | "nether" | "end" =
+      input.dimension === "nether" || input.dimension === "end"
+        ? input.dimension
+        : prev?.dimension || "overworld";
+
+    const record: TrackedPlayerState = {
+      playerId: cleanId,
+      sessionId: (typeof input.sessionId === "string" && input.sessionId.trim())
+        ? input.sessionId.trim().slice(0, 128)
+        : prev?.sessionId || `sess_${cleanId}`,
+      entityType: "player",
+      role: input.role,
+      name: String(input.name || prev?.name || cleanId).trim().slice(0, 64),
+      isLocal: input.isLocal ?? prev?.isLocal ?? (input.role === "player_1" || input.role === "player_2"),
+      isCompanion: input.isCompanion ?? prev?.isCompanion ?? input.role === "player_2",
+      connected: input.connected !== false,
+      worldId: cleanWorldId,
+      lastSeq: prev?.lastSeq ?? 0,
+      pos: { x: input.position.x, y: input.position.y, z: input.position.z },
+      rotation: {
+        yawDeg: typeof input.rotation?.yawDeg === "number" && Number.isFinite(input.rotation.yawDeg)
+          ? input.rotation.yawDeg
+          : (prev?.rotation.yawDeg ?? 0),
+        pitchDeg: typeof input.rotation?.pitchDeg === "number" && Number.isFinite(input.rotation.pitchDeg)
+          ? input.rotation.pitchDeg
+          : (prev?.rotation.pitchDeg ?? 0),
+      },
+      ...(typeof input.health === "number" && Number.isFinite(input.health)
+        ? { health: input.health }
+        : prev?.health !== undefined
+          ? { health: prev.health }
+          : {}),
+      ...(input.behaviorMode
+        ? { behaviorMode: input.behaviorMode }
+        : prev?.behaviorMode
+          ? { behaviorMode: prev.behaviorMode }
+          : {}),
+      dimension: nextDim,
+      joinedAt: prev?.joinedAt ?? nowMs,
+      lastSeenAt: nowMs,
+      windowStartMs: prev?.windowStartMs ?? nowMs,
+      windowActionCount: prev?.windowActionCount ?? 1,
+    };
+
+    // Enforce zero duplicate player records sharing the same sessionId or role=player_2 within the same world
+    if (input.role === "player_2") {
+      for (const [otherId, otherState] of worldMap.entries()) {
+        if (otherId !== cleanId && otherState.role === "player_2") {
+          worldMap.delete(otherId);
+        }
+      }
+    }
+
+    worldMap.set(cleanId, record);
+    return { ok: true, player: toCanonicalPlayer(record), deduplicated };
+  }
+
+  public listPlayersInWorld(worldId: string): CanonicalPlayerRecord[] {
+    this.pruneStale();
+    const worldMap = this.playersByWorld.get(worldId);
+    if (!worldMap) return [];
+    const roleOrder: Record<CanonicalPlayerRole, number> = {
+      player_1: 0,
+      player_2: 1,
+      remote_peer: 2,
+    };
+    return Array.from(worldMap.values())
+      .map(toCanonicalPlayer)
+      .sort((a, b) => roleOrder[a.role] - roleOrder[b.role] || a.joinedAt - b.joinedAt);
+  }
+
+  public getAllConnectedPlayers(): CanonicalPlayerRecord[] {
+    this.pruneStale();
+    const out: CanonicalPlayerRecord[] = [];
+    for (const worldMap of this.playersByWorld.values()) {
+      for (const state of worldMap.values()) {
+        out.push(toCanonicalPlayer(state));
+      }
+    }
+    return out;
+  }
+
+  public getPlayerById(playerId: string, worldId?: string): CanonicalPlayerRecord | null {
+    this.pruneStale();
+    const cleanId = String(playerId || "").trim();
+    if (!cleanId) return null;
+    const findInWorld = (worldMap: Map<string, TrackedPlayerState> | undefined): CanonicalPlayerRecord | null => {
+      if (!worldMap) return null;
+      const direct = worldMap.get(cleanId);
+      if (direct) return toCanonicalPlayer(direct);
+      for (const state of worldMap.values()) {
+        if (state.sessionId === cleanId) return toCanonicalPlayer(state);
+      }
+      return null;
+    };
+    if (worldId) {
+      return findInWorld(this.playersByWorld.get(worldId));
+    }
+    for (const worldMap of this.playersByWorld.values()) {
+      const found = findInWorld(worldMap);
+      if (found) return found;
+    }
+    return null;
+  }
+
   public disconnectPlayer(worldId: string, playerId: string): boolean {
     const worldMap = this.playersByWorld.get(worldId);
     if (!worldMap) return false;
@@ -293,6 +513,11 @@ export class MultiplayerAuthorityRegistry {
   public getWorldPlayerCount(worldId: string): number {
     this.pruneStale();
     return this.playersByWorld.get(worldId)?.size || 0;
+  }
+
+  public resetForTests(): void {
+    this.playersByWorld.clear();
+    this.claimedDropNonces.clear();
   }
 
   public getActiveRoomsSummary(): {

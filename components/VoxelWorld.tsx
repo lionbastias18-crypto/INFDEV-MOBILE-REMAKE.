@@ -14933,7 +14933,7 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
           particlesEnabled={perfConfig?.particlesEnabled ?? true}
         />
 
-        {activePlayers && activePlayers.filter(p => (p.dimension || 'overworld').toLowerCase() === (dimension || 'overworld').toLowerCase()).map((p) => (
+        {activePlayers && activePlayers.filter(p => !p.isCompanion && p.role !== 'player_2' && p.id !== 'chatgpt_player_2' && (p.dimension || 'overworld').toLowerCase() === (dimension || 'overworld').toLowerCase()).map((p) => (
           <OtherPlayer
             key={p.id}
             id={p.id}

@@ -606,7 +606,7 @@ describe("INFDEV Mobile APK <-> Render MCP Bridge Client Connection Suite", () =
     return mgr;
   }
 
-  it("1. Completes first connection on open server, sees 114 tools and self OAuth, and tracks states", async () => {
+  it("1. Completes first connection on open server, sees 117 tools and self OAuth, and tracks states", async () => {
     process.env.MCP_OAUTH_PROVIDER = "self";
     process.env.MCP_AUTH_TOKEN = "bridge_master_tok_1";
     process.env.MCP_OAUTH_SECRET = "bridge_test_oauth_secret_32chars_01";
@@ -630,7 +630,7 @@ describe("INFDEV Mobile APK <-> Render MCP Bridge Client Connection Suite", () =
       const healthRes = await cFetch(`${base}/healthz`);
       const healthJson = await healthRes.json();
       assert.equal(healthJson.ok, true);
-      assert.equal(healthJson.toolsCount, 114);
+      assert.equal(healthJson.toolsCount, 117);
       assert.equal(healthJson.oauthMode, "self");
 
       mgr.start();
@@ -1004,7 +1004,7 @@ describe("INFDEV Mobile APK <-> Render MCP Bridge Client Connection Suite", () =
           body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
         })
       ).json();
-      assert.equal(listJson.result?.tools?.length, 114);
+      assert.equal(listJson.result?.tools?.length, 117);
 
       const activeWorldCheck = await (
         await fetch(`${base}/mcp`, {

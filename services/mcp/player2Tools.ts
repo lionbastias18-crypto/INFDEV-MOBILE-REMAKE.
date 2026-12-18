@@ -1,8 +1,38 @@
 import { callRunningGame } from "../mcpCore";
 import type { McpGameBridgeResult } from "../mcpBridge";
+import { CANONICAL_PLAYER_2_ID } from "../player2Service";
 import { infdevExtensions } from "./extensibility";
 import { mcpRegistry } from "./toolRegistry";
 import type { McpToolDefinition, ToolHandlerResult } from "./types";
+
+function validateOptionalPlayer2Id(raw: unknown): ToolHandlerResult | null {
+  if (raw === undefined || raw === null || raw === "") return null;
+  if (typeof raw !== "string") {
+    return {
+      ok: false,
+      error: `playerId must be a string matching '${CANONICAL_PLAYER_2_ID}'`,
+      errorCode: "INVALID_PLAYER_ID",
+      isProtocolInvalidParams: true,
+    };
+  }
+  const trimmed = raw.trim();
+  if (trimmed !== CANONICAL_PLAYER_2_ID) {
+    return {
+      ok: false,
+      error: `Invalid playerId '${trimmed}'. Expected canonical Player 2 ID '${CANONICAL_PLAYER_2_ID}'.`,
+      errorCode: "INVALID_PLAYER_ID",
+      isProtocolInvalidParams: true,
+    };
+  }
+  return null;
+}
+
+const OPTIONAL_PLAYER_2_ID_PROP = {
+  type: "string" as const,
+  minLength: 1,
+  maxLength: 128,
+  description: `Optional Player 2 identifier; when provided must equal '${CANONICAL_PLAYER_2_ID}'.`,
+};
 
 function bridgeResultToToolResult(res: McpGameBridgeResult, fallbackSummary: string): ToolHandlerResult {
   if (!res.ok) {
@@ -48,7 +78,7 @@ export function createPlayer2Tools(): McpToolDefinition[] {
         openWorldHint: false,
       },
       requiredScopes: ["mcp:write", "game:command"],
-      timeoutMs: 8000,
+      timeoutMs: 12000,
       inputSchema: {
         type: "object",
         properties: {
@@ -80,8 +110,8 @@ export function createPlayer2Tools(): McpToolDefinition[] {
         },
         additionalProperties: false,
       },
-      execute: async (args) => {
-        const res = await callRunningGame("join_world", args, 5000);
+      execute: async (args, ctx) => {
+        const res = await callRunningGame("join_world", args, undefined, { signal: ctx.signal });
         return bridgeResultToToolResult(res, "ChatGPT Player 2 joined active world");
       },
     },
@@ -111,8 +141,8 @@ export function createPlayer2Tools(): McpToolDefinition[] {
         },
         additionalProperties: false,
       },
-      execute: async (args) => {
-        const res = await callRunningGame("leave_world", args, 4500);
+      execute: async (args, ctx) => {
+        const res = await callRunningGame("leave_world", args, undefined, { signal: ctx.signal });
         return bridgeResultToToolResult(res, "ChatGPT Player 2 disconnected from world");
       },
     },
@@ -130,14 +160,18 @@ export function createPlayer2Tools(): McpToolDefinition[] {
         openWorldHint: false,
       },
       requiredScopes: ["mcp:read", "game:command"],
-      timeoutMs: 6000,
+      timeoutMs: 8000,
       inputSchema: {
         type: "object",
-        properties: {},
+        properties: {
+          playerId: OPTIONAL_PLAYER_2_ID_PROP,
+        },
         additionalProperties: false,
       },
-      execute: async () => {
-        const res = await callRunningGame("get_player_2_status", {}, 4500);
+      execute: async (args, ctx) => {
+        const err = validateOptionalPlayer2Id(args.playerId);
+        if (err) return err;
+        const res = await callRunningGame("get_player_2_status", args, undefined, { signal: ctx.signal });
         return bridgeResultToToolResult(res, "Fetched Player 2 live status");
       },
     },
@@ -155,14 +189,18 @@ export function createPlayer2Tools(): McpToolDefinition[] {
         openWorldHint: false,
       },
       requiredScopes: ["mcp:read", "game:command"],
-      timeoutMs: 6000,
+      timeoutMs: 8000,
       inputSchema: {
         type: "object",
-        properties: {},
+        properties: {
+          playerId: OPTIONAL_PLAYER_2_ID_PROP,
+        },
         additionalProperties: false,
       },
-      execute: async () => {
-        const res = await callRunningGame("get_player_2_position", {}, 4500);
+      execute: async (args, ctx) => {
+        const err = validateOptionalPlayer2Id(args.playerId);
+        if (err) return err;
+        const res = await callRunningGame("get_player_2_position", args, undefined, { signal: ctx.signal });
         return bridgeResultToToolResult(res, "Fetched Player 2 position");
       },
     },
@@ -180,10 +218,11 @@ export function createPlayer2Tools(): McpToolDefinition[] {
         openWorldHint: false,
       },
       requiredScopes: ["mcp:write", "game:command"],
-      timeoutMs: 8000,
+      timeoutMs: 12000,
       inputSchema: {
         type: "object",
         properties: {
+          playerId: OPTIONAL_PLAYER_2_ID_PROP,
           direction: {
             type: "string",
             enum: ["forward", "backward", "left", "right", "stop"],
@@ -220,7 +259,9 @@ export function createPlayer2Tools(): McpToolDefinition[] {
         },
         additionalProperties: false,
       },
-      execute: async (args) => {
+      execute: async (args, ctx) => {
+        const err = validateOptionalPlayer2Id(args.playerId);
+        if (err) return err;
         const hasDir = typeof args.direction === "string";
         const hasCoords = typeof args.targetX === "number" && typeof args.targetZ === "number";
         if (!hasDir && !hasCoords) {
@@ -230,7 +271,7 @@ export function createPlayer2Tools(): McpToolDefinition[] {
             isProtocolInvalidParams: true,
           };
         }
-        const res = await callRunningGame("move_player_2", args, 5500);
+        const res = await callRunningGame("move_player_2", args, undefined, { signal: ctx.signal });
         return bridgeResultToToolResult(res, "Updated Player 2 movement");
       },
     },
@@ -269,8 +310,8 @@ export function createPlayer2Tools(): McpToolDefinition[] {
         },
         additionalProperties: false,
       },
-      execute: async (args) => {
-        const res = await callRunningGame("follow_player_1", args, 4500);
+      execute: async (args, ctx) => {
+        const res = await callRunningGame("follow_player_1", args, undefined, { signal: ctx.signal });
         return bridgeResultToToolResult(res, "Updated Player 2 follow mode");
       },
     },
@@ -288,7 +329,7 @@ export function createPlayer2Tools(): McpToolDefinition[] {
         openWorldHint: false,
       },
       requiredScopes: ["mcp:write", "game:command"],
-      timeoutMs: 6000,
+      timeoutMs: 8000,
       inputSchema: {
         type: "object",
         properties: {
@@ -301,8 +342,8 @@ export function createPlayer2Tools(): McpToolDefinition[] {
         required: ["mode"],
         additionalProperties: false,
       },
-      execute: async (args) => {
-        const res = await callRunningGame("set_player_2_behavior", args, 4500);
+      execute: async (args, ctx) => {
+        const res = await callRunningGame("set_player_2_behavior", args, undefined, { signal: ctx.signal });
         return bridgeResultToToolResult(res, `Player 2 behavior set to ${args.mode}`);
       },
     },
@@ -320,14 +361,18 @@ export function createPlayer2Tools(): McpToolDefinition[] {
         openWorldHint: false,
       },
       requiredScopes: ["mcp:read", "game:command"],
-      timeoutMs: 6000,
+      timeoutMs: 8000,
       inputSchema: {
         type: "object",
-        properties: {},
+        properties: {
+          playerId: OPTIONAL_PLAYER_2_ID_PROP,
+        },
         additionalProperties: false,
       },
-      execute: async () => {
-        const res = await callRunningGame("get_player_2_inventory", {}, 4500);
+      execute: async (args, ctx) => {
+        const err = validateOptionalPlayer2Id(args.playerId);
+        if (err) return err;
+        const res = await callRunningGame("get_player_2_inventory", args, undefined, { signal: ctx.signal });
         return bridgeResultToToolResult(res, "Fetched Player 2 inventory");
       },
     },
@@ -345,10 +390,11 @@ export function createPlayer2Tools(): McpToolDefinition[] {
         openWorldHint: false,
       },
       requiredScopes: ["mcp:write", "game:command"],
-      timeoutMs: 8000,
+      timeoutMs: 12000,
       inputSchema: {
         type: "object",
         properties: {
+          playerId: OPTIONAL_PLAYER_2_ID_PROP,
           action: {
             type: "string",
             enum: ["break_block", "place_block", "interact", "attack_entity", "eat"],
@@ -364,7 +410,9 @@ export function createPlayer2Tools(): McpToolDefinition[] {
         required: ["action"],
         additionalProperties: false,
       },
-      execute: async (args) => {
+      execute: async (args, ctx) => {
+        const err = validateOptionalPlayer2Id(args.playerId);
+        if (err) return err;
         const act = String(args.action || "");
         if (act === "break_block" || act === "place_block" || act === "interact") {
           if (
@@ -382,7 +430,7 @@ export function createPlayer2Tools(): McpToolDefinition[] {
             };
           }
         }
-        const res = await callRunningGame("player_2_interact", args, 5500);
+        const res = await callRunningGame("player_2_interact", args, undefined, { signal: ctx.signal });
         return bridgeResultToToolResult(res, `Player 2 action '${act}' confirmed`);
       },
     },
@@ -400,10 +448,11 @@ export function createPlayer2Tools(): McpToolDefinition[] {
         openWorldHint: false,
       },
       requiredScopes: ["mcp:read", "game:command"],
-      timeoutMs: 6000,
+      timeoutMs: 8000,
       inputSchema: {
         type: "object",
         properties: {
+          playerId: OPTIONAL_PLAYER_2_ID_PROP,
           limit: {
             type: "integer",
             minimum: 1,
@@ -413,8 +462,10 @@ export function createPlayer2Tools(): McpToolDefinition[] {
         },
         additionalProperties: false,
       },
-      execute: async (args) => {
-        const res = await callRunningGame("get_player_2_memory", args, 4500);
+      execute: async (args, ctx) => {
+        const err = validateOptionalPlayer2Id(args.playerId);
+        if (err) return err;
+        const res = await callRunningGame("get_player_2_memory", args, undefined, { signal: ctx.signal });
         return bridgeResultToToolResult(res, "Fetched Player 2 memory");
       },
     },

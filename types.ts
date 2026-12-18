@@ -618,6 +618,11 @@ export interface WorldWaypoint {
 
 export interface ActivePlayerInfo {
   id: string;
+  sessionId?: string;
+  entityType?: 'player';
+  role?: 'player_1' | 'player_2' | 'remote_peer';
+  isLocal?: boolean;
+  isCompanion?: boolean;
   name: string;
   pos: Vector3D;
   yaw?: number;
@@ -787,6 +792,9 @@ export interface Player2MemoryEntry {
 }
 
 export interface Player2PersistedSnapshot {
+  playerId?: string;
+  sessionId?: string;
+  entityType?: 'player';
   wasJoined?: boolean;
   behaviorMode: Player2BehaviorMode;
   appearance: Player2AppearanceConfig;

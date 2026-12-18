@@ -1,9 +1,16 @@
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
-import { getBridgeStatus, getBridgeTelemetry } from "../mcpBridge";
+import { getBridgeStatus, getBridgeTelemetry, hasActiveBridgeClient } from "../mcpBridge";
+import { callRunningGame } from "../mcpCore";
+import { multiplayerRegistry } from "../multiplayerAuthority";
 import { getAuth0Audience, resolveMcpOAuthConfig } from "../serverSecurity";
 import { mcpAudit } from "./auditAndConfirm";
+import {
+  getUnifiedConnectionDetectorReport,
+  recordMcpProbeResult,
+  recoverConnectionDetectorState,
+} from "./connectionDetector";
 import { infdevExtensions } from "./extensibility";
 import {
   executeGoogleSearch,
@@ -266,6 +273,207 @@ export function createBuiltinMcpTools(): McpToolDefinition[] {
               averageLatencyMs: bridgeTel.averageLatencyMs,
             },
           },
+        };
+      },
+    },
+    {
+      name: "get_connection_detector_status",
+      version: "1.0.0",
+      category: "diagnostics",
+      description:
+        "Returns unified real-time connection state ('connected' | 'disconnected' | 'authorizing' | 'error') for ChatGPT/MCP, Game Bridge, and OAuth SELF without false positives.",
+      annotations: {
+        title: "Get Connection Detector Status",
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+      requiredScopes: ["mcp:read"],
+      timeoutMs: 8000,
+      inputSchema: {
+        type: "object",
+        properties: {
+          runProbe: {
+            type: "boolean",
+            description: "When true, runs a live lightweight probe against the Game Bridge when connected and updates responsiveness tracking.",
+          },
+        },
+        additionalProperties: false,
+      },
+      execute: async (args, ctx) => {
+        let probe: { executed: boolean; ok: boolean; latencyMs: number; error?: string } | null = null;
+        if (Boolean(args.runProbe)) {
+          const startedAt = Date.now();
+          if (hasActiveBridgeClient()) {
+            const res = await callRunningGame("get_world_state", {}, 5000, { signal: ctx.signal });
+            const latencyMs = Date.now() - startedAt;
+            recordMcpProbeResult(res.ok, latencyMs, res.ok ? undefined : res.error || res.errorCode);
+            probe = {
+              executed: true,
+              ok: res.ok,
+              latencyMs,
+              ...(res.ok ? {} : { error: res.error || res.errorCode || "probe_failed" }),
+            };
+          } else {
+            const latencyMs = Date.now() - startedAt;
+            probe = {
+              executed: false,
+              ok: false,
+              latencyMs,
+              error: "No active Game Bridge client connected",
+            };
+          }
+        }
+        const report = getUnifiedConnectionDetectorReport();
+        return {
+          ok: true,
+          summaryText: `Detector overall=${report.overallState} (chatgpt=${report.chatgpt.state}, bridge=${report.gameBridge.state}, oauth=${report.oauth.state})`,
+          data: {
+            ...report,
+            ...(probe ? { probe } : {}),
+          },
+        };
+      },
+    },
+    {
+      name: "diagnose_game_bridge",
+      version: "1.0.0",
+      category: "diagnostics",
+      description:
+        "Inspects detailed Game Bridge health, ACK/execution latencies, pending and UNKNOWN commands, detector state, and optionally triggers safe state recovery.",
+      annotations: {
+        title: "Diagnose Game Bridge",
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+      requiredScopes: ["mcp:read"],
+      timeoutMs: 8000,
+      inputSchema: {
+        type: "object",
+        properties: {
+          attemptRecovery: {
+            type: "boolean",
+            description: "When true, prunes idle MCP sessions and expired OAuth artifacts and resets consecutive failure streak.",
+          },
+        },
+        additionalProperties: false,
+      },
+      execute: async (args) => {
+        const recovery = Boolean(args.attemptRecovery) ? recoverConnectionDetectorState() : null;
+        const status = getBridgeStatus();
+        const telemetry = getBridgeTelemetry();
+        const detector = recovery ? recovery.report : getUnifiedConnectionDetectorReport();
+        const recentCommands = telemetry.recentCommands || [];
+        const unknownOrFailed = recentCommands.filter((c) => c.state === "UNKNOWN" || c.state === "FAILED");
+        const pending = recentCommands.filter((c) => c.state === "DISPATCHED" || c.state === "RECEIVED");
+
+        return {
+          ok: true,
+          summaryText: `Game Bridge state=${detector.gameBridge.state}, pending=${status.pendingCount}, unknownOrFailed=${unknownOrFailed.length}`,
+          data: {
+            gameBridgeDetector: detector.gameBridge,
+            overallState: detector.overallState,
+            bridgeStatus: status,
+            telemetry: {
+              commandsDispatched: telemetry.commandsDispatched,
+              commandsAcked: telemetry.commandsAcked,
+              commandsSuccessful: telemetry.commandsSuccessful,
+              commandsFailed: telemetry.commandsFailed,
+              commandsTimedOut: telemetry.commandsTimedOut,
+              lateAcksAccepted: telemetry.lateAcksAccepted,
+              lateResultsAccepted: telemetry.lateResultsAccepted,
+              executedWithoutAck: telemetry.executedWithoutAck,
+              duplicateAcksIgnored: telemetry.duplicateAcksIgnored,
+              duplicateResultsIgnored: telemetry.duplicateResultsIgnored,
+              averageAckLatencyMs: telemetry.averageAckLatencyMs,
+              averageLatencyMs: telemetry.averageLatencyMs,
+            },
+            pendingCommands: pending.slice(0, 15),
+            recentUnknownOrFailedCommands: unknownOrFailed.slice(0, 15),
+            connectedPlayers: multiplayerRegistry.getAllConnectedPlayers(),
+            recommendedActions: detector.recommendedActions,
+            ...(recovery
+              ? {
+                  recovery: {
+                    prunedSessions: recovery.prunedSessions,
+                    prunedOAuthArtifacts: recovery.prunedOAuthArtifacts,
+                    clearedToolErrorStreak: recovery.clearedToolErrorStreak,
+                  },
+                }
+              : {}),
+          },
+        };
+      },
+    },
+    {
+      name: "get_player_info",
+      version: "1.0.0",
+      category: "diagnostics",
+      description:
+        "Looks up canonical player metadata (Player 1, ChatGPT Player 2, or remote peer) by exact playerId or sessionId with strict validation.",
+      annotations: {
+        title: "Get Player Info",
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+      requiredScopes: ["mcp:read"],
+      timeoutMs: 7000,
+      inputSchema: {
+        type: "object",
+        properties: {
+          playerId: {
+            type: "string",
+            minLength: 1,
+            maxLength: 128,
+            description: "Exact playerId or sessionId (for example 'chatgpt_player_2' or Player 1 ID).",
+          },
+        },
+        required: ["playerId"],
+        additionalProperties: false,
+      },
+      execute: async (args, ctx) => {
+        const playerId = String(args.playerId || "").trim();
+        if (!playerId) {
+          return {
+            ok: false,
+            error: "playerId must be a non-empty string",
+            isProtocolInvalidParams: true,
+          };
+        }
+        if (hasActiveBridgeClient()) {
+          const live = await callRunningGame("get_player_info", { playerId }, 5000, { signal: ctx.signal });
+          if (live.ok && live.data) {
+            return {
+              ok: true,
+              summaryText: `Loaded live info for player "${playerId}"`,
+              data: { source: "live_bridge", ...(live.data as Record<string, any>) },
+            };
+          }
+          if (live.errorCode === "PLAYER_NOT_FOUND") {
+            return {
+              ok: false,
+              error: live.error || `Player "${playerId}" was not found`,
+              errorCode: "PLAYER_NOT_FOUND",
+            };
+          }
+        }
+        const cached = multiplayerRegistry.getPlayerById(playerId);
+        if (cached) {
+          return {
+            ok: true,
+            summaryText: `Loaded cached registry info for player "${playerId}"`,
+            data: { source: "registry_cache", player: cached },
+          };
+        }
+        return {
+          ok: false,
+          error: `Player "${playerId}" was not found in active world or registry`,
+          errorCode: "PLAYER_NOT_FOUND",
         };
       },
     },

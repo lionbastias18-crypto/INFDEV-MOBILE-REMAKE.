@@ -28,7 +28,17 @@ export type Player2CommandType =
       requestedAt: number;
     };
 
+export const CANONICAL_PLAYER_2_ID = "chatgpt_player_2";
+
 export interface Player2RuntimeSnapshot {
+  id: string;
+  playerId: string;
+  sessionId: string;
+  entityType: "player";
+  role: "player_2";
+  isLocal: true;
+  isCompanion: true;
+  connected: boolean;
   joined: boolean;
   worldId: string | null;
   worldName: string | null;
@@ -81,8 +91,30 @@ const DEFAULT_STARTER_INVENTORY: Record<number, number> = {
 
 const MAX_MEMORY_ENTRIES = 100;
 const WORLD_P2_STORAGE_PREFIX = "infdev_p2_world_snapshot_v1:";
+const P2_SESSION_STORAGE_KEY = "infdev_p2_persistent_session_id_v1";
+
+function createOrLoadPlayer2SessionId(): string {
+  if (typeof window !== "undefined") {
+    try {
+      const existing = window.localStorage?.getItem(P2_SESSION_STORAGE_KEY)?.trim();
+      if (existing && existing.length >= 8 && existing.length <= 128) {
+        return existing;
+      }
+      const next = `p2sess_${typeof crypto !== "undefined" && typeof crypto.randomUUID === "function" ? crypto.randomUUID() : `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`}`;
+      window.localStorage?.setItem(P2_SESSION_STORAGE_KEY, next);
+      return next;
+    } catch {}
+  }
+  const fallbackRand =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  return `p2sess_${fallbackRand}`;
+}
 
 export class Player2Service {
+  private readonly playerId = CANONICAL_PLAYER_2_ID;
+  private sessionId = createOrLoadPlayer2SessionId();
   private joined = false;
   private worldId: string | null = null;
   private worldName: string | null = null;
@@ -291,6 +323,14 @@ export class Player2Service {
     const heldCount = this.inventory[this.selectedItemId] ?? 0;
 
     return {
+      id: this.playerId,
+      playerId: this.playerId,
+      sessionId: this.sessionId,
+      entityType: "player",
+      role: "player_2",
+      isLocal: true,
+      isCompanion: true,
+      connected: this.joined,
       joined: this.joined,
       worldId: this.worldId,
       worldName: this.worldName,
@@ -817,6 +857,9 @@ export class Player2Service {
 
   public toPersistedSnapshot(): Player2PersistedSnapshot {
     return {
+      playerId: this.playerId,
+      sessionId: this.sessionId,
+      entityType: "player",
       wasJoined: this.joined,
       behaviorMode: this.behaviorMode,
       appearance: {
@@ -838,6 +881,14 @@ export class Player2Service {
 
   public restorePersistedSnapshot(snap: Player2PersistedSnapshot): void {
     if (!snap || typeof snap !== "object") return;
+    if (typeof snap.sessionId === "string" && snap.sessionId.trim().length >= 8) {
+      this.sessionId = snap.sessionId.trim().slice(0, 128);
+      if (typeof window !== "undefined") {
+        try {
+          window.localStorage?.setItem(P2_SESSION_STORAGE_KEY, this.sessionId);
+        } catch {}
+      }
+    }
     if (snap.behaviorMode === "autonomous" || snap.behaviorMode === "orders") {
       this.behaviorMode = snap.behaviorMode;
     }

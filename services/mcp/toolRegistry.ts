@@ -1,5 +1,6 @@
 import { checkRateLimit } from "../serverSecurity";
 import { mcpAudit } from "./auditAndConfirm";
+import { recordMcpToolOutcome } from "./connectionDetector";
 import {
   JsonSchemaProperty,
   McpAuthContext,
@@ -428,6 +429,14 @@ class McpRegistry {
       const outcome = await Promise.race([tool.execute(normalizedArgs, scopedCtx), timeoutPromise]);
       const durationMs = Date.now() - startedAt;
 
+      recordMcpToolOutcome({
+        toolName,
+        ok: outcome.ok,
+        durationMs,
+        error: outcome.ok ? undefined : outcome.error,
+        errorCode: outcome.ok ? undefined : outcome.errorCode,
+      });
+
       mcpAudit.recordAudit({
         sessionId: ctx.sessionId,
         subject: ctx.auth.subject,
@@ -445,6 +454,14 @@ class McpRegistry {
     } catch (err) {
       const durationMs = Date.now() - startedAt;
       const message = err instanceof Error ? err.message : String(err || "Tool execution failed");
+      const errorCode = execController.signal.aborted ? "CANCELLED_OR_TIMEOUT" : "TOOL_EXECUTION_ERROR";
+      recordMcpToolOutcome({
+        toolName,
+        ok: false,
+        durationMs,
+        error: message,
+        errorCode,
+      });
       mcpAudit.recordAudit({
         sessionId: ctx.sessionId,
         subject: ctx.auth.subject,
@@ -458,7 +475,7 @@ class McpRegistry {
       return {
         ok: false,
         error: message,
-        errorCode: execController.signal.aborted ? "CANCELLED_OR_TIMEOUT" : "TOOL_EXECUTION_ERROR",
+        errorCode,
       };
     } finally {
       if (timer) clearTimeout(timer);

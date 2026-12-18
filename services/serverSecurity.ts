@@ -238,7 +238,7 @@ export function getPublicBaseUrl(req: Request): string {
     ? rawHost
     : "localhost:3000";
 
-  return `${proto}://${safeHost}`;
+  return `${proto}://${safeHost}`.replace(/\/+$/, "");
 }
 
 export function getMcpPairingCode(): string {

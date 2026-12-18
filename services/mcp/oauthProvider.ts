@@ -36,12 +36,14 @@ const SUPPORTED_SCOPES: ToolScope[] = [
   "game:command",
 ];
 
+type TokenEndpointAuthMethod = "none" | "client_secret_post" | "client_secret_basic";
+
 interface RegisteredOAuthClient {
   clientId: string;
   clientName: string;
   redirectUris: string[];
   grantTypes: string[];
-  tokenEndpointAuthMethod: "none" | "client_secret_post";
+  tokenEndpointAuthMethod: TokenEndpointAuthMethod;
   clientSecretHash?: string;
   createdAt: number;
 }
@@ -53,6 +55,7 @@ interface PendingAuthCode {
   codeChallenge: string;
   scope: string;
   subject: string;
+  resource?: string;
   expiresAt: number;
 }
 
@@ -83,7 +86,7 @@ interface SealedClientPayload {
   cid: string;
   n: string;
   r: string[];
-  m: "none" | "client_secret_post";
+  m: TokenEndpointAuthMethod;
   sh?: string;
   iat: number;
 }
@@ -106,6 +109,60 @@ const revokedJtis = new Map<string, number>();
 
 let stateLoadedFromDisk = false;
 let diskPersistenceEnabled = true;
+
+// Lightweight detector telemetry (never stores tokens, secrets, codes, or pairing values)
+let lastRegisterAt: number | null = null;
+let lastAuthorizeStartedAt: number | null = null;
+let lastTokenIssuedAt: number | null = null;
+let lastAuthErrorAt: number | null = null;
+let lastAuthError: string | null = null;
+
+function recordOAuthErrorSignal(code: string): void {
+  lastAuthErrorAt = Date.now();
+  lastAuthError = String(code || "oauth_error").slice(0, 80);
+}
+
+function normalizeUrlNoTrailingSlash(raw: string): string {
+  return String(raw || "").trim().replace(/\/+$/, "");
+}
+
+function isAllowedResourceUri(rawResource: string, baseUrl: string): boolean {
+  if (!rawResource || !rawResource.trim()) return true;
+  const normalized = normalizeUrlNoTrailingSlash(rawResource);
+  const expectedMcp = normalizeUrlNoTrailingSlash(`${baseUrl}/mcp`);
+  const expectedBase = normalizeUrlNoTrailingSlash(baseUrl);
+  return normalized === expectedMcp || normalized === expectedBase;
+}
+
+function applyOAuthCors(res: Response): void {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, Accept");
+}
+
+export function getOAuthDetectorSignals() {
+  pruneMaps();
+  return {
+    lastRegisterAt,
+    lastAuthorizeStartedAt,
+    lastTokenIssuedAt,
+    lastAuthErrorAt,
+    lastAuthError,
+    pendingAuthCodesCount: authCodes.size,
+    registeredClientsCount: registeredClients.size,
+    activeRefreshTokensCount: refreshTokens.size,
+  };
+}
+
+export function pruneExpiredOAuthArtifacts(): number {
+  ensureStateLoaded();
+  const before =
+    authCodes.size + refreshTokens.size + seenRefreshHashes.size + revokedFamilies.size + revokedJtis.size;
+  pruneMaps();
+  const after =
+    authCodes.size + refreshTokens.size + seenRefreshHashes.size + revokedFamilies.size + revokedJtis.size;
+  return Math.max(0, before - after);
+}
 
 function getStateFilePath(): string {
   const configured = process.env.MCP_OAUTH_STATE_FILE?.trim();
@@ -333,9 +390,16 @@ function unsealClientRegistration(clientId: string): RegisteredOAuthClient | nul
     if (payload.v !== 1 || !Array.isArray(payload.r) || payload.r.length === 0) return null;
     const validUris = payload.r.filter((u) => typeof u === "string" && isAllowedRedirectUri(u));
     if (validUris.length === 0) return null;
-    const method: "none" | "client_secret_post" =
-      payload.m === "client_secret_post" ? "client_secret_post" : "none";
-    if (method === "client_secret_post" && (!payload.sh || typeof payload.sh !== "string")) return null;
+    const method: TokenEndpointAuthMethod =
+      payload.m === "client_secret_post" || payload.m === "client_secret_basic"
+        ? payload.m
+        : "none";
+    if (
+      (method === "client_secret_post" || method === "client_secret_basic") &&
+      (!payload.sh || typeof payload.sh !== "string")
+    ) {
+      return null;
+    }
 
     return {
       clientId,
@@ -412,23 +476,37 @@ function hashSha256(value: string): string {
   return crypto.createHash("sha256").update(value, "utf8").digest("hex");
 }
 
-function extractClientSecretFromRequest(req: Request, body: Record<string, any>): string {
-  if (typeof body.client_secret === "string" && body.client_secret.trim()) {
-    return body.client_secret.trim();
-  }
+function extractClientCredentialsFromRequest(
+  req: Request,
+  body: Record<string, any>
+): { clientId: string; clientSecret: string; authScheme: "body" | "basic" | "none" } {
+  const bodyClientId = typeof body.client_id === "string" ? body.client_id.trim() : "";
+  const bodySecret = typeof body.client_secret === "string" ? body.client_secret.trim() : "";
   const authHeader = String(req.headers.authorization || "").trim();
+
   if (/^Basic\s+/i.test(authHeader)) {
     try {
       const decoded = Buffer.from(authHeader.replace(/^Basic\s+/i, ""), "base64").toString("utf8");
       const sep = decoded.indexOf(":");
       if (sep !== -1) {
-        return decodeURIComponent(decoded.slice(sep + 1));
+        const basicId = decodeURIComponent(decoded.slice(0, sep)).trim();
+        const basicSecret = decodeURIComponent(decoded.slice(sep + 1));
+        return {
+          clientId: bodyClientId || basicId,
+          clientSecret: bodySecret || basicSecret,
+          authScheme: "basic",
+        };
       }
     } catch {
-      return "";
+      return { clientId: bodyClientId, clientSecret: "", authScheme: "basic" };
     }
   }
-  return "";
+
+  return {
+    clientId: bodyClientId,
+    clientSecret: bodySecret,
+    authScheme: bodySecret ? "body" : "none",
+  };
 }
 
 function issueAccessToken(options: {
@@ -489,8 +567,18 @@ export function verifySelfOAuthAccessToken(
     if (payload.token_provider !== "infdev_self_oauth") return null;
     if (typeof payload.iss !== "string" || !payload.iss.trim()) return null;
     if (typeof payload.aud !== "string" || !payload.aud.trim()) return null;
-    if (options?.expectedIssuer && payload.iss !== options.expectedIssuer) return null;
-    if (options?.expectedAudience && payload.aud !== options.expectedAudience) return null;
+    if (
+      options?.expectedIssuer &&
+      normalizeUrlNoTrailingSlash(payload.iss) !== normalizeUrlNoTrailingSlash(options.expectedIssuer)
+    ) {
+      return null;
+    }
+    if (
+      options?.expectedAudience &&
+      normalizeUrlNoTrailingSlash(payload.aud) !== normalizeUrlNoTrailingSlash(options.expectedAudience)
+    ) {
+      return null;
+    }
     if (typeof payload.sub !== "string" || !payload.sub.trim()) return null;
     if (typeof payload.jti !== "string" || !payload.jti.trim()) return null;
 
@@ -529,7 +617,7 @@ export function revokeAccessToken(
 }
 
 export function getAuthorizationServerMetadata(req: Request) {
-  const baseUrl = getPublicBaseUrl(req);
+  const baseUrl = normalizeUrlNoTrailingSlash(getPublicBaseUrl(req));
   return {
     issuer: baseUrl,
     authorization_endpoint: `${baseUrl}/oauth/authorize`,
@@ -539,7 +627,7 @@ export function getAuthorizationServerMetadata(req: Request) {
     scopes_supported: SUPPORTED_SCOPES,
     response_types_supported: ["code"],
     grant_types_supported: ["authorization_code", "refresh_token"],
-    token_endpoint_auth_methods_supported: ["none", "client_secret_post"],
+    token_endpoint_auth_methods_supported: ["none", "client_secret_post", "client_secret_basic"],
     code_challenge_methods_supported: ["S256"],
     service_documentation: `${baseUrl}/mcp`,
   };
@@ -662,7 +750,9 @@ function pruneMaps() {
 }
 
 export function handleOAuthRegister(req: Request, res: Response) {
+  applyOAuthCors(res);
   if (!isSelfOAuthEnabled()) {
+    recordOAuthErrorSignal("server_unavailable");
     return res.status(503).json({
       error: "server_unavailable",
       error_description: "Configure MCP_AUTH_TOKEN or MCP_PAIRING_CODE to enable self-hosted OAuth registration.",
@@ -682,6 +772,7 @@ export function handleOAuthRegister(req: Request, res: Response) {
     (u: unknown): u is string => typeof u === "string" && isAllowedRedirectUri(u)
   );
   if (validUris.length === 0) {
+    recordOAuthErrorSignal("invalid_redirect_uri");
     return res.status(400).json({
       error: "invalid_redirect_uri",
       error_description: "At least one valid HTTPS (or localhost) redirect_uri is required.",
@@ -691,17 +782,22 @@ export function handleOAuthRegister(req: Request, res: Response) {
   const requestedAuthMethod = typeof body.token_endpoint_auth_method === "string"
     ? body.token_endpoint_auth_method.trim()
     : "none";
-  if (requestedAuthMethod !== "none" && requestedAuthMethod !== "client_secret_post") {
+  if (
+    requestedAuthMethod !== "none" &&
+    requestedAuthMethod !== "client_secret_post" &&
+    requestedAuthMethod !== "client_secret_basic"
+  ) {
+    recordOAuthErrorSignal("invalid_client_metadata");
     return res.status(400).json({
       error: "invalid_client_metadata",
-      error_description: "Unsupported token_endpoint_auth_method; supported: none, client_secret_post.",
+      error_description:
+        "Unsupported token_endpoint_auth_method; supported: none, client_secret_post, client_secret_basic.",
     });
   }
 
-  const authMethod: "none" | "client_secret_post" = requestedAuthMethod;
-  const clientSecret = authMethod === "client_secret_post"
-    ? `mcps_${crypto.randomBytes(24).toString("hex")}`
-    : undefined;
+  const authMethod: TokenEndpointAuthMethod = requestedAuthMethod;
+  const needsSecret = authMethod === "client_secret_post" || authMethod === "client_secret_basic";
+  const clientSecret = needsSecret ? `mcps_${crypto.randomBytes(24).toString("hex")}` : undefined;
   const clientSecretHash = clientSecret ? hashSha256(clientSecret) : undefined;
 
   const clientName = typeof body.client_name === "string" && body.client_name.trim()
@@ -724,6 +820,7 @@ export function handleOAuthRegister(req: Request, res: Response) {
   };
 
   registeredClients.set(sealedClientId, clientRecord);
+  lastRegisterAt = createdAt;
   persistStateToDisk();
 
   return res.status(201).json({
@@ -734,6 +831,7 @@ export function handleOAuthRegister(req: Request, res: Response) {
     grant_types: ["authorization_code", "refresh_token"],
     response_types: ["code"],
     token_endpoint_auth_method: authMethod,
+    scope: SUPPORTED_SCOPES.filter((s) => s !== "mcp:admin").join(" "),
   });
 }
 
@@ -747,23 +845,44 @@ export function handleOAuthAuthorizeGet(req: Request, res: Response) {
   const state = String(req.query.state || "").trim();
   const codeChallenge = String(req.query.code_challenge || "").trim();
   const codeChallengeMethod = String(req.query.code_challenge_method || "S256").trim();
+  const resourceParam = typeof req.query.resource === "string" ? req.query.resource.trim() : "";
   const scopeList = parseScopes(typeof req.query.scope === "string" ? req.query.scope : undefined);
+  const baseUrl = normalizeUrlNoTrailingSlash(getPublicBaseUrl(req));
 
   if (state.length > 512) {
+    recordOAuthErrorSignal("invalid_state");
     return res.status(400).send("Authorization state exceeds maximum length.");
   }
 
   const client = resolveRegisteredClient(clientId);
   if (!client || !client.redirectUris.includes(redirectUri)) {
+    recordOAuthErrorSignal("invalid_client_or_redirect");
     return res.status(400).send("Unknown client_id or unregistered redirect_uri.");
   }
   if (responseType !== "code") {
-    return res.status(400).send("Unsupported response_type; expected 'code'.");
+    recordOAuthErrorSignal("unsupported_response_type");
+    const errUrl = new URL(redirectUri);
+    errUrl.searchParams.set("error", "unsupported_response_type");
+    if (state) errUrl.searchParams.set("state", state);
+    return res.redirect(302, errUrl.toString());
   }
   if (!isValidPkceChallenge(codeChallenge) || codeChallengeMethod !== "S256") {
-    return res.status(400).send("PKCE S256 code_challenge is required.");
+    recordOAuthErrorSignal("invalid_pkce");
+    const errUrl = new URL(redirectUri);
+    errUrl.searchParams.set("error", "invalid_request");
+    errUrl.searchParams.set("error_description", "PKCE S256 code_challenge is required.");
+    if (state) errUrl.searchParams.set("state", state);
+    return res.redirect(302, errUrl.toString());
+  }
+  if (resourceParam && !isAllowedResourceUri(resourceParam, baseUrl)) {
+    recordOAuthErrorSignal("invalid_target");
+    const errUrl = new URL(redirectUri);
+    errUrl.searchParams.set("error", "invalid_target");
+    if (state) errUrl.searchParams.set("state", state);
+    return res.redirect(302, errUrl.toString());
   }
 
+  lastAuthorizeStartedAt = Date.now();
   const csrfToken = createCsrfToken(clientId, state);
   const scopeStr = scopeList.join(" ");
 
@@ -798,6 +917,7 @@ export function handleOAuthAuthorizeGet(req: Request, res: Response) {
       <input type="hidden" name="state" value="${escapeHtml(state)}" />
       <input type="hidden" name="code_challenge" value="${escapeHtml(codeChallenge)}" />
       <input type="hidden" name="scope" value="${escapeHtml(scopeStr)}" />
+      <input type="hidden" name="resource" value="${escapeHtml(resourceParam)}" />
       <input type="hidden" name="csrf_token" value="${escapeHtml(csrfToken)}" />
       <label for="secret">Server Access Token or Pairing Code</label>
       <input id="secret" name="access_secret" type="password" autocomplete="off" required placeholder="MCP_AUTH_TOKEN or MCP_PAIRING_CODE" />
@@ -826,15 +946,23 @@ export function handleOAuthAuthorizePost(req: Request, res: Response) {
   const codeChallenge = String(body.code_challenge || "").trim();
   const csrfToken = String(body.csrf_token || "").trim();
   const accessSecret = String(body.access_secret || "").trim();
+  const resourceParam = typeof body.resource === "string" ? body.resource.trim() : "";
   const requestedScopes = parseScopes(typeof body.scope === "string" ? body.scope : undefined);
+  const baseUrl = normalizeUrlNoTrailingSlash(getPublicBaseUrl(req));
 
   if (!verifyCsrfToken(csrfToken, clientId, state)) {
+    recordOAuthErrorSignal("invalid_csrf");
     return res.status(403).send("Invalid or expired authorization form token.");
   }
 
   const client = resolveRegisteredClient(clientId);
   if (!client || !client.redirectUris.includes(redirectUri) || !isValidPkceChallenge(codeChallenge)) {
+    recordOAuthErrorSignal("invalid_authorize_post");
     return res.status(400).send("Invalid OAuth authorization request.");
+  }
+  if (resourceParam && !isAllowedResourceUri(resourceParam, baseUrl)) {
+    recordOAuthErrorSignal("invalid_target");
+    return res.status(400).send("Invalid resource parameter.");
   }
 
   const configuredToken = getMcpAuthToken();
@@ -843,7 +971,12 @@ export function handleOAuthAuthorizePost(req: Request, res: Response) {
   const isPairingValid = Boolean(configuredPairing && accessSecret && timingSafeEqualStrings(accessSecret, configuredPairing));
 
   if (!isTokenValid && !isPairingValid) {
-    return res.status(401).send("Invalid server access token or pairing code.");
+    recordOAuthErrorSignal("invalid_access_secret");
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+    res.setHeader("Cache-Control", "no-store");
+    return res
+      .status(401)
+      .send(`<!DOCTYPE html><html lang="en"><head><meta charset="utf-8" /><title>Authorization Failed</title><style>body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:16px}.card{background:#1e293b;border:1px solid #ef4444;border-radius:12px;max-width:420px;width:100%;padding:24px}h1{margin:0 0 8px;font-size:18px;color:#fca5a5}p{margin:0 0 16px;font-size:14px;color:#cbd5e1}a{display:inline-block;padding:10px 14px;border-radius:8px;background:#334155;color:#f8fafc;text-decoration:none;font-size:13px}</style></head><body><div class="card"><h1>Authorization Denied</h1><p>Invalid server access token or pairing code. Please try again.</p><a href="javascript:history.back()">Back to Authorization</a></div></body></html>`);
   }
 
   // Pairing-code users never receive mcp:admin even if requested in the form payload
@@ -861,6 +994,7 @@ export function handleOAuthAuthorizePost(req: Request, res: Response) {
     codeChallenge,
     scope: effectiveScopeStr,
     subject: isTokenValid ? "oauth_admin_owner" : "oauth_paired_user",
+    ...(resourceParam ? { resource: normalizeUrlNoTrailingSlash(resourceParam) } : {}),
     expiresAt: Date.now() + AUTH_CODE_TTL_MS,
   });
 
@@ -881,7 +1015,9 @@ function revokeRefreshFamily(familyId: string, expiresAtMs: number): void {
 }
 
 export function handleOAuthToken(req: Request, res: Response) {
+  applyOAuthCors(res);
   if (!isSelfOAuthEnabled()) {
+    recordOAuthErrorSignal("server_unavailable");
     return res.status(503).json({ error: "server_unavailable" });
   }
   const ip = getClientIp(req);
@@ -894,28 +1030,41 @@ export function handleOAuthToken(req: Request, res: Response) {
   pruneMaps();
   const body = req.body && typeof req.body === "object" ? req.body : {};
   const grantType = String(body.grant_type || "").trim();
-  const baseUrl = getPublicBaseUrl(req);
+  const baseUrl = normalizeUrlNoTrailingSlash(getPublicBaseUrl(req));
   const audience = `${baseUrl}/mcp`;
+  const clientCreds = extractClientCredentialsFromRequest(req, body);
+  const resourceParam = typeof body.resource === "string" ? body.resource.trim() : "";
+
+  if (resourceParam && !isAllowedResourceUri(resourceParam, baseUrl)) {
+    recordOAuthErrorSignal("invalid_target");
+    return res.status(400).json({ error: "invalid_target", error_description: "Resource URI does not match this MCP server" });
+  }
 
   if (grantType === "authorization_code") {
     const code = String(body.code || "").trim();
     const redirectUri = String(body.redirect_uri || "").trim();
-    const clientId = String(body.client_id || "").trim();
+    const clientId = clientCreds.clientId;
     const codeVerifier = String(body.code_verifier || "").trim();
 
     const rec = authCodes.get(code);
     authCodes.delete(code); // single-use
     if (!rec || Date.now() > rec.expiresAt) {
+      recordOAuthErrorSignal("invalid_grant_code");
       return res.status(400).json({ error: "invalid_grant", error_description: "Authorization code invalid or expired" });
     }
     if (rec.clientId !== clientId || rec.redirectUri !== redirectUri) {
+      recordOAuthErrorSignal("invalid_grant_client_mismatch");
       return res.status(400).json({ error: "invalid_grant", error_description: "client_id or redirect_uri mismatch" });
     }
 
     const client = resolveRegisteredClient(rec.clientId);
-    if (client?.tokenEndpointAuthMethod === "client_secret_post") {
-      const providedSecret = extractClientSecretFromRequest(req, body);
+    if (
+      client?.tokenEndpointAuthMethod === "client_secret_post" ||
+      client?.tokenEndpointAuthMethod === "client_secret_basic"
+    ) {
+      const providedSecret = clientCreds.clientSecret;
       if (!providedSecret || !client.clientSecretHash || !timingSafeEqualStrings(hashSha256(providedSecret), client.clientSecretHash)) {
+        recordOAuthErrorSignal("invalid_client");
         return res.status(401).json({ error: "invalid_client", error_description: "Invalid client_secret" });
       }
     }
@@ -925,6 +1074,7 @@ export function handleOAuthToken(req: Request, res: Response) {
       .update(codeVerifier, "utf8")
       .digest("base64url");
     if (!codeVerifier || !timingSafeEqualStrings(computedChallenge, rec.codeChallenge)) {
+      recordOAuthErrorSignal("invalid_pkce_verifier");
       return res.status(400).json({ error: "invalid_grant", error_description: "PKCE code_verifier verification failed" });
     }
 
@@ -961,6 +1111,9 @@ export function handleOAuthToken(req: Request, res: Response) {
       expiresAt,
     });
     familyGenerations.set(familyId, generation);
+    lastTokenIssuedAt = nowMs;
+    lastAuthError = null;
+    lastAuthErrorAt = null;
     persistStateToDisk();
 
     res.setHeader("Cache-Control", "no-store");
@@ -975,8 +1128,9 @@ export function handleOAuthToken(req: Request, res: Response) {
 
   if (grantType === "refresh_token") {
     const rawRefresh = String(body.refresh_token || "").trim();
-    const clientId = String(body.client_id || "").trim();
+    const clientId = clientCreds.clientId;
     if (!rawRefresh) {
+      recordOAuthErrorSignal("missing_refresh_token");
       return res.status(400).json({ error: "invalid_request", error_description: "refresh_token is required" });
     }
 
@@ -998,6 +1152,7 @@ export function handleOAuthToken(req: Request, res: Response) {
         refreshTokens.delete(refreshHash);
         seenRefreshHashes.set(refreshHash, rec.expiresAt);
         persistStateToDisk();
+        recordOAuthErrorSignal("refresh_expired_or_revoked");
         return res.status(400).json({ error: "invalid_grant", error_description: "Refresh token expired or revoked" });
       }
       effectiveClientId = rec.clientId;
@@ -1008,6 +1163,7 @@ export function handleOAuthToken(req: Request, res: Response) {
       effectiveExpiresAt = rec.expiresAt;
     } else if (unsealed) {
       if (nowMs > unsealed.exp) {
+        recordOAuthErrorSignal("refresh_expired");
         return res.status(400).json({ error: "invalid_grant", error_description: "Refresh token expired" });
       }
       const knownGen = familyGenerations.get(unsealed.fam) || 0;
@@ -1018,6 +1174,7 @@ export function handleOAuthToken(req: Request, res: Response) {
       ) {
         // Replay detected: revoke the entire family immediately
         revokeRefreshFamily(unsealed.fam, unsealed.exp);
+        recordOAuthErrorSignal("refresh_replay_detected");
         return res.status(400).json({ error: "invalid_grant", error_description: "Refresh token replay detected or revoked" });
       }
       // Valid encrypted token issued under current MCP_OAUTH_SECRET recovered across ephemeral restart
@@ -1028,17 +1185,23 @@ export function handleOAuthToken(req: Request, res: Response) {
       effectiveGeneration = unsealed.gen;
       effectiveExpiresAt = unsealed.exp;
     } else {
+      recordOAuthErrorSignal("invalid_refresh_token");
       return res.status(400).json({ error: "invalid_grant", error_description: "Refresh token invalid or expired" });
     }
 
     if (clientId && effectiveClientId !== clientId) {
+      recordOAuthErrorSignal("refresh_client_mismatch");
       return res.status(400).json({ error: "invalid_grant", error_description: "client_id mismatch" });
     }
 
     const client = resolveRegisteredClient(effectiveClientId);
-    if (client?.tokenEndpointAuthMethod === "client_secret_post") {
-      const providedSecret = extractClientSecretFromRequest(req, body);
+    if (
+      client?.tokenEndpointAuthMethod === "client_secret_post" ||
+      client?.tokenEndpointAuthMethod === "client_secret_basic"
+    ) {
+      const providedSecret = clientCreds.clientSecret;
       if (!providedSecret || !client.clientSecretHash || !timingSafeEqualStrings(hashSha256(providedSecret), client.clientSecretHash)) {
+        recordOAuthErrorSignal("invalid_client");
         return res.status(401).json({ error: "invalid_client", error_description: "Invalid client_secret" });
       }
     }
@@ -1080,6 +1243,9 @@ export function handleOAuthToken(req: Request, res: Response) {
       expiresAt: nextExpiresAt,
     });
     familyGenerations.set(effectiveFamily, nextGeneration);
+    lastTokenIssuedAt = nowMs;
+    lastAuthError = null;
+    lastAuthErrorAt = null;
     persistStateToDisk();
 
     res.setHeader("Cache-Control", "no-store");
@@ -1092,16 +1258,18 @@ export function handleOAuthToken(req: Request, res: Response) {
     });
   }
 
+  recordOAuthErrorSignal("unsupported_grant_type");
   return res.status(400).json({ error: "unsupported_grant_type" });
 }
 
 export function handleOAuthRevoke(req: Request, res: Response) {
+  applyOAuthCors(res);
   if (!isSelfOAuthEnabled()) {
     return res.status(503).json({ error: "server_unavailable" });
   }
   ensureStateLoaded();
   const token = String(req.body?.token || "").trim();
-  const baseUrl = getPublicBaseUrl(req);
+  const baseUrl = normalizeUrlNoTrailingSlash(getPublicBaseUrl(req));
   if (token) {
     revokeAccessToken(token, {
       expectedIssuer: baseUrl,
@@ -1167,6 +1335,11 @@ export function simulateSelfOAuthRestartForTests(options: { wipeDisk?: boolean }
   revokedJtis.clear();
   stateLoadedFromDisk = false;
   if (options.wipeDisk) {
+    lastRegisterAt = null;
+    lastAuthorizeStartedAt = null;
+    lastTokenIssuedAt = null;
+    lastAuthErrorAt = null;
+    lastAuthError = null;
     try {
       const fp = getStateFilePath();
       if (fs.existsSync(fp)) fs.unlinkSync(fp);

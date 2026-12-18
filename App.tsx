@@ -185,7 +185,7 @@ import {
   McpClientSnapshot,
   mcpClientManager,
 } from "./services/mcpClientManager";
-import { player2Service, Player2RuntimeSnapshot } from "./services/player2Service";
+import { CANONICAL_PLAYER_2_ID, player2Service, Player2RuntimeSnapshot } from "./services/player2Service";
 import { autonomousAgent, AutonomousAgentStatus } from "./services/autonomousAgent";
 import { autonomousCoordinator, UnifiedTelemetrySnapshot } from "./services/autonomousCoordinator";
 import { autonomousMemory } from "./services/autonomousMemory";
@@ -4622,6 +4622,93 @@ const App: React.FC = () => {
       const params = payload?.params || {};
       if (!requestId || closed) return;
 
+      const validateOptionalP2PlayerId = async (p2Snap: Player2RuntimeSnapshot): Promise<boolean> => {
+        const rawPid = params?.playerId;
+        if (rawPid === undefined || rawPid === null || rawPid === "") return true;
+        if (typeof rawPid !== "string") {
+          await send({
+            ok: false,
+            error: `Invalid playerId type. Expected '${CANONICAL_PLAYER_2_ID}'.`,
+            errorCode: "INVALID_PLAYER_ID",
+          });
+          return false;
+        }
+        const trimmed = rawPid.trim();
+        if (trimmed !== CANONICAL_PLAYER_2_ID && trimmed !== p2Snap.sessionId) {
+          await send({
+            ok: false,
+            error: `Invalid playerId '${trimmed}'. Expected '${CANONICAL_PLAYER_2_ID}'.`,
+            errorCode: "INVALID_PLAYER_ID",
+          });
+          return false;
+        }
+        return true;
+      };
+
+      const buildCanonicalPlayersSnapshot = () => {
+        const live = liveBridgeStateRef.current;
+        const pState = voxelActionsRef.current?.getPlayerState?.();
+        const pSnap = pState?.position;
+        const pRot = pState?.camera ? { yaw: pState.camera.yawDeg, pitch: pState.camera.pitchDeg } : undefined;
+        const localPos = pSnap ? { x: pSnap.x, y: pSnap.y, z: pSnap.z } : activePlayerPosRef.current;
+        const localId = multiplayerUserIdRef.current || activeSession || "local";
+        const localPlayer = {
+          id: localId,
+          playerId: localId,
+          sessionId: activeSession || localId,
+          entityType: "player" as const,
+          role: "player_1" as const,
+          name: live.currentUser || googleAccountSummaryRef.current?.displayName || "Player",
+          isLocal: true,
+          isCompanion: false,
+          connected: true,
+          dimension: live.dimension,
+          pos: localPos,
+          position: localPos,
+          ...(pRot ? { rotation: pRot } : {}),
+        };
+        const peers = (live.activePlayers || []).map((p) => ({
+          id: p.id,
+          playerId: p.id,
+          sessionId: p.sessionId || p.id,
+          entityType: "player" as const,
+          role: "remote_peer" as const,
+          name: p.name,
+          isLocal: false,
+          isCompanion: false,
+          connected: true,
+          dimension: p.dimension || live.dimension,
+          pos: p.pos,
+          position: p.pos,
+        }));
+        const p2 = player2Service.getSnapshot();
+        const player2Record = p2.joined
+          ? {
+              id: CANONICAL_PLAYER_2_ID,
+              playerId: CANONICAL_PLAYER_2_ID,
+              sessionId: p2.sessionId,
+              entityType: "player" as const,
+              role: "player_2" as const,
+              name: p2.appearance.name || "ChatGPT",
+              isLocal: true,
+              isCompanion: true,
+              connected: true,
+              behaviorMode: p2.behaviorMode,
+              dimension: p2.dimension,
+              pos: p2.position,
+              position: p2.position,
+              rotation: p2.rotation,
+              health: p2.health,
+            }
+          : null;
+        const players = [
+          localPlayer,
+          ...(player2Record ? [player2Record] : []),
+          ...peers,
+        ];
+        return { localPlayer, player2Record, peers, players };
+      };
+
       // Non-blocking read-only & menu-safe telemetry actions execute immediately outside enqueueAction
       if (action === "get_world_state") {
         const activeW = latestSaveDataRef.current.currentWorld;
@@ -4691,8 +4778,59 @@ const App: React.FC = () => {
       }
 
       // Player 2 status/read queries can safely report state in menu or gameplay without blocking on enqueueAction
+      if (action === "get_player_info") {
+        const requestedId = typeof params.playerId === "string" ? params.playerId.trim() : "";
+        if (!requestedId) {
+          await send({
+            ok: false,
+            error: "playerId is required and must be a non-empty string",
+            errorCode: "INVALID_PLAYER_ID",
+          });
+          return;
+        }
+        const { localPlayer, player2Record, peers } = buildCanonicalPlayersSnapshot();
+        const p2Snap = player2Service.getSnapshot();
+        if (
+          requestedId === localPlayer.id ||
+          requestedId === localPlayer.sessionId ||
+          requestedId === "local" ||
+          requestedId === "player_1"
+        ) {
+          await send({ ok: true, data: { player: localPlayer } });
+          return;
+        }
+        if (
+          requestedId === CANONICAL_PLAYER_2_ID ||
+          requestedId === "player_2" ||
+          requestedId === p2Snap.sessionId
+        ) {
+          if (!player2Record) {
+            await send({
+              ok: false,
+              error: `Player "${requestedId}" (ChatGPT Player 2) is not currently joined in the active world`,
+              errorCode: "PLAYER_NOT_FOUND",
+            });
+            return;
+          }
+          await send({ ok: true, data: { player: player2Record, details: p2Snap } });
+          return;
+        }
+        const peer = peers.find((p) => p.id === requestedId || p.sessionId === requestedId);
+        if (peer) {
+          await send({ ok: true, data: { player: peer } });
+          return;
+        }
+        await send({
+          ok: false,
+          error: `Player "${requestedId}" was not found`,
+          errorCode: "PLAYER_NOT_FOUND",
+        });
+        return;
+      }
+
       if (action === "get_player_2_status") {
         const p2 = player2Service.getSnapshot();
+        if (!(await validateOptionalP2PlayerId(p2))) return;
         const p1 = voxelActionsRef.current?.getPlayerState?.()?.position || activePlayerPosRef.current;
         const dist = p2.joined
           ? Number(Math.hypot(p2.position.x - p1.x, p2.position.y - p1.y, p2.position.z - p1.z).toFixed(2))
@@ -4710,6 +4848,7 @@ const App: React.FC = () => {
 
       if (action === "get_player_2_position") {
         const p2 = player2Service.getSnapshot();
+        if (!(await validateOptionalP2PlayerId(p2))) return;
         const p1 = voxelActionsRef.current?.getPlayerState?.()?.position || activePlayerPosRef.current;
         const dist = p2.joined
           ? Number(Math.hypot(p2.position.x - p1.x, p2.position.y - p1.y, p2.position.z - p1.z).toFixed(2))
@@ -4717,6 +4856,10 @@ const App: React.FC = () => {
         await send({
           ok: true,
           data: {
+            id: CANONICAL_PLAYER_2_ID,
+            playerId: CANONICAL_PLAYER_2_ID,
+            sessionId: p2.sessionId,
+            entityType: "player",
             joined: p2.joined,
             dimension: p2.dimension,
             position: p2.position,
@@ -4734,9 +4877,13 @@ const App: React.FC = () => {
 
       if (action === "get_player_2_inventory") {
         const p2 = player2Service.getSnapshot();
+        if (!(await validateOptionalP2PlayerId(p2))) return;
         await send({
           ok: true,
           data: {
+            id: CANONICAL_PLAYER_2_ID,
+            playerId: CANONICAL_PLAYER_2_ID,
+            sessionId: p2.sessionId,
             joined: p2.joined,
             heldItem: p2.heldItem,
             slotCount: p2.inventory.length,
@@ -4747,13 +4894,18 @@ const App: React.FC = () => {
       }
 
       if (action === "get_player_2_memory") {
+        const p2 = player2Service.getSnapshot();
+        if (!(await validateOptionalP2PlayerId(p2))) return;
         const limit = typeof params.limit === "number" ? params.limit : 25;
         const mem = player2Service.getMemory(limit);
         await send({
           ok: true,
           data: {
-            joined: player2Service.getSnapshot().joined,
-            behaviorMode: player2Service.getSnapshot().behaviorMode,
+            id: CANONICAL_PLAYER_2_ID,
+            playerId: CANONICAL_PLAYER_2_ID,
+            sessionId: p2.sessionId,
+            joined: p2.joined,
+            behaviorMode: p2.behaviorMode,
             ...mem,
           },
         });
@@ -4792,6 +4944,7 @@ const App: React.FC = () => {
         "get_system_compatibility",
         "get_game_events",
         "get_world_state",
+        "get_player_info",
         "get_player_2_status",
         "get_player_2_position",
         "get_player_2_inventory",
@@ -4828,47 +4981,14 @@ const App: React.FC = () => {
       }
 
       if (action === "get_active_players") {
-        const live = liveBridgeStateRef.current;
-        const pSnap = voxelActionsRef.current?.getPlayerState?.()?.position;
-        const localPos = pSnap ? { x: pSnap.x, y: pSnap.y, z: pSnap.z } : activePlayerPosRef.current;
-        const localPlayer = {
-          id: multiplayerUserIdRef.current || activeSession || "local",
-          name: live.currentUser || googleAccountSummaryRef.current?.displayName || "Player",
-          isLocal: true,
-          role: "player_1",
-          dimension: live.dimension,
-          pos: localPos,
-        };
-        const peers = (live.activePlayers || []).map((p) => ({
-          id: p.id,
-          name: p.name,
-          isLocal: false,
-          role: "remote_peer",
-          dimension: p.dimension || live.dimension,
-          pos: p.pos,
-        }));
-        const p2 = player2Service.getSnapshot();
-        const player2Entry = p2.joined
-          ? [
-              {
-                id: "chatgpt_player_2",
-                name: p2.appearance.name || "ChatGPT",
-                isLocal: true,
-                isCompanion: true,
-                role: "player_2",
-                behaviorMode: p2.behaviorMode,
-                dimension: p2.dimension,
-                pos: p2.position,
-                health: p2.health,
-              },
-            ]
-          : [];
+        const { localPlayer, player2Record, peers, players } = buildCanonicalPlayersSnapshot();
         await send({
           ok: true,
           data: {
-            totalPlayers: 1 + peers.length + player2Entry.length,
+            totalPlayers: players.length,
+            players,
             localPlayer,
-            player2: player2Entry[0] || null,
+            player2: player2Record,
             remotePeers: peers,
           },
         });
@@ -4919,6 +5039,7 @@ const App: React.FC = () => {
 
       if (action === "follow_player_1") {
         const p2 = player2Service.getSnapshot();
+        if (!(await validateOptionalP2PlayerId(p2))) return;
         if (!p2.joined) {
           await send({ ok: false, error: "ChatGPT Player 2 has not joined the active world. Call join_world first." });
           return;
@@ -4933,6 +5054,7 @@ const App: React.FC = () => {
 
       if (action === "move_player_2") {
         const p2 = player2Service.getSnapshot();
+        if (!(await validateOptionalP2PlayerId(p2))) return;
         if (!p2.joined) {
           await send({ ok: false, error: "ChatGPT Player 2 has not joined the active world. Call join_world first." });
           return;
@@ -5463,6 +5585,7 @@ const App: React.FC = () => {
 
         if (action === "player_2_interact") {
           const p2 = player2Service.getSnapshot();
+          if (!(await validateOptionalP2PlayerId(p2))) return;
           if (!p2.joined) {
             await send({ ok: false, error: "ChatGPT Player 2 has not joined the active world" });
             return;
@@ -22655,7 +22778,7 @@ const App: React.FC = () => {
                   <div className="voxel-card p-4 flex flex-col gap-2.5">
                     <span className="text-emerald-300 text-xs font-black uppercase tracking-wider flex items-center gap-2">
                       <i className="fas fa-user-group" />
-                      <span>{lang === "es" ? "Jugadores en el Mundo" : "Players in World"} ({activePlayers.length + 1})</span>
+                      <span>{lang === "es" ? "Jugadores en el Mundo" : "Players in World"} ({activePlayers.length + 1 + (player2Snapshot.joined ? 1 : 0)})</span>
                     </span>
 
                     <div className="flex flex-col gap-2">
@@ -22709,7 +22832,24 @@ const App: React.FC = () => {
                         </div>
                       ))}
 
-                      {activePlayers.length === 0 && (
+                      {player2Snapshot.joined && (
+                        <div key={CANONICAL_PLAYER_2_ID} className="voxel-inset p-2.5 border-sky-500/35 flex items-center justify-between text-xs gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="w-2.5 h-2.5 shrink-0 bg-sky-400" />
+                            <span className="text-white font-bold truncate">
+                              {player2Snapshot.appearance.name || "ChatGPT"}{" "}
+                              <span className="text-sky-300 text-[11px]">({lang === "es" ? "J2 · Compañero" : "P2 · Companion"})</span>
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <span className="text-zinc-400 font-mono text-[11px]">
+                              X:{Math.round(player2Snapshot.position.x)} Y:{Math.round(player2Snapshot.position.y - 55)} Z:{Math.round(player2Snapshot.position.z)}
+                            </span>
+                          </div>
+                        </div>
+                      )}
+
+                      {activePlayers.length === 0 && !player2Snapshot.joined && (
                         <div className="text-center text-zinc-400 text-xs py-3">
                           {lang === "es" ? "No hay otros jugadores en este mundo actualmente." : "No other players in this world right now."}
                         </div>
@@ -27604,7 +27744,7 @@ const App: React.FC = () => {
                             }`}
                           />
                           <span>{lang === "es" ? "Código del Mundo" : "World Code"}</span>
-                          <span>• {activePlayers.length + 1} {lang === "es" ? "en línea" : "online"}</span>
+                          <span>• {activePlayers.length + 1 + (player2Snapshot.joined ? 1 : 0)} {lang === "es" ? "en línea" : "online"}</span>
                         </span>
                         <span className="text-xs font-mono font-black text-emerald-300 truncate">{currentWorld.id}</span>
                       </div>
@@ -27622,8 +27762,19 @@ const App: React.FC = () => {
                       </button>
                     </div>
 
-                    {activePlayers.length > 0 && (
+                    {(activePlayers.length > 0 || player2Snapshot.joined) && (
                       <div className="flex flex-col gap-1.5 max-h-32 overflow-y-auto pr-1">
+                        {player2Snapshot.joined && (
+                          <div key={CANONICAL_PLAYER_2_ID} className="flex items-center justify-between bg-zinc-950/70 border border-sky-500/25 rounded-xl px-2.5 py-1.5 text-xs">
+                            <span className="text-sky-300 font-bold truncate flex items-center gap-1.5">
+                              <span className="w-1.5 h-1.5 rounded-full shrink-0 bg-sky-400" />
+                              <span className="truncate">{player2Snapshot.appearance.name || "ChatGPT"} · J2</span>
+                            </span>
+                            <span className="text-[10px] font-mono text-zinc-400 shrink-0">
+                              {Math.round(player2Snapshot.position.x)},{Math.round(player2Snapshot.position.y - 55)},{Math.round(player2Snapshot.position.z)}
+                            </span>
+                          </div>
+                        )}
                         {activePlayers.map((p) => {
                           const peerDot =
                             p.connectionQuality === "good"

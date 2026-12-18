@@ -1,6 +1,7 @@
 import crypto from "crypto";
 import type { Response } from "express";
 import { mcpSessionMemory } from "./mcpSessionMemory";
+import { multiplayerRegistry } from "./multiplayerAuthority";
 import { isSingleSessionLockEnabled, timingSafeEqualStrings } from "./serverSecurity";
 
 export type McpGameCommandAction =
@@ -58,6 +59,7 @@ export type McpGameCommandAction =
   | "get_world_state"
   | "get_dimension_info"
   | "get_active_players"
+  | "get_player_info"
   | "get_game_events"
   | "get_system_compatibility"
   | "join_world"
@@ -70,6 +72,52 @@ export type McpGameCommandAction =
   | "get_player_2_inventory"
   | "player_2_interact"
   | "get_player_2_memory";
+
+export function getRecommendedBridgeTimeoutMs(action: McpGameCommandAction): number {
+  switch (action) {
+    case "get_world_state":
+    case "get_dimension_info":
+    case "get_active_players":
+    case "get_player_info":
+    case "get_player_state":
+    case "get_player_2_status":
+    case "get_player_2_position":
+    case "get_player_2_inventory":
+    case "get_player_2_memory":
+    case "get_inventory":
+    case "get_survival_status":
+    case "get_block_at":
+    case "inspect_block":
+    case "get_block_neighbors":
+    case "get_furnace_status":
+    case "get_chest_contents":
+    case "get_game_events":
+    case "get_system_compatibility":
+    case "get_autonomous_agent_status":
+    case "get_autonomous_agent_tasks":
+    case "get_autonomous_agent_memory":
+    case "get_autonomous_agent_telemetry":
+    case "get_autonomous_agent_decision":
+      return 5000;
+    case "break_blocks_area":
+    case "place_blocks_sequence":
+    case "mine_block_direction":
+    case "cook_item":
+      return 18000;
+    case "join_world":
+      return 9500;
+    case "craft_item":
+    case "craft_from_inventory":
+    case "organize_inventory":
+    case "find_nearby_chests":
+    case "find_item_storage":
+    case "observe_environment":
+    case "get_reachable_positions":
+      return 8500;
+    default:
+      return 7000;
+  }
+}
 
 export type BridgeClientVisibility = "active" | "background_suspended" | "multiwindow_blur";
 
@@ -207,9 +255,12 @@ interface PendingCommand {
   resolve: (result: McpGameBridgeResult) => void;
   timeoutId: ReturnType<typeof setTimeout>;
   bgFastFailTimer: ReturnType<typeof setTimeout> | null;
+  cleanupAbort?: () => void;
   dispatchedAt: number;
   ackedAt: number | null;
 }
+
+const inflightJoinPromises = new Map<string, Promise<McpGameBridgeResult>>();
 
 const SSE_TICKET_TTL_MS = 30_000;
 const MAX_PENDING_TICKETS = 32;
@@ -312,6 +363,7 @@ export function resetGameBridgeStateForTests(options: { keepStats?: boolean } = 
   }
   pendingSseTickets.clear();
   commandRecords.clear();
+  inflightJoinPromises.clear();
   mcpSessionMemory.reset();
   if (!options.keepStats) {
     recentBridgeEvents.length = 0;
@@ -475,6 +527,7 @@ function rejectPendingForClient(clientId: string, reason: string, errorCode = "C
     if (pending.clientId === clientId) {
       clearTimeout(pending.timeoutId);
       if (pending.bgFastFailTimer) clearTimeout(pending.bgFastFailTimer);
+      pending.cleanupAbort?.();
       pendingCommands.delete(reqId);
       const rec = commandRecords.get(pending.commandId);
       if (rec && rec.state !== "EXECUTED" && rec.state !== "FAILED") {
@@ -703,7 +756,15 @@ export function registerGameBridgeClient(
   return () => {
     clearInterval(keepAliveTimer);
     if (activeClient && activeClient.res === res) {
+      const worldId = activeClient.worldMeta.worldId;
       activeClient = null;
+      if (worldId) {
+        for (const p of multiplayerRegistry.listPlayersInWorld(worldId)) {
+          if (p.isLocal) {
+            multiplayerRegistry.disconnectPlayer(worldId, p.id);
+          }
+        }
+      }
       recordBridgeEvent("sse_disconnected", `Client ${cleanId.slice(0, 14)} disconnected`);
       rejectPendingForClient(cleanId, "Game session disconnected", "CLIENT_DISCONNECTED");
       mcpSessionMemory.reset();
@@ -728,9 +789,138 @@ export function unpairGameBridgeClient(clientId: string, bridgeToken: string): b
   return true;
 }
 
+function syncPlayerRegistryFromBridgeResult(action: McpGameCommandAction, data: any): void {
+  const worldId = activeClient?.worldMeta.worldId || (typeof data?.worldId === "string" ? data.worldId : null);
+  if (!worldId || !data || typeof data !== "object") return;
+
+  const normDim = (raw: unknown): "overworld" | "nether" | "end" =>
+    raw === "nether" || raw === "end" ? raw : "overworld";
+
+  if (action === "get_active_players") {
+    const lp = data.localPlayer;
+    if (lp && lp.id && (lp.pos || lp.position)) {
+      multiplayerRegistry.registerOrUpdatePlayer({
+        worldId,
+        id: String(lp.id),
+        sessionId: typeof lp.sessionId === "string" ? lp.sessionId : undefined,
+        role: "player_1",
+        name: String(lp.name || "Player 1"),
+        isLocal: true,
+        isCompanion: false,
+        connected: true,
+        dimension: normDim(lp.dimension),
+        position: lp.position || lp.pos,
+        rotation: lp.rotation,
+        health: typeof lp.health === "number" ? lp.health : undefined,
+      });
+    }
+    const p2 = data.player2;
+    if (p2 && (p2.id || p2.playerId) && (p2.pos || p2.position)) {
+      multiplayerRegistry.registerOrUpdatePlayer({
+        worldId,
+        id: String(p2.id || p2.playerId || "chatgpt_player_2"),
+        sessionId: typeof p2.sessionId === "string" ? p2.sessionId : undefined,
+        role: "player_2",
+        name: String(p2.name || p2.appearance?.name || "ChatGPT"),
+        isLocal: true,
+        isCompanion: true,
+        connected: true,
+        dimension: normDim(p2.dimension),
+        position: p2.position || p2.pos,
+        rotation: p2.rotation,
+        health: typeof p2.health === "number" ? p2.health : undefined,
+        behaviorMode: p2.behaviorMode === "orders" ? "orders" : "autonomous",
+      });
+    } else if (p2 === null) {
+      multiplayerRegistry.disconnectPlayer(worldId, "chatgpt_player_2");
+    }
+    if (Array.isArray(data.remotePeers)) {
+      for (const peer of data.remotePeers) {
+        if (peer && peer.id && (peer.pos || peer.position)) {
+          multiplayerRegistry.registerOrUpdatePlayer({
+            worldId,
+            id: String(peer.id),
+            sessionId: typeof peer.sessionId === "string" ? peer.sessionId : undefined,
+            role: "remote_peer",
+            name: String(peer.name || peer.id),
+            isLocal: false,
+            isCompanion: false,
+            connected: true,
+            dimension: normDim(peer.dimension),
+            position: peer.position || peer.pos,
+            rotation: peer.rotation,
+          });
+        }
+      }
+    }
+    return;
+  }
+
+  if (action === "get_player_info" && data.player && data.player.id && data.player.position) {
+    const p = data.player;
+    const role = p.role === "player_1" || p.role === "player_2" ? p.role : "remote_peer";
+    multiplayerRegistry.registerOrUpdatePlayer({
+      worldId,
+      id: String(p.id),
+      sessionId: typeof p.sessionId === "string" ? p.sessionId : undefined,
+      role,
+      name: String(p.name || p.id),
+      isLocal: Boolean(p.isLocal),
+      isCompanion: Boolean(p.isCompanion),
+      connected: p.connected !== false,
+      dimension: normDim(p.dimension),
+      position: p.position,
+      rotation: p.rotation,
+      health: typeof p.health === "number" ? p.health : undefined,
+      behaviorMode: p.behaviorMode === "orders" ? "orders" : p.behaviorMode === "autonomous" ? "autonomous" : undefined,
+    });
+    return;
+  }
+
+  if (action === "leave_world") {
+    const targetId = String(data.player2?.id || data.player2?.playerId || "chatgpt_player_2");
+    multiplayerRegistry.disconnectPlayer(worldId, targetId);
+    return;
+  }
+
+  if (
+    action === "join_world" ||
+    action === "get_player_2_status" ||
+    action === "get_player_2_position" ||
+    action === "move_player_2" ||
+    action === "follow_player_1" ||
+    action === "set_player_2_behavior"
+  ) {
+    const p2 = data.player2 && typeof data.player2 === "object" ? data.player2 : data;
+    const targetWorldId = typeof p2.worldId === "string" && p2.worldId ? p2.worldId : worldId;
+    if (p2.joined === false) {
+      multiplayerRegistry.disconnectPlayer(targetWorldId, String(p2.id || p2.playerId || "chatgpt_player_2"));
+      return;
+    }
+    if (p2.position && typeof p2.position.x === "number") {
+      multiplayerRegistry.registerOrUpdatePlayer({
+        worldId: targetWorldId,
+        id: String(p2.id || p2.playerId || "chatgpt_player_2"),
+        sessionId: typeof p2.sessionId === "string" ? p2.sessionId : undefined,
+        role: "player_2",
+        name: String(p2.appearance?.name || p2.name || "ChatGPT"),
+        isLocal: true,
+        isCompanion: true,
+        connected: true,
+        dimension: normDim(p2.dimension),
+        position: p2.position,
+        rotation: p2.rotation,
+        health: typeof p2.health === "number" ? p2.health : undefined,
+        behaviorMode: p2.behaviorMode === "orders" ? "orders" : "autonomous",
+      });
+    }
+  }
+}
+
 function recordMemoryFromBridgeResult(action: McpGameCommandAction, result: McpGameBridgeResult) {
   const data = result.data;
   if (result.ok && data && typeof data === "object") {
+    syncPlayerRegistryFromBridgeResult(action, data);
     if (data.position && typeof data.position.x === "number") {
       mcpSessionMemory.recordPosition(data.position, data.dimension || "overworld");
     } else if (data.endPos && typeof data.endPos.x === "number") {
@@ -935,6 +1125,7 @@ export function submitGameBridgeResult(
   if (pending) {
     clearTimeout(pending.timeoutId);
     if (pending.bgFastFailTimer) clearTimeout(pending.bgFastFailTimer);
+    pending.cleanupAbort?.();
     pendingCommands.delete(requestId);
   }
 
@@ -997,7 +1188,8 @@ export function submitGameBridgeResult(
 export function dispatchGameCommand(
   action: McpGameCommandAction,
   params: Record<string, any> = {},
-  timeoutMs = 6000
+  timeoutMs?: number,
+  options?: { signal?: AbortSignal }
 ): Promise<McpGameBridgeResult> {
   if (!activeClient || activeClient.res.writableEnded || activeClient.res.destroyed) {
     return Promise.resolve({
@@ -1007,12 +1199,36 @@ export function dispatchGameCommand(
     });
   }
 
+  if (options?.signal?.aborted) {
+    return Promise.resolve({
+      ok: false,
+      errorCode: "CANCELLED",
+      commandStatus: "FAILED",
+      possiblyExecuted: false,
+      shouldRetryAutomatically: false,
+      error: `Command "${action}" was cancelled before dispatch.`,
+    });
+  }
+
+  // Deduplicate concurrent identical join_world requests so retries never spawn Player 2 twice
+  const dedupKey = action === "join_world" ? `${activeClient.clientId}:join_world` : null;
+  if (dedupKey) {
+    const existingInflight = inflightJoinPromises.get(dedupKey);
+    if (existingInflight) {
+      return existingInflight;
+    }
+  }
+
   pruneCommandRecords();
   const client = activeClient;
   const now = Date.now();
   const requestId = crypto.randomUUID();
   const commandId = requestId;
-  const safeTimeout = Math.max(1000, Math.min(25000, timeoutMs));
+  const requestedTimeout =
+    typeof timeoutMs === "number" && Number.isFinite(timeoutMs)
+      ? timeoutMs
+      : getRecommendedBridgeTimeoutMs(action);
+  const safeTimeout = Math.max(1000, Math.min(25000, requestedTimeout));
   lastCommandAt = now;
   totalCommandsDispatched++;
   recordBridgeEvent("cmd_dispatch", action);
@@ -1043,11 +1259,12 @@ export function dispatchGameCommand(
   };
   commandRecords.set(commandId, lifecycleRecord);
 
-  return new Promise((resolve) => {
+  const execPromise = new Promise<McpGameBridgeResult>((resolve) => {
     const timeoutId = setTimeout(() => {
       const current = pendingCommands.get(requestId);
       if (!current) return;
       if (current.bgFastFailTimer) clearTimeout(current.bgFastFailTimer);
+      current.cleanupAbort?.();
       pendingCommands.delete(requestId);
       totalCommandsTimedOut++;
 
@@ -1087,6 +1304,7 @@ export function dispatchGameCommand(
         const current = pendingCommands.get(requestId);
         if (!current || current.ackedAt !== null) return;
         clearTimeout(current.timeoutId);
+        current.cleanupAbort?.();
         pendingCommands.delete(requestId);
         totalCommandsTimedOut++;
 
@@ -1117,6 +1335,41 @@ export function dispatchGameCommand(
       }, 1200);
     }
 
+    const onAbort = () => {
+      const current = pendingCommands.get(requestId);
+      if (!current) return;
+      clearTimeout(current.timeoutId);
+      if (current.bgFastFailTimer) clearTimeout(current.bgFastFailTimer);
+      pendingCommands.delete(requestId);
+      const rec = commandRecords.get(requestId);
+      const tNow = Date.now();
+      if (rec && rec.state !== "EXECUTED" && rec.state !== "FAILED") {
+        rec.state = "UNKNOWN";
+        rec.timedOutAt = tNow;
+        rec.errorCode = "CANCELLED_INFLIGHT";
+        rec.error = `Solicitud cancelada después de enviar "${action}" (${commandId}); resultado pendiente.`;
+      }
+      recordBridgeEvent("cmd_cancelled_inflight", `${action} (${commandId})`);
+      resolve({
+        ok: false,
+        commandId,
+        commandStatus: "UNKNOWN",
+        possiblyExecuted: true,
+        shouldRetryAutomatically: false,
+        ackLatencyMs: rec?.ackLatencyMs ?? null,
+        executionLatencyMs: null,
+        errorCode: "CANCELLED_INFLIGHT",
+        error: `Estado UNKNOWN: la espera de "${action}" (${commandId}) fue cancelada tras el envío; la acción pudo haberse ejecutado.`,
+      });
+    };
+
+    const cleanupAbort = options?.signal
+      ? () => options.signal!.removeEventListener("abort", onAbort)
+      : undefined;
+    if (options?.signal) {
+      options.signal.addEventListener("abort", onAbort, { once: true });
+    }
+
     pendingCommands.set(requestId, {
       requestId,
       commandId,
@@ -1125,6 +1378,7 @@ export function dispatchGameCommand(
       resolve,
       timeoutId,
       bgFastFailTimer,
+      cleanupAbort,
       dispatchedAt: now,
       ackedAt: null,
     });
@@ -1135,6 +1389,7 @@ export function dispatchGameCommand(
     } catch (err) {
       clearTimeout(timeoutId);
       if (bgFastFailTimer) clearTimeout(bgFastFailTimer);
+      cleanupAbort?.();
       pendingCommands.delete(requestId);
       totalCommandsFailed++;
       const errMsg = err instanceof Error ? err.message : "Failed to send command to game client";
@@ -1154,4 +1409,15 @@ export function dispatchGameCommand(
       });
     }
   });
+
+  if (dedupKey) {
+    inflightJoinPromises.set(dedupKey, execPromise);
+    execPromise.finally(() => {
+      if (inflightJoinPromises.get(dedupKey) === execPromise) {
+        inflightJoinPromises.delete(dedupKey);
+      }
+    });
+  }
+
+  return execPromise;
 }
