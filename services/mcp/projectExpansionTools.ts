@@ -27,6 +27,7 @@ import {
 import { WORLD_TEMPLATES, buildConfiguredWorld } from "../worldsManager";
 import type { InstalledAddonState, WorldDifficulty, WorldTemplateId } from "../../types";
 import { mcpAudit, redactSensitiveData } from "./auditAndConfirm";
+import { getUnifiedConnectionDetectorReport } from "./connectionDetector";
 import { getHttpAllowlist } from "./externalIntegrations";
 import { getSelfOAuthRuntimeStatus } from "./oauthProvider";
 import { mcpSessions } from "./sessionManager";
@@ -1787,14 +1788,25 @@ export function createProjectExpansionTools(): McpToolDefinition[] {
         const oauthStatus = getSelfOAuthRuntimeStatus();
         const sessionStats = mcpSessions.getStats();
         const currentSession = mcpSessions.getSession(ctx.sessionId);
+        const bridgeStatus = getBridgeStatus();
+        const bridgeTelemetry = getBridgeTelemetry();
+        const detector = getUnifiedConnectionDetectorReport();
+        const worldId = bridgeStatus.worldId;
+        const players = worldId
+          ? multiplayerRegistry.listPlayersInWorld(worldId)
+          : multiplayerRegistry.getAllConnectedPlayers();
+        const p2Record =
+          players.find((p) => p.role === "player_2" || p.id === "chatgpt_player_2") ?? null;
 
         return {
           ok: true,
-          summaryText: `MCP ${ctx.protocolVersion} · DCR & refresh sealed=${oauthStatus.persistentSecretConfigured} · accessTtl=${oauthStatus.accessTokenTtlSec}s / refreshTtl=${oauthStatus.refreshTokenTtlDays}d`,
+          summaryText: `MCP ${ctx.protocolVersion} · overall=${detector.overallState} · bridge=${bridgeStatus.sseStatus} · ack=${bridgeTelemetry.commandsAcked}/${bridgeTelemetry.commandsDispatched} (rej=${bridgeTelemetry.commandsAckedRejected}) · p2=${p2Record ? (p2Record.connected ? "present" : "absent") : "absent"}`,
           data: {
             protocolVersion: ctx.protocolVersion,
             supportedProtocolVersions: SUPPORTED_MCP_PROTOCOL_VERSIONS,
             transports: ["streamable-http", "sse", "stdio"],
+            overallState: detector.overallState,
+            detector,
             discoveryEndpoints: [
               "/.well-known/oauth-protected-resource",
               "/.well-known/oauth-protected-resource/mcp",
@@ -1808,8 +1820,60 @@ export function createProjectExpansionTools(): McpToolDefinition[] {
               authorize: "/oauth/authorize",
               token: "/oauth/token",
               revoke: "/oauth/revoke",
-              tokenEndpointAuthMethodsSupported: ["none", "client_secret_post"],
+              tokenEndpointAuthMethodsSupported: ["none", "client_secret_post", "client_secret_basic"],
               pkceMethodsSupported: ["S256"],
+            },
+            gameBridge: {
+              connected: bridgeStatus.connected,
+              paired: bridgeStatus.paired,
+              sseState: bridgeStatus.sseStatus,
+              clientId: bridgeStatus.clientId,
+              clientVisibility: bridgeStatus.clientVisibility,
+              activeWorld: bridgeStatus.world,
+              lastHeartbeatAt: bridgeTelemetry.lastHeartbeatAt,
+              lastSyncAt: bridgeTelemetry.lastSyncAt,
+              lastAckAt: bridgeStatus.lastAckAt,
+              pairingConfigured: Boolean(getMcpPairingCode()),
+            },
+            player2: p2Record
+              ? {
+                  present: p2Record.connected,
+                  playerId: p2Record.id,
+                  sessionId: p2Record.sessionId ?? null,
+                  dimension: p2Record.dimension,
+                  position: p2Record.position,
+                  behaviorMode: p2Record.behaviorMode ?? null,
+                  worldId: p2Record.worldId,
+                }
+              : {
+                  present: false,
+                  playerId: "chatgpt_player_2",
+                  sessionId: null,
+                  dimension: bridgeStatus.world?.dimension ?? null,
+                  position: null,
+                  behaviorMode: null,
+                  worldId: worldId,
+                },
+            acks: {
+              sent: bridgeTelemetry.commandsDispatched,
+              accepted: bridgeTelemetry.commandsAcked,
+              rejected: bridgeTelemetry.commandsAckedRejected,
+              late: bridgeTelemetry.lateAcksAccepted,
+              duplicate: bridgeTelemetry.duplicateAcksIgnored,
+              executedWithoutAck: bridgeTelemetry.executedWithoutAck,
+              averageAckLatencyMs: bridgeTelemetry.averageAckLatencyMs,
+            },
+            commands: {
+              pending: bridgeTelemetry.pendingCommandsCount,
+              executing: bridgeTelemetry.commandsExecuting,
+              completed: bridgeTelemetry.commandsSuccessful + bridgeTelemetry.commandsFailed,
+              successful: bridgeTelemetry.commandsSuccessful,
+              failed: bridgeTelemetry.commandsFailed,
+              expired: bridgeTelemetry.commandsExpired,
+              timedOut: bridgeTelemetry.commandsTimedOut,
+              averageLatencyMs: bridgeTelemetry.averageLatencyMs,
+              httpErrors: bridgeTelemetry.httpErrors,
+              timeoutReasons: bridgeTelemetry.timeoutReasons,
             },
             persistence: {
               oauth: oauthStatus,

@@ -90,7 +90,7 @@ export const ChatGptPlayer2: React.FC<ChatGptPlayer2Props> = ({
       pitchRadRef.current = (cur.rotation.pitchDeg * Math.PI) / 180;
       lastLookSeqRef.current = seqs.lookSeq;
     }
-  }, [snap.joined, snap.worldId, snap.joinedAt]);
+  }, [snap.joined, snap.worldId, snap.dimension, snap.joinedAt]);
 
   const getBlockAt = (x: number, y: number, z: number): BlockType => {
     const wx = Math.round(x);
@@ -160,14 +160,28 @@ export const ChatGptPlayer2: React.FC<ChatGptPlayer2Props> = ({
       player2Service.eatFoodFromInventory();
     }
 
+    const p1 = player1PosRef.current;
+
     // Wait safely while starting chunk loads so Player 2 never falls into unloaded void
     const pcx = Math.floor(pos.x / CHUNK_SIZE);
     const pcz = Math.floor(pos.z / CHUNK_SIZE);
     if (!chunksRef.current[`${pcx},${pcz}`]) {
+      // If following Player 1 and Player 2 got stranded on an unloaded chunk, catch up onto Player 1's loaded chunk
+      if (liveSnap.isFollowingPlayer1) {
+        const p1cx = Math.floor(p1.x / CHUNK_SIZE);
+        const p1cz = Math.floor(p1.z / CHUNK_SIZE);
+        if (chunksRef.current[`${p1cx},${p1cz}`]) {
+          pos.x = p1.x + 2.2;
+          pos.y = p1.y + 0.5;
+          pos.z = p1.z + 1.4;
+          velYRef.current = 0;
+        }
+      }
+      groupRef.current.position.set(pos.x, pos.y - 1.5, pos.z);
+      player2Service.markRenderTick();
       return;
     }
 
-    const p1 = player1PosRef.current;
     const distToP1 = Math.hypot(p1.x - pos.x, p1.y - pos.y, p1.z - pos.z);
     const flatDistToP1 = Math.hypot(p1.x - pos.x, p1.z - pos.z);
 

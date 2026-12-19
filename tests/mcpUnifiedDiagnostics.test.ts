@@ -439,10 +439,10 @@ describe("INFDEV MCP unified diagnostics, OAuth SELF, player registry & cancella
   });
 
   it("applies tiered bridge timeouts and handles AbortSignal cancellation safely as UNKNOWN", async () => {
-    assert.equal(getRecommendedBridgeTimeoutMs("get_world_state"), 5000);
-    assert.equal(getRecommendedBridgeTimeoutMs("get_player_info"), 5000);
-    assert.equal(getRecommendedBridgeTimeoutMs("join_world"), 9500);
-    assert.equal(getRecommendedBridgeTimeoutMs("break_blocks_area"), 18000);
+    assert.equal(getRecommendedBridgeTimeoutMs("get_world_state"), 6000);
+    assert.equal(getRecommendedBridgeTimeoutMs("get_player_info"), 6000);
+    assert.equal(getRecommendedBridgeTimeoutMs("join_world"), 12500);
+    assert.equal(getRecommendedBridgeTimeoutMs("break_blocks_area"), 45000);
 
     const paired = createBridgePairingSession({
       gameSessionId: "gs_cancel_test",

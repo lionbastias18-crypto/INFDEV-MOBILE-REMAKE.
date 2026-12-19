@@ -496,10 +496,10 @@ describe("INFDEV MCP Persistent OAuth & Expansion Suite", () => {
         })
       ).json();
 
-      // Verify all 117 tools return on initial tools/list page (no dropped tools due to pagination cap)
+      // Verify all 118 tools return on initial tools/list page (no dropped tools due to pagination cap)
       const total = getPublicMcpDiscoverySummary().toolsCount;
-      assert.equal(total, 117);
-      assert.equal(listRes.result?.tools?.length, 117);
+      assert.equal(total, 118);
+      assert.equal(listRes.result?.tools?.length, 118);
 
       // Category A: Diagnostics
       for (const name of [

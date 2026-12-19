@@ -572,10 +572,10 @@ describe("INFDEV ChatGPT Player 2 + Persistent Session + Bridge Resilience Suite
     (globalThis as any).window = origWindow;
   });
 
-  it("1. Registers all 117 MCP tools (104 existing + 10 Player 2 + 3 diagnostics/player info) cleanly with mounted extension slot", () => {
+  it("1. Registers all 118 MCP tools (104 existing + 10 Player 2 + 4 diagnostics/player/command info) cleanly with mounted extension slot", () => {
     const tools = mcpRegistry.listTools();
-    assert.equal(tools.length, 117);
-    assert.equal(getPublicMcpDiscoverySummary().toolsCount, 117);
+    assert.equal(tools.length, 118);
+    assert.equal(getPublicMcpDiscoverySummary().toolsCount, 118);
     assert.equal(mcpRegistry.detectCompatibilityIssues().length, 0);
 
     const registeredNames = new Set(tools.map((t) => t.name));

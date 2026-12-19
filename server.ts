@@ -35,8 +35,10 @@ import {
   getBridgeStatus,
   getBridgeTelemetry,
   McpGameCommandAction,
+  recordBridgeHttpError,
   registerGameBridgeClient,
   submitGameBridgeAck,
+  submitGameBridgeProgress,
   submitGameBridgeResult,
   unpairGameBridgeClient,
   updateBridgeWorldMeta,
@@ -781,12 +783,14 @@ async function startServer() {
     const ip = getClientIp(req);
     const rl = checkRateLimit("mcp-ack", ip, 300, 60_000);
     if (!rl.allowed) {
+      recordBridgeHttpError("ack", 429, "rate_limited");
       res.setHeader("Retry-After", String(rl.retryAfterSec));
       return res.status(429).json({ ok: false, error: "Too many bridge ack submissions" });
     }
 
     const bridgeToken = extractBearerToken(req);
     if (!bridgeToken) {
+      recordBridgeHttpError("ack", 401, "missing_bearer");
       return res.status(401).json({ ok: false, error: "Unauthorized: missing bridge Bearer token" });
     }
 
@@ -794,6 +798,7 @@ async function startServer() {
     const cmdId = typeof body.commandId === "string" ? body.commandId : typeof body.requestId === "string" ? body.requestId : "";
     const clientId = typeof body.clientId === "string" ? body.clientId : "";
     if (!cmdId || cmdId.length > 128 || !clientId || clientId.length > 128) {
+      recordBridgeHttpError("ack", 400, "invalid_payload");
       return res.status(400).json({ ok: false, error: "Invalid commandId or clientId" });
     }
 
@@ -814,16 +819,58 @@ async function startServer() {
     });
   });
 
+  app.post("/api/mcp-bridge/progress", (req, res) => {
+    const ip = getClientIp(req);
+    const rl = checkRateLimit("mcp-progress", ip, 300, 60_000);
+    if (!rl.allowed) {
+      recordBridgeHttpError("progress", 429, "rate_limited");
+      res.setHeader("Retry-After", String(rl.retryAfterSec));
+      return res.status(429).json({ ok: false, error: "Too many bridge progress updates" });
+    }
+
+    const bridgeToken = extractBearerToken(req);
+    if (!bridgeToken) {
+      recordBridgeHttpError("progress", 401, "missing_bearer");
+      return res.status(401).json({ ok: false, error: "Unauthorized: missing bridge Bearer token" });
+    }
+
+    const body = req.body || {};
+    const cmdId = typeof body.commandId === "string" ? body.commandId : typeof body.requestId === "string" ? body.requestId : "";
+    const clientId = typeof body.clientId === "string" ? body.clientId : "";
+    if (!cmdId || cmdId.length > 128 || !clientId || clientId.length > 128) {
+      recordBridgeHttpError("progress", 400, "invalid_payload");
+      return res.status(400).json({ ok: false, error: "Invalid commandId or clientId" });
+    }
+
+    const outcome = submitGameBridgeProgress(cmdId, clientId, bridgeToken, {
+      ...(typeof body.current === "number" ? { current: body.current } : {}),
+      ...(typeof body.total === "number" ? { total: body.total } : {}),
+      ...(typeof body.message === "string" ? { message: body.message } : {}),
+    });
+    if (!outcome.accepted) {
+      if (outcome.reason === "unauthorized") {
+        return res.status(401).json({ accepted: false, error: "Unauthorized bridge client or token" });
+      }
+      return res.status(404).json({ accepted: false, error: "Command record not found or expired" });
+    }
+    return res.status(200).json({
+      accepted: true,
+      commandStatus: outcome.commandStatus,
+    });
+  });
+
   app.post("/api/mcp-bridge/result", (req, res) => {
     const ip = getClientIp(req);
     const rl = checkRateLimit("mcp-result", ip, 240, 60_000);
     if (!rl.allowed) {
+      recordBridgeHttpError("result", 429, "rate_limited");
       res.setHeader("Retry-After", String(rl.retryAfterSec));
       return res.status(429).json({ ok: false, error: "Too many bridge result submissions" });
     }
 
     const bridgeToken = extractBearerToken(req);
     if (!bridgeToken) {
+      recordBridgeHttpError("result", 401, "missing_bearer");
       return res.status(401).json({ ok: false, error: "Unauthorized: missing bridge Bearer token" });
     }
 
@@ -837,6 +884,7 @@ async function startServer() {
       clientId.length === 0 ||
       clientId.length > 128
     ) {
+      recordBridgeHttpError("result", 400, "invalid_payload");
       return res.status(400).json({ ok: false, error: "Invalid requestId or clientId" });
     }
 

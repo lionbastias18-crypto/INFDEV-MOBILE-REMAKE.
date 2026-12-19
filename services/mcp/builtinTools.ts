@@ -1,7 +1,7 @@
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
-import { getBridgeStatus, getBridgeTelemetry, hasActiveBridgeClient } from "../mcpBridge";
+import { getBridgeCommandStatus, getBridgeStatus, getBridgeTelemetry, hasActiveBridgeClient } from "../mcpBridge";
 import { callRunningGame } from "../mcpCore";
 import { multiplayerRegistry } from "../multiplayerAuthority";
 import { getAuth0Audience, resolveMcpOAuthConfig } from "../serverSecurity";
@@ -378,11 +378,16 @@ export function createBuiltinMcpTools(): McpToolDefinition[] {
             overallState: detector.overallState,
             bridgeStatus: status,
             telemetry: {
+              lastHeartbeatAt: telemetry.lastHeartbeatAt,
+              lastSyncAt: telemetry.lastSyncAt,
               commandsDispatched: telemetry.commandsDispatched,
               commandsAcked: telemetry.commandsAcked,
+              commandsAckedRejected: telemetry.commandsAckedRejected,
+              commandsExecuting: telemetry.commandsExecuting,
               commandsSuccessful: telemetry.commandsSuccessful,
               commandsFailed: telemetry.commandsFailed,
               commandsTimedOut: telemetry.commandsTimedOut,
+              commandsExpired: telemetry.commandsExpired,
               lateAcksAccepted: telemetry.lateAcksAccepted,
               lateResultsAccepted: telemetry.lateResultsAccepted,
               executedWithoutAck: telemetry.executedWithoutAck,
@@ -390,6 +395,8 @@ export function createBuiltinMcpTools(): McpToolDefinition[] {
               duplicateResultsIgnored: telemetry.duplicateResultsIgnored,
               averageAckLatencyMs: telemetry.averageAckLatencyMs,
               averageLatencyMs: telemetry.averageLatencyMs,
+              httpErrors: telemetry.httpErrors,
+              timeoutReasons: telemetry.timeoutReasons,
             },
             pendingCommands: pending.slice(0, 15),
             recentUnknownOrFailedCommands: unknownOrFailed.slice(0, 15),
@@ -404,6 +411,86 @@ export function createBuiltinMcpTools(): McpToolDefinition[] {
                   },
                 }
               : {}),
+          },
+        };
+      },
+    },
+    {
+      name: "get_command_status",
+      version: "1.0.0",
+      category: "diagnostics",
+      description:
+        "Checks the real lifecycle state of a previously dispatched Game Bridge command (DISPATCHED, RECEIVED, EXECUTING, EXECUTED, FAILED, or UNKNOWN) including ACK/execution latencies, progress, late/duplicate acceptance, and timeout reason.",
+      annotations: {
+        title: "Get Command Status",
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+      requiredScopes: ["mcp:read"],
+      timeoutMs: 5000,
+      inputSchema: {
+        type: "object",
+        properties: {
+          commandId: {
+            type: "string",
+            minLength: 1,
+            maxLength: 128,
+            description: "Exact commandId or requestId returned by a Game Bridge command.",
+          },
+        },
+        required: ["commandId"],
+        additionalProperties: false,
+      },
+      execute: async (args) => {
+        const commandId = String(args.commandId || "").trim();
+        if (!commandId) {
+          return {
+            ok: false,
+            error: "commandId must be a non-empty string",
+            isProtocolInvalidParams: true,
+          };
+        }
+        const record = getBridgeCommandStatus(commandId);
+        if (!record) {
+          return {
+            ok: false,
+            errorCode: "COMMAND_NOT_FOUND",
+            error: `Command "${commandId}" was not found or its retention window has expired.`,
+          };
+        }
+        return {
+          ok: true,
+          summaryText: `Command ${commandId} (${record.action}): state=${record.state}${record.timeoutReason ? ` reason=${record.timeoutReason}` : ""}`,
+          data: {
+            commandId: record.commandId,
+            requestId: record.requestId,
+            action: record.action,
+            state: record.state,
+            dispatchedAt: record.dispatchedAt,
+            receivedAt: record.receivedAt,
+            executingAt: record.executingAt,
+            completedAt: record.completedAt,
+            timedOutAt: record.timedOutAt,
+            ackTimeoutMs: record.ackTimeoutMs,
+            executionTimeoutMs: record.executionTimeoutMs,
+            totalTimeoutMs: record.totalTimeoutMs,
+            ackLatencyMs: record.ackLatencyMs,
+            executionLatencyMs: record.executionLatencyMs,
+            totalLatencyMs: record.totalLatencyMs,
+            duplicateAckCount: record.duplicateAckCount,
+            duplicateResultCount: record.duplicateResultCount,
+            lateAckAccepted: record.lateAckAccepted,
+            lateResultAccepted: record.lateResultAccepted,
+            executedWithoutAck: record.executedWithoutAck,
+            progress: record.progress ?? null,
+            resultOk: record.resultOk,
+            ...(record.timeoutReason ? { timeoutReason: record.timeoutReason } : {}),
+            ...(record.errorCode ? { errorCode: record.errorCode } : {}),
+            ...(record.error ? { error: record.error } : {}),
+            possiblyExecuted: record.state === "UNKNOWN" || record.state === "RECEIVED" || record.state === "EXECUTING",
+            shouldRetryAutomatically: false,
           },
         };
       },

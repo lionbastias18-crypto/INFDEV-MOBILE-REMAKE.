@@ -65,7 +65,11 @@ export interface Player2RuntimeSnapshot {
   lastActionAt: number | null;
   renderMounted: boolean;
   renderTicks: number;
+  lastRenderTickAt: number | null;
+  lastSyncedAt: number | null;
   spawnVerified: boolean;
+  entityVisible: boolean;
+  presenceState: "present" | "spawning" | "desynced" | "absent";
 }
 
 export interface Player2WorldBindingResult {
@@ -148,6 +152,7 @@ export class Player2Service {
   private renderMounted = false;
   private renderTicks = 0;
   private lastRenderTickAt: number | null = null;
+  private lastSyncedAt: number | null = null;
   private spawnVerified = false;
   private listeners = new Set<(snap: Player2RuntimeSnapshot) => void>();
   private renderTickWaiters = new Set<() => void>();
@@ -322,6 +327,19 @@ export class Player2Service {
 
     const heldCount = this.inventory[this.selectedItemId] ?? 0;
 
+    const now = Date.now();
+    const tickAgeMs = this.lastRenderTickAt !== null ? now - this.lastRenderTickAt : Infinity;
+    const joinedAgeMs = this.joinedAt !== null ? now - this.joinedAt : 0;
+    const spawnOk = Boolean(this.joined && this.spawnVerified && this.renderMounted);
+    const presenceState: Player2RuntimeSnapshot["presenceState"] = !this.joined
+      ? "absent"
+      : spawnOk && tickAgeMs <= 5000
+      ? "present"
+      : this.joined && ((!this.renderMounted && joinedAgeMs > 3000) || (this.lastRenderTickAt !== null && tickAgeMs > 5000))
+      ? "desynced"
+      : "spawning";
+    const entityVisible = Boolean(this.joined && this.renderMounted && this.spawnVerified && tickAgeMs <= 5000);
+
     return {
       id: this.playerId,
       playerId: this.playerId,
@@ -375,7 +393,11 @@ export class Player2Service {
       lastActionAt: this.lastActionAt,
       renderMounted: this.renderMounted,
       renderTicks: this.renderTicks,
+      lastRenderTickAt: this.lastRenderTickAt,
+      lastSyncedAt: this.lastSyncedAt,
       spawnVerified: this.joined && this.spawnVerified,
+      entityVisible,
+      presenceState,
     };
   }
 
@@ -432,7 +454,38 @@ export class Player2Service {
       }
     }
     this.lastUpdatedAt = Date.now();
+    this.lastSyncedAt = this.lastUpdatedAt;
     this.emit();
+  }
+
+  public syncDimension(
+    dimension: "overworld" | "nether" | "end",
+    nearPosition?: Vector3D
+  ): boolean {
+    if (this.dimension === dimension) return false;
+    const prevDim = this.dimension;
+    this.dimension = dimension;
+    if (this.joined && nearPosition && Number.isFinite(nearPosition.x) && Number.isFinite(nearPosition.y) && Number.isFinite(nearPosition.z)) {
+      this.position = {
+        x: Number((nearPosition.x + 2.2).toFixed(3)),
+        y: Number(nearPosition.y.toFixed(3)),
+        z: Number((nearPosition.z + 1.4).toFixed(3)),
+      };
+      this.velocity = { x: 0, y: 0, z: 0 };
+      this.activeOrder = null;
+      this.activeOrderLabel = null;
+      this.teleportSeq += 1;
+    }
+    if (this.joined) {
+      this.spawnVerified = false;
+      this.joinedAt = Date.now();
+      this.pushMemory("lifecycle", `Dimension synced ${prevDim} -> ${dimension}`, true, this.position);
+      this.saveWorldSnapshot();
+    }
+    this.lastUpdatedAt = Date.now();
+    this.lastSyncedAt = this.lastUpdatedAt;
+    this.emit();
+    return true;
   }
 
   public joinWorld(opts: {
@@ -457,9 +510,29 @@ export class Player2Service {
       if (opts.followPlayer1 !== undefined) {
         this.isFollowingPlayer1 = Boolean(opts.followPlayer1);
       }
-      this.dimension = opts.dimension;
+      if (this.dimension !== opts.dimension) {
+        this.dimension = opts.dimension;
+        if (opts.spawnPosition) {
+          this.position = {
+            x: Number(opts.spawnPosition.x.toFixed(3)),
+            y: Number(opts.spawnPosition.y.toFixed(3)),
+            z: Number(opts.spawnPosition.z.toFixed(3)),
+          };
+        } else {
+          this.position = {
+            x: Number((opts.player1Position.x + 2.5).toFixed(3)),
+            y: Number(opts.player1Position.y.toFixed(3)),
+            z: Number((opts.player1Position.z + 1.5).toFixed(3)),
+          };
+        }
+        this.velocity = { x: 0, y: 0, z: 0 };
+        this.teleportSeq += 1;
+        this.spawnVerified = false;
+        this.joinedAt = Date.now();
+      }
       this.worldName = opts.worldName;
       this.lastUpdatedAt = Date.now();
+      this.lastSyncedAt = this.lastUpdatedAt;
       this.emit();
       return { alreadyJoined: true, snapshot: this.getSnapshot() };
     }
@@ -986,6 +1059,7 @@ export class Player2Service {
     this.renderMounted = false;
     this.renderTicks = 0;
     this.lastRenderTickAt = null;
+    this.lastSyncedAt = null;
     this.spawnVerified = false;
     this.renderTickWaiters.clear();
     this.emit();

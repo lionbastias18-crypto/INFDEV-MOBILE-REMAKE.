@@ -5022,6 +5022,7 @@ const App: React.FC = () => {
         });
         const spawnCheck = await player2Service.waitForVerifiedSpawn(900);
         persistCurrentWorldState({ player2Snapshot: player2Service.toPersistedSnapshot() });
+        const p2After = player2Service.getSnapshot();
         await send({
           ok: true,
           data: {
@@ -5031,7 +5032,15 @@ const App: React.FC = () => {
             renderTicks: spawnCheck.renderTicks,
             groundVerified: Boolean(resolvedSpawn?.groundFound),
             chunkLoaded: Boolean(resolvedSpawn?.chunkLoaded),
-            player2: player2Service.getSnapshot(),
+            presenceState: p2After.presenceState,
+            entityVisible: p2After.entityVisible,
+            playerId: p2After.playerId,
+            sessionId: p2After.sessionId,
+            worldId: p2After.worldId,
+            dimension: p2After.dimension,
+            position: p2After.position,
+            rotation: p2After.rotation,
+            player2: p2After,
           },
         });
         return;
@@ -7325,10 +7334,15 @@ const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    const dimNorm: "overworld" | "nether" | "end" =
+      dimension === "nether" || dimension === "end" ? dimension : "overworld";
+    if (appState === "playing" && activeWorldId) {
+      player2Service.syncDimension(dimNorm, activePlayerPosRef.current);
+    }
     mcpClientManager.updateWorldMetadata({
       worldId: activeWorldId ? String(activeWorldId) : null,
       worldName: currentWorld?.name || null,
-      dimension: String(dimension || "overworld"),
+      dimension: dimNorm,
       gameMode: String(currentWorld?.gameMode || "survival"),
       isPlaying: appState === "playing" && Boolean(activeWorldId),
     });
