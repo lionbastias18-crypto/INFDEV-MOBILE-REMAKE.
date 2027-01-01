@@ -52,6 +52,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(InfdevWebViewerPlugin.class);
         registerPlugin(InfdevAppIntegrityPlugin.class);
         registerPlugin(InfdevMultiWindowPlugin.class);
+        registerPlugin(InfdevAppUpdaterPlugin.class);
         super.onCreate(savedInstanceState);
 
         if (getWindow() != null) {
@@ -99,6 +100,9 @@ public class MainActivity extends BridgeActivity {
                 @Override
                 public void onPageFinished(WebView view, String url) {
                     super.onPageFinished(view, url);
+                    if (url != null && (url.contains(FIREBASE_AUTH_HOST) || url.contains("accounts.google.com"))) {
+                        flushCookiesSafely();
+                    }
                     if (isDisallowedUserAgentUrl(url)) {
                         notifyAndroidOAuthError("auth/disallowed-useragent");
                         view.post(() -> view.loadUrl("https://" + FIREBASE_AUTH_HOST + "/"));
@@ -141,6 +145,7 @@ public class MainActivity extends BridgeActivity {
         settings.setSupportMultipleWindows(true);
         settings.setDomStorageEnabled(true);
         settings.setDatabaseEnabled(true);
+        settings.setCacheMode(WebSettings.LOAD_DEFAULT);
         settings.setMediaPlaybackRequiresUserGesture(false);
         settings.setUseWideViewPort(true);
         settings.setLoadWithOverviewMode(true);
@@ -257,6 +262,7 @@ public class MainActivity extends BridgeActivity {
             @Override
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
+                flushCookiesSafely();
                 if (isDisallowedUserAgentUrl(url)) {
                     notifyAndroidOAuthError("auth/disallowed-useragent");
                     dismissAuthPopupDialog();
@@ -377,9 +383,11 @@ public class MainActivity extends BridgeActivity {
             null
         );
         flushCookiesSafely();
-        if (pauseTimersAndJs && !isWebViewSuspended && pendingWebViewPauseRunnable == null) {
+        boolean authDialogActive = activeAuthDialog != null && activeAuthDialog.isShowing();
+        if (pauseTimersAndJs && !authDialogActive && !isWebViewSuspended && pendingWebViewPauseRunnable == null) {
             pendingWebViewPauseRunnable = () -> {
                 pendingWebViewPauseRunnable = null;
+                if (activeAuthDialog != null && activeAuthDialog.isShowing()) return;
                 if (getBridge() == null || getBridge().getWebView() == null) return;
                 if (!isWebViewSuspended) {
                     isWebViewSuspended = true;

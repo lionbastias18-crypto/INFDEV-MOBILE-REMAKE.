@@ -39,6 +39,18 @@ import {
 import firebaseConfig from "../firebase-applet-config.json";
 import { World } from "./worldPersistence";
 import { RealmData } from "../types";
+import {
+  AuthSessionMetadata,
+  buildAuthSessionMetaFromUser,
+  clearAuthSessionMeta,
+  loadAuthSessionMeta,
+  refreshIdTokenSafely,
+  SafeTokenRefreshResult,
+  saveAuthSessionMeta,
+} from "./authSessionPersistence";
+
+export type { AuthSessionMetadata, SafeTokenRefreshResult };
+export { loadAuthSessionMeta, saveAuthSessionMeta, clearAuthSessionMeta };
 
 // Initialize Firebase
 const app = initializeApp(firebaseConfig);
@@ -110,11 +122,6 @@ if (typeof window !== "undefined") {
 } else {
   void testConnection();
 }
-
-const googleProvider = new GoogleAuthProvider();
-googleProvider.setCustomParameters({
-  prompt: "select_account"
-});
 
 export const FIRESTORE_QUOTA_CONSOLE_URL = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/firestore/databases/${firebaseConfig.firestoreDatabaseId}/data?openUpgradeDialog=true`;
 
@@ -316,6 +323,15 @@ export function formatAuthError(error: unknown, lang: string = "es"): string {
       ? "Esta cuenta de usuario ha sido inhabilitada."
       : "This user account has been disabled.";
   }
+  if (
+    code === "auth/user-token-expired" ||
+    code === "auth/invalid-user-token" ||
+    code === "auth/token-expired"
+  ) {
+    return lang === "es"
+      ? "Tu sesión expiró por seguridad. Inicia sesión nuevamente; tus mundos y datos locales permanecen intactos."
+      : "Your session expired for security. Please sign in again; your worlds and local data remain intact.";
+  }
   if (code === "auth/too-many-requests") {
     return lang === "es"
       ? "Demasiados intentos fallidos. Por seguridad, espera 2 minutos o restablece tu contraseña."
@@ -395,9 +411,61 @@ export function getCurrentFirebaseUser(): User | null {
   return auth.currentUser;
 }
 
+/**
+ * Waits for Firebase Auth to finish hydrating persisted credentials from IndexedDB / localStorage
+ * before deciding whether the user is signed out. Prevents flashing the login screen on cold boot
+ * or right after an in-place APK update.
+ */
+export async function waitForAuthReady(timeoutMs: number = 6000): Promise<User | null> {
+  try {
+    if (typeof (auth as any).authStateReady === "function") {
+      await withAuthTimeout((auth as any).authStateReady(), timeoutMs, "auth/ready-timeout");
+      return auth.currentUser;
+    }
+    return await new Promise<User | null>((resolve) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        resolve(auth.currentUser);
+      }, timeoutMs);
+      const unsub = onAuthStateChanged(auth, (u) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        unsub();
+        resolve(u);
+      });
+    });
+  } catch {
+    return auth.currentUser;
+  }
+}
+
+export async function ensureFreshFirebaseIdToken(options?: {
+  forceRefresh?: boolean;
+}): Promise<SafeTokenRefreshResult> {
+  const isOnline =
+    typeof navigator === "undefined" || typeof navigator.onLine !== "boolean"
+      ? true
+      : navigator.onLine;
+  return refreshIdTokenSafely({
+    user: auth.currentUser,
+    isOnline,
+    forceRefresh: Boolean(options?.forceRefresh),
+  });
+}
+
+export function persistAuthSessionSnapshot(user: User, appVersionCode?: number): void {
+  saveAuthSessionMeta(buildAuthSessionMetaFromUser(user, { appVersionCode }));
+}
+
 export async function checkGoogleRedirectResult(): Promise<User | null> {
   try {
     const result = await withAuthTimeout(getRedirectResult(auth), 12000);
+    if (result?.user) {
+      persistAuthSessionSnapshot(result.user);
+    }
     return result?.user ?? null;
   } catch (error: any) {
     console.error("Google redirect result error:", error);
@@ -406,12 +474,21 @@ export async function checkGoogleRedirectResult(): Promise<User | null> {
 }
 
 // Public API Auth: Google Sign-In
-export async function loginWithGoogle(): Promise<User | null> {
+export async function loginWithGoogle(options?: {
+  forceAccountSelect?: boolean;
+}): Promise<User | null> {
   lastAndroidOAuthErrorCode = null;
   const nativeAndroid = isNativeCapacitorAndroid();
+  const provider = new GoogleAuthProvider();
+  if (options?.forceAccountSelect) {
+    provider.setCustomParameters({ prompt: "select_account" });
+  }
 
   try {
-    const result = await withAuthTimeout(signInWithPopup(auth, googleProvider), 25000);
+    const result = await withAuthTimeout(signInWithPopup(auth, provider), 25000);
+    if (result.user) {
+      persistAuthSessionSnapshot(result.user);
+    }
     return result.user;
   } catch (error: any) {
     if (lastAndroidOAuthErrorCode) {
@@ -425,7 +502,7 @@ export async function loginWithGoogle(): Promise<User | null> {
       (code === "auth/popup-blocked" ||
         code === "auth/operation-not-supported-in-this-environment")
     ) {
-      await signInWithRedirect(auth, googleProvider);
+      await signInWithRedirect(auth, provider);
       return null;
     }
     console.error("Authentication error using Google:", error);
@@ -500,13 +577,15 @@ export async function sendPasswordReset(email: string): Promise<void> {
   );
 }
 
-// Public API Auth: Sign Out
+// Public API Auth: Sign Out (explicit user action only; never wipes local worlds or settings)
 export async function logoutFirebase(): Promise<void> {
   try {
     await signOut(auth);
   } catch (error: any) {
     console.error("Sign out error:", error);
     throw error;
+  } finally {
+    clearAuthSessionMeta();
   }
 }
 

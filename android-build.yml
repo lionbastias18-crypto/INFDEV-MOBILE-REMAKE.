@@ -56,6 +56,10 @@ jobs:
         working-directory: android
         run: |
           chmod +x gradlew
+          BASE_CODE=$(node -p "const v = require('../version.json'); Number(v.versionCode) || 113" 2>/dev/null || echo 113)
+          CI_CODE=$((100 + ${GITHUB_RUN_NUMBER:-1}))
+          export ANDROID_VERSION_CODE=$(( CI_CODE > BASE_CODE ? CI_CODE : BASE_CODE ))
+          echo "Manual Debug APK versionCode=${ANDROID_VERSION_CODE}"
           ./gradlew assembleDebug --no-daemon
           APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
           APKSIGNER=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -maxdepth 2 -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)
@@ -92,6 +96,10 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
+          BASE_CODE=$(node -p "const v = require('../version.json'); Number(v.versionCode) || 113" 2>/dev/null || echo 113)
+          CI_CODE=$((100 + ${GITHUB_RUN_NUMBER:-1}))
+          export ANDROID_VERSION_CODE=$(( CI_CODE > BASE_CODE ? CI_CODE : BASE_CODE ))
+          echo "Manual Release APK/AAB versionCode=${ANDROID_VERSION_CODE}"
           ./gradlew assembleRelease bundleRelease --no-daemon
           APK_PATH="app/build/outputs/apk/release/app-release.apk"
           APKSIGNER=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -maxdepth 2 -name apksigner 2>/dev/null | sort -V | tail -n 1)

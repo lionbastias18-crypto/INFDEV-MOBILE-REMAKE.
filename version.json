@@ -1,0 +1,7 @@
+{
+  "appId": "com.infdev.voxelengine",
+  "versionCode": 113,
+  "versionName": "1.0.113",
+  "releaseChannel": "stable",
+  "minSupportedVersionCode": 100
+}

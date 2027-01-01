@@ -113,7 +113,11 @@ jobs:
       - name: Build & Verify Debug APK (apksigner + SHA-256)
         working-directory: android
         run: |
-          export ANDROID_VERSION_CODE=$((100 + ${GITHUB_RUN_NUMBER:-1}))
+          BASE_CODE=$(node -p "const v = require('../version.json'); Number(v.versionCode) || 113" 2>/dev/null || echo 113)
+          CI_CODE=$((100 + ${GITHUB_RUN_NUMBER:-1}))
+          export ANDROID_VERSION_CODE=$(( CI_CODE > BASE_CODE ? CI_CODE : BASE_CODE ))
+          echo "Building Debug APK with ANDROID_VERSION_CODE=${ANDROID_VERSION_CODE} (applicationId com.infdev.voxelengine)"
+          echo "::notice::If installing Debug over a prior Debug APK, keep the same keystore (SIGN_DEBUG_WITH_RELEASE=true with shared secrets) to avoid INSTALL_FAILED_UPDATE_INCOMPATIBLE."
           ./gradlew assembleDebug --no-daemon
           APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
           test -s "$APK_PATH"
@@ -232,7 +236,10 @@ jobs:
           EXPECTED_RELEASE_SHA256: ${{ vars.OFFICIAL_PLAY_CERT_SHA256 }}
         run: |
           chmod +x gradlew
-          export ANDROID_VERSION_CODE=$((100 + ${GITHUB_RUN_NUMBER:-1}))
+          BASE_CODE=$(node -p "const v = require('../version.json'); Number(v.versionCode) || 113" 2>/dev/null || echo 113)
+          CI_CODE=$((100 + ${GITHUB_RUN_NUMBER:-1}))
+          export ANDROID_VERSION_CODE=$(( CI_CODE > BASE_CODE ? CI_CODE : BASE_CODE ))
+          echo "Building Release APK/AAB with ANDROID_VERSION_CODE=${ANDROID_VERSION_CODE} (applicationId com.infdev.voxelengine)"
           ./gradlew assembleRelease bundleRelease --no-daemon
 
           APK_PATH="app/build/outputs/apk/release/app-release.apk"

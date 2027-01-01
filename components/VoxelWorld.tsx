@@ -17,6 +17,15 @@ import { createNoise2D, createNoise3D } from 'simplex-noise';
 import { isSoftwareWebGL } from '../utils/webglUtils';
 import { EnchantmentId, getBaseBlockBreakDurationMs, getToolMiningSpeedMultiplier, getEnchantedBlockDrops, canToolHarvestBlockDrops } from '../services/enchantments';
 import { isChristmasEventActive } from '../services/christmasEvent';
+import {
+  ActiveChristmasActivity,
+  ChristmasExpansionState,
+  ChristmasNpcDef,
+  HiddenGiftNode,
+  PolarZoneId,
+} from '../services/christmasExpansion';
+import { ChristmasWorldScene } from './ChristmasWorldScene';
+import { resolveWorldIsolationPolicy } from '../services/worldAudit';
 import { DEBUG_CATEGORIES, DEBUG_FLOOR_Y, DEBUG_PEDESTAL_Y, DEBUG_BLOCK_Y, getDebugWorldLayout } from '../services/debugWorldCatalog';
 import { getBreakCrackTexture, TextureCache } from '../textures';
 import { ActiveAddonEffects, EMPTY_ADDON_EFFECTS, isLogBlockForTimber, isOreBlockForVeinMiner } from '../services/addonsRuntime';
@@ -270,6 +279,9 @@ const caveNoise = (x: number, y: number, z: number, cave3DOverride?: (x: number,
 let activeWorldId = 'temp';
 let activeWorldSeed = 0;
 let activeWorldType = 'normal';
+let activeGameMode = 'survival';
+let activeBiomeProfile = 'default';
+let activeTemplateId: string | null = null;
 let activeDimension = 'overworld';
 let activeUserRole = 'user';
 let activeBiomeConfig: { surface: number; underground: number; flora: number } | null = null;
@@ -360,11 +372,14 @@ const computeBiomeHeights = (baseNoise: number, fbm: number, ridged: number) => 
 };
 
 const _getWorldHeight = (x: number, z: number) => {
+    if (normalizeGameMode(activeGameMode) === 'minigames') {
+        return { h: 0, biome: 'void' };
+    }
     if (activeWorldType === 'debug') {
         return { h: DEBUG_FLOOR_Y, biome: 'plains' };
     }
     if (activeWorldType === 'flat' || activeWorldType === 'plano' || activeWorldType === 'plano_infinito') {
-        return { h: 55, biome: 'plains' };
+        return { h: 55, biome: activeBiomeProfile === 'frozen' || activeTemplateId === 'north_pole_event' ? 'snow' : 'plains' };
     }
     if (activeWorldType === 'infdev' || activeWorldType === 'infdev_mobile') {
         const hInfdev = 61 + Math.round(
@@ -1140,6 +1155,14 @@ interface VoxelWorldProps {
   }) => void;
   initialVillagerStates?: Record<string, VillagerPersistedState>;
   onVillagerStatesChange?: (states: Record<string, VillagerPersistedState>) => void;
+  templateId?: string | null;
+  biomeProfile?: string | null;
+  christmasExpansion?: ChristmasExpansionState;
+  activeChristmasActivity?: ActiveChristmasActivity | null;
+  onCollectHiddenGift?: (gift: HiddenGiftNode) => void;
+  onInteractChristmasNpc?: (npc: ChristmasNpcDef) => void;
+  onDiscoverPolarZone?: (zoneId: PolarZoneId) => void;
+  onActivityCheckpointHit?: (checkpointIndex: number) => void;
 }
 
 // Exact physical collision bounds aligned cleanly with each entity model so NO part of any mob penetrates blocks
@@ -1449,7 +1472,14 @@ const Animal = React.memo<{
         drops.push({ type: BlockType.FROST_SHARD, count: 1 + (Math.random() < 0.55 ? 1 : 0) });
         drops.push({ type: BlockType.ROTTEN_FLESH, count: 1 });
         if (Math.random() < 0.18) drops.push({ type: BlockType.ICE_SKATES, count: 1 });
-        if (isSurvival && activeWorldType !== 'debug' && isChristmasEventActive() && Math.random() < 0.22) {
+        if (
+          isSurvival &&
+          activeWorldType !== 'debug' &&
+          activeDimension === 'overworld' &&
+          normalizeGameMode(activeGameMode) !== 'minigames' &&
+          isChristmasEventActive() &&
+          Math.random() < 0.22
+        ) {
           drops.push({ type: BlockType.XMAS_GIFT_BOX, count: 1 });
         }
         break;
@@ -7116,6 +7146,7 @@ const NightMobSpawner: React.FC<NightMobSpawnerProps> = ({
       
       const isCreative = gameState.isCreative() || gameState.isSpectator();
       const isNoMobWorld =
+        normalizeGameMode(activeGameMode) === 'minigames' ||
         activeWorldType === 'debug' ||
         activeWorldType === 'flat' ||
         activeWorldType === 'plano' ||
@@ -7806,6 +7837,14 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
     onPerfTelemetry,
     initialVillagerStates,
     onVillagerStatesChange,
+    templateId = null,
+    biomeProfile = 'default',
+    christmasExpansion,
+    activeChristmasActivity = null,
+    onCollectHiddenGift,
+    onInteractChristmasNpc,
+    onDiscoverPolarZone,
+    onActivityCheckpointHit,
 }) => {
   const [isVisibilitySuspended, setIsVisibilitySuspended] = useState<boolean>(() =>
     typeof document !== 'undefined' ? Boolean(document.hidden) : false
@@ -7842,12 +7881,22 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
   activeWorldId = worldId || 'temp';
   activeWorldSeed = typeof seed === 'number' && !isNaN(seed) ? seed : 0;
   activeWorldType = worldType || 'normal';
+  activeGameMode = normalizeGameMode(gameMode);
+  activeBiomeProfile = biomeProfile || 'default';
+  activeTemplateId = templateId || null;
   activeDimension = dimension;
   activeUserRole = userRole;
   activeBiomeConfig = biomeConfig;
   activeNoiseConfig = noiseConfig || DEFAULT_NOISE_CONFIG;
   activeWorldDifficulty = difficulty;
   activeCustomModeRules = customModeRules || null;
+  const worldPolicy = resolveWorldIsolationPolicy({
+    worldType,
+    gameMode,
+    dimension,
+    templateId,
+    christmasEventActive: isChristmasEventActive(),
+  });
   const addonEffectsRef = useRef<ActiveAddonEffects>(addonEffects || EMPTY_ADDON_EFFECTS);
   addonEffectsRef.current = addonEffects || EMPTY_ADDON_EFFECTS;
   const [textureRevision, setTextureRevision] = useState(0);
@@ -8718,7 +8767,9 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
   }, [worldId, initialEdits, enqueueFluidNeighbors]);
 
   const isDebugWorld = worldType === 'debug';
+  const isMinigameWorld = normalizeGameMode(gameMode) === 'minigames';
   const isFlatWorld = worldType === 'flat' || worldType === 'plano' || worldType === 'plano_infinito';
+  const isFrozenFlatWorld = isFlatWorld && (biomeProfile === 'frozen' || templateId === 'north_pole_event');
 
   useEffect(() => {
     lastGenerationCoords.current = { x: NaN, z: NaN };
@@ -8739,6 +8790,9 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
     
     // Limit to terrain gen if chunk isn't loaded
     if (!chunk) {
+        if (isMinigameWorld) {
+            return 0;
+        }
         if (isDebugWorld) {
             return DEBUG_FLOOR_Y + 1;
         }
@@ -8935,8 +8989,10 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
             data[base + DEBUG_BLOCK_Y * CHUNK_SIZE] = p.blockType;
           }
         }
+      } else if (isMinigameWorld) {
+        // Minigame arenas are strictly isolated in a pure air void — zero Overworld terrain, water, caves, or structures below.
       } else if (isFlatWorld) {
-      // Highly optimized flat world logic: jagged bedrock, deepslate, minerals, stone, dirt, grass
+      // Highly optimized flat world logic: jagged bedrock, deepslate, minerals, stone, dirt, grass (or snow for North Pole!)
       const flatHeight = 55;
       for (let x = 0; x < CHUNK_SIZE; x++) {
         for (let z = 0; z < CHUNK_SIZE; z++) {
@@ -8948,9 +9004,9 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
               const rBed = getSeededRandom(999, x + cx * CHUNK_SIZE, z + cz * CHUNK_SIZE, y);
               data[idx] = rBed < (3 - y) * 0.45 ? BlockType.BEDROCK : BlockType.TERRACOTTA_BROWN;
             } else if (y === flatHeight) {
-              data[idx] = BlockType.GRASS;
+              data[idx] = isFrozenFlatWorld ? BlockType.SNOW : BlockType.GRASS;
             } else if (y >= flatHeight - 2) {
-              data[idx] = BlockType.DIRT;
+              data[idx] = isFrozenFlatWorld ? BlockType.SNOW_BRICK : BlockType.DIRT;
             } else {
               // Deep layers and minerals in flat world
               const isDeepSlate = y < 20;
@@ -9548,7 +9604,7 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
             } else if (r1 >= 0.085 && r1 < 0.095 && h + 1 < WORLD_HEIGHT) {
               const crysIdx = (x * CHUNK_SIZE * WORLD_HEIGHT) + ((h + 1) * CHUNK_SIZE) + z;
               if (data[crysIdx] === BlockType.AIR) data[crysIdx] = BlockType.FROST_CRYSTAL_CLUSTER;
-            } else if (r1 >= 0.9965 && h + 1 < WORLD_HEIGHT && isChristmasEventActive()) {
+            } else if (r1 >= 0.9965 && h + 1 < WORLD_HEIGHT && !isDebugWorld && !isMinigameWorld && isChristmasEventActive()) {
               const coinIdx = (x * CHUNK_SIZE * WORLD_HEIGHT) + ((h + 1) * CHUNK_SIZE) + z;
               if (data[coinIdx] === BlockType.AIR) data[coinIdx] = BlockType.CANDY_COIN_TOKEN;
             } else if (r1 > 0.25 && r1 < 0.74 && h + 1 < WORLD_HEIGHT) {
@@ -9560,8 +9616,8 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
       }
     }
 
-      // --- OVERWORLD STRUCTURES (Works across Normal, Flat, and Infdev worlds!) ---
-      if (activeDimension === 'overworld') {
+      // --- OVERWORLD STRUCTURES (Isolated away from Debug, Minigames, and North Pole flat worlds!) ---
+      if (activeDimension === 'overworld' && !isMinigameWorld && !isDebugWorld && !isFrozenFlatWorld) {
       const centerSurface = isFlatWorld ? { h: 55, biome: 'plains' } : getWorldHeight(cx * CHUNK_SIZE + 8, cz * CHUNK_SIZE + 8);
       const isMineshaftChunk =
         !isFlatWorld &&
@@ -9597,13 +9653,13 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
       const isInfdevWorld = worldType === 'infdev' || worldType === 'infdev_mobile';
       const villageInfo = getVillageLayoutInfo(cx, cz, seed, isFlatWorld, activeDimension);
       const rHutCheck = getSeededRandom(seed, cx, cz, 150);
-      const isStarterPyramid = cx === -2 && cz === -1;
+      const isStarterPyramid = !isFlatWorld && !isInfdevWorld && worldType === 'normal' && cx === -2 && cz === -1;
       const isDesertPyramid =
         !villageInfo &&
         !isMineshaftChunk &&
         (isStarterPyramid ||
           (!isFlatWorld && centerSurface.biome === 'desert' && centerSurface.h >= 57 && rHutCheck < 0.14) ||
-          (isFlatWorld && rHutCheck < 0.025));
+          (isFlatWorld && !isFrozenFlatWorld && rHutCheck < 0.025));
       if (isDesertPyramid) {
         const dh = isFlatWorld ? 55 : Math.max(57, centerSurface.h);
         // Clear any hillside / terrain above the pyramid courtyard so entrance & towers are never buried
@@ -9917,7 +9973,7 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
         const groundFill = isDesert ? BlockType.SAND : BlockType.DIRT;
         const lawnMat = isDesert ? BlockType.SAND : (isFrozen ? BlockType.SNOW : BlockType.GRASS);
         const lampHead = isFrozen ? BlockType.ICE_LANTERN : BlockType.TORCH;
-        const holidayPlazas = isChristmasEventActive() && !isAbandonedFrozen;
+        const holidayPlazas = isChristmasEventActive() && !isAbandonedFrozen && !isMinigameWorld && !isDebugWorld;
 
         const setChunkBlock = (x: number, y: number, z: number, b: BlockType) => {
           if (x >= 0 && x < CHUNK_SIZE && z >= 0 && z < CHUNK_SIZE && y >= 0 && y < WORLD_HEIGHT) {
@@ -10388,11 +10444,11 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
     savedChunksRef.current[k] = data;
     touchChunkLru(k);
     return data;
-  }, [isFlatWorld, isDebugWorld, worldId, touchChunkLru]);
+  }, [isFlatWorld, isFrozenFlatWorld, isDebugWorld, isMinigameWorld, worldId, touchChunkLru]);
 
   const _generateEntities = useCallback((cx: number, cz: number) => {
     const chunkEntities: EntityData[] = [];
-    if (isFlatWorld || isDebugWorld) return chunkEntities; // No wild animals/mobs in flat or debug worlds
+    if (isFlatWorld || isDebugWorld || isMinigameWorld) return chunkEntities; // No wild animals/mobs in flat, debug, or minigame worlds
 
     const worldConf = getNoiseForWorld(worldId);
     const chunkSeed = worldConf.seed;
@@ -14863,6 +14919,23 @@ const VoxelWorld: React.FC<VoxelWorldProps> = ({
           particleCountOverride={renderBudget.weatherParticles}
         />
 
+        {worldPolicy.allowChristmasDecor !== 'none' && christmasExpansion && (
+          <ChristmasWorldScene
+            playerPosRef={playerPosRef}
+            expansionState={christmasExpansion}
+            activeActivity={activeChristmasActivity}
+            fullNorthPole={worldPolicy.allowChristmasDecor === 'full'}
+            reduceVisualEffects={perfConfig?.reduceVisualEffects ?? false}
+            ultraOptimization={ultraOptimization}
+            isSoftwareGL={isSoftwareGL}
+            lang={lang}
+            onCollectHiddenGift={onCollectHiddenGift}
+            onInteractNpc={onInteractChristmasNpc}
+            onDiscoverZone={onDiscoverPolarZone}
+            onActivityCheckpointHit={onActivityCheckpointHit}
+          />
+        )}
+
         <NightMobSpawner 
           gameTimeRef={gameTimeRef} 
           entitiesRef={entitiesRef} 
@@ -15315,9 +15388,13 @@ const WeatherSystem: React.FC<WeatherSystemProps> = ({ playerPosRef, weatherRef,
       cachedWeatherBiomeRef.current = getWorldHeight(pPos.x, pPos.z).biome;
     }
     const biome = cachedWeatherBiomeRef.current;
-    const festiveSnow = biome === 'snow' && !reduceVisualEffects && isChristmasEventActive();
+    const isIsolatedWeatherOff =
+      activeDimension !== 'overworld' ||
+      activeWorldType === 'debug' ||
+      normalizeGameMode(activeGameMode) === 'minigames';
+    const festiveSnow = !isIsolatedWeatherOff && biome === 'snow' && !reduceVisualEffects && isChristmasEventActive();
 
-    if ((activeWeather === 'clear' && !festiveSnow) || !pointsRef.current) {
+    if (isIsolatedWeatherOff || (activeWeather === 'clear' && !festiveSnow) || !pointsRef.current) {
       if (pointsRef.current) pointsRef.current.visible = false;
       return;
     }
@@ -15585,6 +15662,12 @@ const MinecraftEnvironment: React.FC<MinecraftEnvironmentProps> = ({
       dirIntensity = 0.2;
       dirColor = '#a855f7';
       fogColor = '#0b0514';
+      sunriseBucket = -1;
+    } else if (normalizeGameMode(activeGameMode) === 'minigames') {
+      ambientIntensity = 0.85;
+      dirIntensity = 0.6;
+      dirColor = '#fef3c7';
+      fogColor = '#38bdf8';
       sunriseBucket = -1;
     }
 

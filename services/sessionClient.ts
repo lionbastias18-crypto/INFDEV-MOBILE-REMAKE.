@@ -203,10 +203,9 @@ if (typeof document !== "undefined") {
 export async function getFirebaseIdTokenSafe(): Promise<string | null> {
   if (typeof window === "undefined") return null;
   try {
-    const { auth } = await import("./firebaseService");
-    const user = auth?.currentUser;
-    if (!user) return null;
-    return await user.getIdToken();
+    const { ensureFreshFirebaseIdToken } = await import("./firebaseService");
+    const result = await ensureFreshFirebaseIdToken({ forceRefresh: false });
+    return result.token;
   } catch {
     return null;
   }

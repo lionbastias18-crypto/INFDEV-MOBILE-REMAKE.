@@ -4,15 +4,32 @@ android {
     namespace = "com.infdev.voxelengine"
     compileSdk = rootProject.ext.compileSdkVersion
 
+    def versionJsonFile = file("../../version.json")
+    def fallbackVersionCode = 113
+    def fallbackVersionName = null
+    if (versionJsonFile.exists()) {
+        def parsedVersion = new groovy.json.JsonSlurper().parseText(versionJsonFile.text)
+        if (parsedVersion?.versionCode instanceof Number && parsedVersion.versionCode.intValue() > 0) {
+            fallbackVersionCode = parsedVersion.versionCode.intValue()
+        }
+        if (parsedVersion?.versionName instanceof String && parsedVersion.versionName.trim()) {
+            fallbackVersionName = parsedVersion.versionName.trim()
+        }
+    }
     def envVersionCode = System.getenv("ANDROID_VERSION_CODE")
-    def appVersionCode = (envVersionCode != null && envVersionCode.isInteger()) ? envVersionCode.toInteger() : 100
+    def appVersionCode = (envVersionCode != null && envVersionCode.isInteger() && envVersionCode.toInteger() > 0)
+        ? Math.max(envVersionCode.toInteger(), fallbackVersionCode)
+        : fallbackVersionCode
+    def appVersionName = (appVersionCode == fallbackVersionCode && fallbackVersionName != null)
+        ? fallbackVersionName
+        : "1.0.${appVersionCode}"
 
     defaultConfig {
         applicationId "com.infdev.voxelengine"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode appVersionCode
-        versionName "1.0.${appVersionCode}"
+        versionName appVersionName
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Exclude VCS files plus any keystores, private keys, or .env files from APK assets

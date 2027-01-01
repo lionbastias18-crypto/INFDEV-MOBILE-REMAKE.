@@ -1279,11 +1279,12 @@ export const MenuPanorama3D: React.FC<MenuPanorama3DProps> = ({
       {onEnterCinemaMode && (
         <button
           onClick={onEnterCinemaMode}
-          className="absolute top-3 sm:top-4 right-3 sm:right-4 z-30 bg-black/65 hover:bg-black/85 backdrop-blur-md text-white/90 hover:text-white px-2.5 sm:px-3 py-1.5 rounded-full border border-white/25 hover:border-emerald-400/60 shadow-lg text-[9.5px] sm:text-[10px] font-mono uppercase tracking-wider flex items-center gap-1.5 transition-all active:scale-95"
+          className="absolute top-[max(0.75rem,env(safe-area-inset-top))] right-[max(0.75rem,env(safe-area-inset-right))] z-30 bg-black/65 hover:bg-black/85 backdrop-blur-md text-white/90 hover:text-white w-9 h-9 sm:w-auto sm:h-auto sm:px-3 sm:py-1.5 rounded-full border border-white/25 hover:border-emerald-400/60 shadow-lg text-[9.5px] sm:text-[10px] font-mono uppercase tracking-wider flex items-center justify-center gap-1.5 transition-all active:scale-95"
           title={isCinemaMode ? "Mostrar Menú" : "Modo Panorámica (Ver mundo en pantalla completa)"}
+          aria-label={isCinemaMode ? "Cerrar Vista 3D" : "Ver Panorámica 3D"}
         >
           <i className={`fas ${isCinemaMode ? "fa-eye-slash text-amber-300" : "fa-eye text-emerald-400"}`} />
-          <span>{isCinemaMode ? "Cerrar Vista 3D" : "Ver Panorámica 3D"}</span>
+          <span className="hidden sm:inline">{isCinemaMode ? "Cerrar Vista 3D" : "Ver Panorámica 3D"}</span>
         </button>
       )}
 

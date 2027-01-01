@@ -257,6 +257,206 @@ export function computePopupAwareHudMetrics(params: {
   };
 }
 
+export interface AutoFitHudInput {
+  width: number;
+  height: number;
+  isPortrait: boolean;
+  inMultiWindow: boolean;
+  showTouchControls: boolean;
+  touchHudScale: number;
+  hasGamepad: boolean;
+}
+
+export interface AutoFitHudLayout {
+  isPopupCompact: boolean;
+  isUltraNarrow: boolean;
+  isCompactShort: boolean;
+  isUltraShort: boolean;
+  effectiveTouchScale: number;
+  joystickPx: number;
+  actionBtnPx: number;
+  actionGapPx: number;
+  actionLayout: "row" | "column";
+  actionClusterWidthPx: number;
+  actionClusterHeightPx: number;
+  topBarBtnPx: number;
+  topBarGapPx: number;
+  topBarHeightPx: number;
+  topBarWidthPx: number;
+  topLeftMaxWidthPx: number;
+  topDrawerMaxHeightPx: number;
+  topDrawerWidthPx: number;
+  centerMaxWidthPx: number;
+  hotbarScale: number;
+  hotbarSlotPx: number;
+  controlPadX: number;
+  controlPadBottom: number;
+  hideControlsCard: boolean;
+  menuCollapseCinemaLabel: boolean;
+  menuTopBarPaddingClass: string;
+}
+
+function clampNum(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) return min;
+  return Math.max(min, Math.min(max, value));
+}
+
+export function computeAutoFitHudLayout(input: AutoFitHudInput): AutoFitHudLayout {
+  const w = Math.max(220, Math.round(Number.isFinite(input.width) && input.width > 0 ? input.width : 360));
+  const h = Math.max(220, Math.round(Number.isFinite(input.height) && input.height > 0 ? input.height : 640));
+  const isPortrait = Boolean(input.isPortrait);
+  const isPopupCompact = isCompactPopupViewport({
+    width: w,
+    height: h,
+    inMultiWindow: Boolean(input.inMultiWindow),
+  });
+  const isUltraNarrow = w < 360;
+  const isCompactShort = h < 460;
+  const isUltraShort = h < 360;
+  const minDim = Math.min(w, h);
+  const requestedScale = clampNum(
+    Number.isFinite(input.touchHudScale) && input.touchHudScale > 0 ? input.touchHudScale : 1,
+    0.7,
+    1.6
+  );
+
+  const controlPadX = isPopupCompact ? 6 : w < 460 ? 8 : w < 820 ? 12 : 20;
+  const controlPadBottom = isPopupCompact ? 6 : isCompactShort ? 6 : 12;
+
+  // Top-right 4-button quick bar (Zoom, Chat, Pause, Drawer)
+  const topBarPad = w < 380 || isPopupCompact ? 4 : 6;
+  const topBarGapPx = w < 360 || isPopupCompact ? 4 : w < 520 ? 5 : 6;
+  const idealTopBtn = isPopupCompact ? 30 : isCompactShort ? 32 : w < 820 ? 36 : 42;
+  const maxTopBtnByWidth = Math.floor((w - controlPadX * 2 - 112 - topBarPad * 2 - topBarGapPx * 3) / 4);
+  const topBarBtnPx = Math.round(clampNum(Math.min(idealTopBtn, maxTopBtnByWidth), 28, 46));
+  const topBarWidthPx = topBarBtnPx * 4 + topBarGapPx * 3 + topBarPad * 2 + 4;
+  const topBarHeightPx = topBarBtnPx + topBarPad * 2 + 4;
+  const topLeftMaxWidthPx = Math.max(88, w - topBarWidthPx - controlPadX * 2 - 8);
+  const topDrawerMaxHeightPx = Math.max(110, h - topBarHeightPx - Math.max(18, controlPadX + 14));
+  const topDrawerWidthPx = Math.max(180, Math.min(260, w - controlPadX * 2 - 8));
+
+  // Action cluster & joystick geometry sized directly (no overflowing CSS transform: scale)
+  const availBottomHeight = Math.max(110, h - topBarHeightPx - controlPadBottom - 12);
+  const actionGapPx = isPopupCompact || h < 420 || isUltraNarrow ? 5 : w < 820 ? 8 : 10;
+  const actionLayout: "row" | "column" =
+    isPortrait || isUltraShort || availBottomHeight < 176 ? "row" : "column";
+
+  const baseJoy = isPopupCompact
+    ? clampNum(minDim * 0.22, 54, 96)
+    : clampNum(minDim * (isPortrait ? 0.21 : 0.22), 68, 134);
+  const baseBtn = isPopupCompact
+    ? clampNum(minDim * 0.115, 30, 42)
+    : h < 430 || w < 390
+      ? clampNum(minDim * 0.105, 34, 46)
+      : clampNum(minDim * 0.105, 40, 58);
+
+  let joyPx = baseJoy * requestedScale;
+  let btnPx = baseBtn * requestedScale;
+
+  const usableW = Math.max(180, w - controlPadX * 2);
+
+  if (input.showTouchControls) {
+    // 1. Vertical clamp so joystick & action cluster never overlap top bar
+    joyPx = Math.min(joyPx, availBottomHeight - 8);
+    if (actionLayout === "column") {
+      const maxBtnH = (availBottomHeight - 8 - actionGapPx * 2) / 3;
+      btnPx = Math.min(btnPx, maxBtnH);
+    } else {
+      btnPx = Math.min(btnPx, availBottomHeight - 8);
+    }
+
+    // 2. Horizontal clamp so joystick + action cluster (+ center hotbar in landscape) always fit inside width
+    if (isPortrait) {
+      const totalNeeded = joyPx + btnPx * 3 + actionGapPx * 2 + 10;
+      if (totalNeeded > usableW) {
+        const availControlsW = Math.max(140, usableW - actionGapPx * 2 - 10);
+        const ratio = availControlsW / Math.max(1, joyPx + btnPx * 3);
+        joyPx *= ratio;
+        btnPx *= ratio;
+      }
+    } else {
+      const minCenterW = Math.max(120, Math.min(280, Math.floor(usableW * 0.42)));
+      const sideBudget = Math.max(96, usableW - minCenterW - 14);
+      const actionSpanW = actionLayout === "row" ? btnPx * 3 + actionGapPx * 2 : btnPx;
+      const totalSideW = joyPx + actionSpanW;
+      if (totalSideW > sideBudget) {
+        const gapReserve = actionLayout === "row" ? actionGapPx * 2 : 0;
+        const scalableBudget = Math.max(84, sideBudget - gapReserve);
+        const scalableCurrent = Math.max(1, joyPx + (actionLayout === "row" ? btnPx * 3 : btnPx));
+        const ratio = scalableBudget / scalableCurrent;
+        joyPx *= ratio;
+        btnPx *= ratio;
+      }
+    }
+  }
+
+  const joystickPx = Math.round(clampNum(joyPx, 48, 152));
+  const actionBtnPx = Math.round(clampNum(btnPx, 28, 64));
+  const actionClusterWidthPx =
+    actionLayout === "row" ? actionBtnPx * 3 + actionGapPx * 2 : actionBtnPx;
+  const actionClusterHeightPx =
+    actionLayout === "column" ? actionBtnPx * 3 + actionGapPx * 2 : actionBtnPx;
+  const effectiveTouchScale = Number(clampNum(joystickPx / Math.max(1, baseJoy), 0.55, 1.6).toFixed(2));
+
+  // Center hotbar & controls legend budget
+  const hideControlsCard = !input.showTouchControls && (w < 860 || h < 460);
+  let centerMaxWidthPx: number;
+  if (input.showTouchControls && isPortrait) {
+    centerMaxWidthPx = Math.max(120, usableW);
+  } else if (input.showTouchControls) {
+    centerMaxWidthPx = Math.max(120, usableW - joystickPx - actionClusterWidthPx - 12);
+  } else {
+    const cardReserve = hideControlsCard ? 0 : Math.min(300, Math.floor(usableW * 0.28));
+    centerMaxWidthPx = Math.max(160, usableW - cardReserve - 16);
+  }
+
+  const hotbarSlotPx = Math.round(
+    clampNum(Math.min((centerMaxWidthPx - 24) / 8.5, Math.max(28, (h - topBarHeightPx) / 9.5)), 28, 42)
+  );
+  const hotbarScale = Number(
+    clampNum(
+      Math.min(
+        centerMaxWidthPx >= 460 && h >= 540 ? (w >= 2200 ? 1.12 : 1.0) : centerMaxWidthPx / 420,
+        (h - topBarHeightPx) / 310
+      ),
+      0.72,
+      1.12
+    ).toFixed(2)
+  );
+
+  const menuCollapseCinemaLabel = w < 560 || isPopupCompact;
+  const menuTopBarPaddingClass = menuCollapseCinemaLabel ? "pr-12 sm:pr-44" : "pr-40 sm:pr-44";
+
+  return {
+    isPopupCompact,
+    isUltraNarrow,
+    isCompactShort,
+    isUltraShort,
+    effectiveTouchScale,
+    joystickPx,
+    actionBtnPx,
+    actionGapPx,
+    actionLayout,
+    actionClusterWidthPx,
+    actionClusterHeightPx,
+    topBarBtnPx,
+    topBarGapPx,
+    topBarHeightPx,
+    topBarWidthPx,
+    topLeftMaxWidthPx,
+    topDrawerMaxHeightPx,
+    topDrawerWidthPx,
+    centerMaxWidthPx,
+    hotbarScale,
+    hotbarSlotPx,
+    controlPadX,
+    controlPadBottom,
+    hideControlsCard,
+    menuCollapseCinemaLabel,
+    menuTopBarPaddingClass,
+  };
+}
+
 export function shouldRunBackgroundTick(params: {
   isDocumentHidden: boolean;
   isAppBackgrounded: boolean;

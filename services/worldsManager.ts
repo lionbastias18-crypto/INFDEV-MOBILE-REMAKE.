@@ -10,6 +10,7 @@ import {
 import { World } from "./worldPersistence";
 import { createWorldBackup, repairWorldRecord, verifyWorldIntegrity } from "./storageEngine";
 import { generateMinigameArenaEdits, OFFICIAL_GAME_MODES } from "./gameModes";
+import { generateNorthPoleWorldLayout, NORTH_POLE_BASE_Y } from "./christmasExpansion";
 
 export interface WorldTemplateDef {
   id: WorldTemplateId;
@@ -98,6 +99,18 @@ export const WORLD_TEMPLATES: WorldTemplateDef[] = [
     accentHex: "#38bdf8",
   },
   {
+    id: "north_pole_event",
+    nameEs: "Polo Norte — Navidad 2026",
+    nameEn: "North Pole — Christmas 2026",
+    descEs: "Mundo navideño completo con 12 zonas, aldea, taller de Papá Noel, lago helado, auroras y 7 NPCs.",
+    descEn: "Full Christmas world with 12 polar zones, village, Santa's workshop, frozen lake, auroras and 7 NPCs.",
+    worldType: "flat",
+    biomeProfile: "frozen",
+    suggestedMode: "adventure",
+    icon: "fa-holly-berry",
+    accentHex: "#ef4444",
+  },
+  {
     id: "infdev_2010",
     nameEs: "Clásico InfDev 2010",
     nameEn: "Classic InfDev 2010",
@@ -149,13 +162,26 @@ export function buildConfiguredWorld(params: {
 }): World {
   const now = Date.now();
   const tpl = WORLD_TEMPLATES.find((t) => t.id === params.templateId);
-  const effectiveType = params.worldType || tpl?.worldType || "normal";
-  const baseY = effectiveType === "flat" ? 58 : effectiveType === "infdev" ? 70 : 80;
+  const isNorthPole = params.templateId === "north_pole_event";
+  const effectiveType: World["worldType"] = isNorthPole
+    ? "flat"
+    : params.worldType || tpl?.worldType || "normal";
+  const effectiveBiomeProfile: NonNullable<World["biomeProfile"]> = isNorthPole
+    ? "frozen"
+    : params.biomeProfile || tpl?.biomeProfile || "default";
+  const baseY = effectiveType === "flat" ? (isNorthPole ? NORTH_POLE_BASE_Y : 58) : effectiveType === "infdev" ? 70 : 80;
   let spawnPos = { x: 0, y: baseY, z: 0 };
   const edits: Record<string, number> = {};
   const chestInventories: Record<string, Record<number, number>> = {};
+  let extraWaypoints: World["waypoints"] = [];
 
-  if (params.templateId === "survival_island") {
+  if (isNorthPole) {
+    const np = generateNorthPoleWorldLayout(NORTH_POLE_BASE_Y);
+    Object.assign(edits, np.edits);
+    Object.assign(chestInventories, np.chestInventories);
+    extraWaypoints = np.waypoints;
+    spawnPos = np.spawnPos;
+  } else if (params.templateId === "survival_island") {
     edits["2,79,2"] = BlockType.CRAFTING_TABLE;
     edits["3,79,2"] = BlockType.CHEST;
     edits["2,80,3"] = BlockType.TORCH;
@@ -184,7 +210,7 @@ export function buildConfiguredWorld(params: {
 
   return {
     id: `world_${now}_${Math.floor(Math.random() * 10000)}`,
-    name: params.name.trim() || "Mi Mundo",
+    name: params.name.trim() || (isNorthPole ? "Polo Norte 2026" : "Mi Mundo"),
     creator: params.creator,
     creatorName: params.creatorName,
     createdAt: now,
@@ -206,22 +232,23 @@ export function buildConfiguredWorld(params: {
     waypoints: [
       {
         id: `wp_spawn_${now}`,
-        name: "Origen (Spawn)",
+        name: isNorthPole ? "Aldea Navideña (Spawn)" : "Origen (Spawn)",
         x: spawnPos.x,
         y: spawnPos.y,
         z: spawnPos.z,
         dimension: "overworld",
-        color: OFFICIAL_GAME_MODES[params.gameMode]?.accentHex || "#10b981",
+        color: isNorthPole ? "#ef4444" : OFFICIAL_GAME_MODES[params.gameMode]?.accentHex || "#10b981",
         createdAt: now,
       },
+      ...extraWaypoints,
     ],
     difficulty: params.difficulty || (params.gameMode === "hardcore" ? "hard" : "normal"),
     dayNightCycle: params.dayNightCycle ?? true,
-    weatherMode: params.weatherMode || "dynamic",
+    weatherMode: isNorthPole ? "snow" : params.weatherMode || "dynamic",
     chunkPreset: params.chunkPreset || "balanced",
     activeAddons: params.activeAddons || [],
     templateId: params.templateId || "classic_wild",
-    biomeProfile: params.biomeProfile || tpl?.biomeProfile || "default",
+    biomeProfile: effectiveBiomeProfile,
     boundaryRadius: params.boundaryRadius || 1200,
     customModeRules: params.customModeRules,
     minigameConfig: params.minigameConfig,

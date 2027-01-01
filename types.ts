@@ -371,6 +371,7 @@ export type WorldTemplateId =
   | 'creative_flat'
   | 'desert_canyon'
   | 'winter_village'
+  | 'north_pole_event'
   | 'infdev_2010';
 
 export type WorldDifficulty = 'peaceful' | 'easy' | 'normal' | 'hard';

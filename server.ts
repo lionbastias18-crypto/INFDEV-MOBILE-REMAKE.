@@ -1,4 +1,5 @@
 import express from "express";
+import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
@@ -1792,6 +1793,77 @@ async function startServer() {
 
   app.post("/api/security/verify-integrity", handleVerifyIntegrity);
   app.post("/api/security/play-integrity/verify", handleVerifyIntegrity);
+
+  // Read-only Android in-place APK update manifest (env-driven, HTTPS-only URLs, zero secrets exposed)
+  app.get("/api/app-update/latest", (_req, res) => {
+    let baseVersionCode = 113;
+    let baseVersionName = "1.0.113";
+    let appId = "com.infdev.voxelengine";
+    try {
+      const versionPath = path.join(__dirname, "version.json");
+      if (fs.existsSync(versionPath)) {
+        const parsed = JSON.parse(fs.readFileSync(versionPath, "utf8"));
+        if (typeof parsed?.appId === "string" && parsed.appId.trim()) {
+          appId = parsed.appId.trim();
+        }
+        if (typeof parsed?.versionCode === "number" && Number.isFinite(parsed.versionCode) && parsed.versionCode > 0) {
+          baseVersionCode = Math.floor(parsed.versionCode);
+        }
+        if (typeof parsed?.versionName === "string" && parsed.versionName.trim()) {
+          baseVersionName = parsed.versionName.trim();
+        }
+      }
+    } catch {}
+
+    const envCodeRaw = Number(process.env.APP_LATEST_VERSION_CODE || "");
+    const latestVersionCode =
+      Number.isFinite(envCodeRaw) && envCodeRaw > 0 ? Math.floor(envCodeRaw) : baseVersionCode;
+    const latestVersionName =
+      String(process.env.APP_LATEST_VERSION_NAME || "").trim() ||
+      (latestVersionCode === baseVersionCode ? baseVersionName : `1.0.${latestVersionCode}`);
+
+    const rawApkUrl = String(process.env.APP_LATEST_APK_URL || "").trim();
+    let validatedApkUrl: string | null = null;
+    if (rawApkUrl) {
+      try {
+        const parsedUrl = new URL(rawApkUrl);
+        if (parsedUrl.protocol === "https:" && parsedUrl.hostname) {
+          validatedApkUrl = parsedUrl.toString();
+        }
+      } catch {
+        validatedApkUrl = null;
+      }
+    }
+
+    const normalizeHex = (val: string | undefined) => {
+      const clean = String(val || "").replace(/:/g, "").trim().toLowerCase();
+      return /^[0-9a-f]{64}$/.test(clean) ? clean : null;
+    };
+
+    const apkSha256 = normalizeHex(process.env.APP_LATEST_APK_SHA256);
+    const expectedCertSha256 =
+      normalizeHex(process.env.APP_LATEST_CERT_SHA256) ||
+      normalizeHex(process.env.OFFICIAL_PLAY_CERT_SHA256);
+
+    res.setHeader("Cache-Control", "no-store");
+    return res.json({
+      available: Boolean(validatedApkUrl),
+      packageName: appId,
+      latestVersionCode,
+      latestVersionName,
+      apkUrl: validatedApkUrl,
+      apkSha256,
+      expectedCertSha256,
+      releaseNotesEs:
+        String(process.env.APP_RELEASE_NOTES_ES || "").trim() ||
+        "Actualización compatible que conserva tus mundos, ajustes y sesión de Google.",
+      releaseNotesEn:
+        String(process.env.APP_RELEASE_NOTES_EN || "").trim() ||
+        "Compatible update that preserves your worlds, settings, and Google session.",
+      mandatory: String(process.env.APP_UPDATE_MANDATORY || "").toLowerCase() === "true",
+      checkedAt: Date.now(),
+    });
+  });
 
   if (process.env.NODE_ENV !== "production") {
     const { createServer: createViteServer } = await import("vite");

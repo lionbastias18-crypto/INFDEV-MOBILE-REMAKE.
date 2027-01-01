@@ -3,6 +3,8 @@ import VoxelWorld, { DEFAULT_NOISE_CONFIG, VoxelActionsBridge, getArmorDefensePo
 import Joystick from "./components/Joystick";
 import { FpsCounter } from "./components/FpsCounter";
 import { MenuPanorama3D } from "./components/MenuPanorama3D";
+import { CinematicWelcome3D } from "./components/CinematicWelcome3D";
+import { hasWelcomeBeenDismissed, markWelcomeDismissed } from "./services/welcomeTimeline";
 import {
   BlockType,
   ToolType,
@@ -58,6 +60,7 @@ import { detectDeviceCapabilities, canUseTextureProfile, resolveGraphicsProfileC
 import {
   shouldRunBackgroundTick,
   computePopupAwareHudMetrics,
+  computeAutoFitHudLayout,
   queryNativeWindowModeState,
   subscribeNativeWindowChanges,
   requestNativeFullscreenRestore,
@@ -66,6 +69,15 @@ import {
 import { createClientPacketTracker, validateBlockActionBounds } from "./services/multiplayerAuthority";
 import { isVerifiedOwnerEmailAsync, maskEmailForPublicDisplay, canAssignRole } from "./services/ownerAuthority";
 import { collectNativeIntegritySnapshot, classifyBuildIntegrity, VerifiedIntegrityReport } from "./services/appIntegrityService";
+import {
+  checkForAppUpdate,
+  startInPlaceApkUpdate,
+  openUnknownAppsPermissionSettings,
+  subscribeUpdateDownloadProgress,
+  cancelApkDownload,
+  UpdateCheckResult,
+  UpdateProgressEvent,
+} from "./services/appUpdaterService";
 import { CHUNK_PRESETS, applyChunkPreset } from "./services/chunkPresets";
 import { TEXTURE_PROFILES } from "./services/textureProfiles";
 import {
@@ -130,6 +142,29 @@ import {
   DAILY_GIFT_COOLDOWN_MS,
   rollGiftReward,
 } from "./services/christmasEvent";
+import {
+  ALL_CHRISTMAS_MISSIONS,
+  ActiveChristmasActivity,
+  CHRISTMAS_ACTIVITIES,
+  CHRISTMAS_NPCS,
+  ChristmasActivityDef,
+  ChristmasExpansionState,
+  ChristmasNpcDef,
+  HiddenGiftNode,
+  POLAR_ZONES,
+  PolarZoneId,
+  WorkshopRecipeDef,
+  getExpansionMissionStatValue,
+  loadChristmasExpansionState,
+  rollTieredGiftReward,
+  saveChristmasExpansionState,
+} from "./services/christmasExpansion";
+import { resolveWorldIsolationPolicy } from "./services/worldAudit";
+import {
+  ChristmasActivityHudBanner,
+  ChristmasExpansionTabs,
+  ChristmasNpcDialogCard,
+} from "./components/ChristmasExpansionTabs";
 import {
   AccessorySlotType,
   ACCESSORIES_CATALOG,
@@ -257,6 +292,10 @@ import {
   formatGoogleAuthError,
   formatAuthError,
   logoutGoogle,
+  waitForAuthReady,
+  ensureFreshFirebaseIdToken,
+  persistAuthSessionSnapshot,
+  loadAuthSessionMeta,
   saveWorldToFirestore,
   loadWorldsFromFirestore,
   deleteWorldFromFirestore,
@@ -2467,7 +2506,15 @@ const App: React.FC = () => {
   const [isChristmasHubOpen, setIsChristmasHubOpen] = useState(false);
   const [isCandyShopOpen, setIsCandyShopOpen] = useState(false);
   const [christmasCatalogCategory, setChristmasCatalogCategory] = useState<ChristmasItemCategory | "all">("all");
-  const [christmasHubTab, setChristmasHubTab] = useState<"overview" | "missions" | "catalog">("overview");
+  const [christmasHubTab, setChristmasHubTab] = useState<
+    "overview" | "polar" | "npcs" | "workshop" | "activities" | "missions" | "catalog"
+  >("overview");
+  const [christmasExpansion, setChristmasExpansion] = useState<ChristmasExpansionState>(() =>
+    loadChristmasExpansionState()
+  );
+  const [activeChristmasActivity, setActiveChristmasActivity] =
+    useState<ActiveChristmasActivity | null>(null);
+  const [activeNpcDialogId, setActiveNpcDialogId] = useState<string | null>(null);
   const [candyShopCategory, setCandyShopCategory] = useState<ChristmasItemCategory | "all">("all");
   const [candyShopSubFilter, setCandyShopSubFilter] = useState<"all" | "free" | ChristmasSubTag>("all");
   const [candyShopSearch, setCandyShopSearch] = useState("");
@@ -2612,6 +2659,7 @@ const App: React.FC = () => {
   const [appState, setAppState] = useState<"login-prompt" | "login" | "menu" | "settings" | "playing" | "worlds-list">(
     getActiveSession() ? "menu" : "login-prompt"
   );
+  const [showCinematicWelcome, setShowCinematicWelcome] = useState<boolean>(() => !hasWelcomeBeenDismissed());
   const [menuSection, setMenuSection] = useState<"home" | "multiplayer" | "customization" | "events" | "profile">("home");
   const [worldsMobileView, setWorldsMobileView] = useState<"list" | "create">("list");
   const [hudUtilityDrawerOpen, setHudUtilityDrawerOpen] = useState<boolean>(false);
@@ -2717,6 +2765,14 @@ const App: React.FC = () => {
   }, []);
   const [isVerifiedOwner, setIsVerifiedOwner] = useState<boolean>(false);
   const [appIntegrityReport, setAppIntegrityReport] = useState<VerifiedIntegrityReport | null>(null);
+  const [authReady, setAuthReady] = useState<boolean>(false);
+  const [authReauthRequired, setAuthReauthRequired] = useState<boolean>(false);
+  const [updateCheckResult, setUpdateCheckResult] = useState<UpdateCheckResult | null>(null);
+  const [updateChecking, setUpdateChecking] = useState<boolean>(false);
+  const [updateDownloading, setUpdateDownloading] = useState<boolean>(false);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(null);
+  const [updateStatusMessage, setUpdateStatusMessage] = useState<string>("");
+  const [updateNeedsPermission, setUpdateNeedsPermission] = useState<boolean>(false);
   const mpPacketTrackerRef = useRef(createClientPacketTracker());
   const [attackTrigger, setAttackTrigger] = useState(0);
   const [placeTrigger, setPlaceTrigger] = useState(0);
@@ -2947,7 +3003,7 @@ const App: React.FC = () => {
   }, [isInWorldScene]);
 
   useEffect(() => {
-    if (christmasActive && appState !== "playing" && !perfConfig.reduceVisualEffects && !isMusicPlaying) {
+    if (christmasActive && appState !== "playing" && !perfConfig.reduceVisualEffects && !isMusicPlaying && !showCinematicWelcome) {
       startChristmasMenuMusic();
     } else {
       stopChristmasMenuMusic();
@@ -2955,7 +3011,7 @@ const App: React.FC = () => {
     return () => {
       stopChristmasMenuMusic();
     };
-  }, [christmasActive, appState, perfConfig.reduceVisualEffects, isMusicPlaying]);
+  }, [christmasActive, appState, perfConfig.reduceVisualEffects, isMusicPlaying, showCinematicWelcome]);
 
   // New Custom States
   const [autoJumpEnabled, setAutoJumpEnabled] = useState<boolean>(() => {
@@ -3875,8 +3931,17 @@ const App: React.FC = () => {
     isPortrait,
     touchHudScale,
   });
+  const autoFitHud = computeAutoFitHudLayout({
+    width: screenSize.width,
+    height: screenSize.height,
+    isPortrait,
+    inMultiWindow: multiWindowState.active,
+    showTouchControls,
+    touchHudScale,
+    hasGamepad: gamepadInfo.connected,
+  });
   const isPopupCompact = popupMetrics.isPopupCompact;
-  const autoJoystickPx = popupMetrics.joystickPx;
+  const autoJoystickPx = autoFitHud.joystickPx;
 
   // Automatic TV detection & adaptive safe-area / living-room scaling
   const isTvEnvironment =
@@ -7350,6 +7415,32 @@ const App: React.FC = () => {
 
   useEffect(() => {
     let mounted = true;
+    const hasPriorAuthMeta = Boolean(loadAuthSessionMeta());
+
+    const runProactiveTokenHealthCheck = async (forceRefresh = false) => {
+      if (!auth.currentUser) return;
+      const result = await ensureFreshFirebaseIdToken({ forceRefresh });
+      if (!mounted) return;
+      if (result.status === "session_expired" && result.shouldPromptReauth) {
+        setAuthReauthRequired(true);
+        setLoginError(
+          formatAuthError({ code: result.errorCode || "auth/user-token-expired" }, lang)
+        );
+      } else if (result.status === "refreshed" || result.status === "skipped_fresh") {
+        setAuthReauthRequired(false);
+      }
+      // On "cached_offline" or "transient_error", keep the current session intact!
+    };
+
+    void waitForAuthReady(6000).then((restoredUser) => {
+      if (!mounted) return;
+      setAuthReady(true);
+      if (restoredUser) {
+        persistAuthSessionSnapshot(restoredUser);
+        void runProactiveTokenHealthCheck(false);
+      }
+    });
+
     checkGoogleRedirectResult().catch((err) => {
       if (!mounted) return;
       setLoginError(formatAuthError(err, lang));
@@ -7362,16 +7453,29 @@ const App: React.FC = () => {
       setIsAuthSubmitting(false);
       setLoginError(formatAuthError({ code }, lang));
     };
+    const handleAuthResume = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      void runProactiveTokenHealthCheck(false);
+    };
+    const handleAuthOnline = () => {
+      void runProactiveTokenHealthCheck(false);
+    };
+
     window.addEventListener("android-oauth-error", handleAndroidOAuthError);
+    window.addEventListener("app-foreground", handleAuthResume);
+    window.addEventListener("online", handleAuthOnline);
 
     const unsubscribe = auth.onAuthStateChanged((user) => {
       if (!mounted) return;
       if (user) {
+        setAuthReady(true);
+        setAuthReauthRequired(false);
         setGoogleUser(user);
         setLoginError("");
         setAuthSuccessMessage("");
         setIsGoogleLoginLoading(false);
         setIsAuthSubmitting(false);
+        persistAuthSessionSnapshot(user);
         const resolvedName = user.displayName || user.email?.split("@")[0] || "Jugador";
         setCurrentUser(resolvedName);
         setActiveSession(user.uid);
@@ -7416,11 +7520,16 @@ const App: React.FC = () => {
         setGoogleUser(null);
         setIsGoogleLoginLoading(false);
         setIsAuthSubmitting(false);
+        if (!hasPriorAuthMeta) {
+          setAuthReady(true);
+        }
       }
     });
     return () => {
       mounted = false;
       window.removeEventListener("android-oauth-error", handleAndroidOAuthError);
+      window.removeEventListener("app-foreground", handleAuthResume);
+      window.removeEventListener("online", handleAuthOnline);
       unsubscribe();
     };
   }, [lang]);
@@ -9676,6 +9785,7 @@ const App: React.FC = () => {
       }
     }
     setGoogleUser(null);
+    setAuthReauthRequired(false);
     setCurrentUser(null);
     setActiveSession(null);
     setCurrentWorld(null);
@@ -10409,10 +10519,14 @@ const App: React.FC = () => {
 
   const handleClaimMission = useCallback(
     (missionId: string) => {
-      const mission = CHRISTMAS_MISSIONS.find((m) => m.id === missionId);
+      const mission = ALL_CHRISTMAS_MISSIONS.find((m) => m.id === missionId);
       if (!mission) return;
       if (christmasProgress.claimedMissions.includes(missionId)) return;
-      const curVal = christmasProgress.missionStats?.[mission.statKey] || 0;
+      const curVal = getExpansionMissionStatValue(
+        mission.statKey,
+        christmasProgress.missionStats || {},
+        christmasExpansion
+      );
       if (curVal < mission.target) return;
 
       const nextCoins = candyCoins + mission.rewardCandyCoins;
@@ -10435,7 +10549,200 @@ const App: React.FC = () => {
       persistChristmasAccountToCloud(nextCoins, nextOwned, nextProg, savedOutfits);
       playCandyCoinSound();
     },
-    [christmasProgress, candyCoins, ownedHolidayItems, savedOutfits, grantHolidayItemToPlayer, persistChristmasAccountToCloud]
+    [christmasProgress, christmasExpansion, candyCoins, ownedHolidayItems, savedOutfits, grantHolidayItemToPlayer, persistChristmasAccountToCloud]
+  );
+
+  const updateChristmasExpansion = useCallback(
+    (updater: (prev: ChristmasExpansionState) => ChristmasExpansionState) => {
+      setChristmasExpansion((prev) => {
+        const next = updater(prev);
+        saveChristmasExpansionState(next);
+        return next;
+      });
+    },
+    []
+  );
+
+  const handleLaunchNorthPoleWorld = useCallback(() => {
+    resumeAudio();
+    playUiClickSound("confirm");
+    const existing = worlds.find((w) => w.templateId === "north_pole_event");
+    if (existing) {
+      setIsChristmasHubOpen(false);
+      enterWorldSession(existing);
+      return;
+    }
+    const creator = googleUser?.uid || "local";
+    const npWorld = buildConfiguredWorld({
+      name: lang === "es" ? "Polo Norte 2026" : "North Pole 2026",
+      creator,
+      creatorName: googleUser?.displayName || currentUser || "Jugador",
+      gameMode: "adventure",
+      worldType: "flat",
+      templateId: "north_pole_event",
+      biomeProfile: "frozen",
+      difficulty: "peaceful",
+      dayNightCycle: true,
+      weatherMode: "snow",
+      chunkPreset: perfConfig.chunkPreset || "balanced",
+      initialInventory: {
+        [BlockType.ICE_SKATES]: 1,
+        [BlockType.CANDY_CANE_SWORD]: 1,
+        [BlockType.SNOW_SHOVEL]: 1,
+        [BlockType.HOT_COCOA]: 4,
+      },
+    });
+    const nextWorlds = [npWorld, ...worlds];
+    setWorlds(nextWorlds);
+    saveWorlds(nextWorlds);
+    void createWorldBackup(npWorld, "manual");
+    setIsChristmasHubOpen(false);
+    enterWorldSession(npWorld);
+    if (googleUser && !isFirestoreWritePaused()) {
+      saveWorldToFirestore({ ...npWorld, dirtyLocal: false }).catch(() => {});
+    }
+  }, [worlds, googleUser, currentUser, lang, perfConfig.chunkPreset, enterWorldSession]);
+
+  const handleDiscoverPolarZone = useCallback(
+    (zoneId: PolarZoneId) => {
+      const zone = POLAR_ZONES.find((z) => z.id === zoneId);
+      if (!zone) return;
+      if (christmasExpansion.discoveredZones.includes(zoneId)) return;
+      updateChristmasExpansion((prev) =>
+        prev.discoveredZones.includes(zoneId)
+          ? prev
+          : { ...prev, discoveredZones: [...prev.discoveredZones, zoneId] }
+      );
+      const nextCoins = candyCoins + zone.rewardCandyCoins;
+      setCandyCoins(nextCoins);
+      playCandyCoinSound();
+      setHudToast(`🧭 ${lang === "es" ? zone.nameEs : zone.nameEn} (+${zone.rewardCandyCoins} 🍬)`);
+      setTimeout(() => setHudToast(null), 2600);
+    },
+    [christmasExpansion.discoveredZones, updateChristmasExpansion, candyCoins, lang]
+  );
+
+  const handleCollectHiddenGift = useCallback(
+    (gift: HiddenGiftNode) => {
+      if (christmasExpansion.collectedHiddenGiftIds.includes(gift.id)) return;
+      const roll = rollTieredGiftReward(gift.rarity, ownedHolidayItems);
+      const gained = gift.candyCoins + roll.candyCoins;
+      const nextCoins = candyCoins + gained;
+      const nextOwned =
+        roll.bonusItemId && !ownedHolidayItems.includes(roll.bonusItemId)
+          ? [...ownedHolidayItems, roll.bonusItemId]
+          : ownedHolidayItems;
+      if (roll.bonusItemId && CHRISTMAS_ITEMS_BY_ID[roll.bonusItemId]) {
+        grantHolidayItemToPlayer(CHRISTMAS_ITEMS_BY_ID[roll.bonusItemId]);
+      }
+      updateChristmasExpansion((prev) => ({
+        ...prev,
+        collectedHiddenGiftIds: prev.collectedHiddenGiftIds.includes(gift.id)
+          ? prev.collectedHiddenGiftIds
+          : [...prev.collectedHiddenGiftIds, gift.id],
+        claimedRewardIds: prev.claimedRewardIds.includes(gift.id)
+          ? prev.claimedRewardIds
+          : [...prev.claimedRewardIds, gift.id],
+      }));
+      setCandyCoins(nextCoins);
+      setOwnedHolidayItems(nextOwned);
+      playCandyCoinSound();
+      setHudToast(
+        `🎁 ${lang === "es" ? gift.labelEs : gift.labelEn} [${gift.rarity.toUpperCase()}] (+${gained} 🍬)`
+      );
+      setTimeout(() => setHudToast(null), 3000);
+    },
+    [christmasExpansion.collectedHiddenGiftIds, ownedHolidayItems, candyCoins, grantHolidayItemToPlayer, updateChristmasExpansion, lang]
+  );
+
+  const handleInteractChristmasNpc = useCallback(
+    (npc: ChristmasNpcDef) => {
+      setActiveNpcDialogId(npc.id);
+      if (!christmasExpansion.talkedNpcIds.includes(npc.id)) {
+        updateChristmasExpansion((prev) =>
+          prev.talkedNpcIds.includes(npc.id)
+            ? prev
+            : { ...prev, talkedNpcIds: [...prev.talkedNpcIds, npc.id] }
+        );
+      }
+      playUiClickSound("tap");
+    },
+    [christmasExpansion.talkedNpcIds, updateChristmasExpansion]
+  );
+
+  const handleCraftWorkshopRecipe = useCallback(
+    (recipe: WorkshopRecipeDef) => {
+      if (candyCoins < recipe.candyCost) return;
+      const nextCoins = candyCoins - recipe.candyCost + recipe.rewardCandyCoins;
+      setCandyCoins(nextCoins);
+      setSurvivalInventory((prev) => ({
+        ...prev,
+        [recipe.outputBlockType]: (prev[recipe.outputBlockType] || 0) + recipe.outputCount,
+      }));
+      updateChristmasExpansion((prev) => ({
+        ...prev,
+        workshopToysCrafted: prev.workshopToysCrafted + 1,
+      }));
+      playCandyCoinSound();
+      setHudToast(`🛠️ ${lang === "es" ? recipe.nameEs : recipe.nameEn} x${recipe.outputCount}`);
+      setTimeout(() => setHudToast(null), 2400);
+    },
+    [candyCoins, updateChristmasExpansion, lang]
+  );
+
+  const handleStartChristmasActivity = useCallback(
+    (activity: ChristmasActivityDef) => {
+      if (currentWorld?.templateId !== "north_pole_event") {
+        handleLaunchNorthPoleWorld();
+        return;
+      }
+      setIsChristmasHubOpen(false);
+      setActiveChristmasActivity({
+        activityId: activity.id,
+        checkpointIndex: 0,
+        totalCheckpoints: Math.max(1, activity.checkpoints.length),
+        startedAtMs: Date.now(),
+        timeLimitSec: activity.timeLimitSec,
+      });
+      if (activity.checkpoints[0]) {
+        const first = activity.checkpoints[0];
+        setPlayerPos({ x: first.x, y: first.y + 1, z: first.z + 2 });
+      }
+      playUiClickSound("confirm");
+      setHudToast(`🎄 ${lang === "es" ? activity.nameEs : activity.nameEn}`);
+      setTimeout(() => setHudToast(null), 2200);
+    },
+    [currentWorld?.templateId, handleLaunchNorthPoleWorld, lang]
+  );
+
+  const handleActivityCheckpointHit = useCallback(
+    (checkpointIndex: number) => {
+      setActiveChristmasActivity((prev) => {
+        if (!prev || prev.checkpointIndex !== checkpointIndex) return prev;
+        const def = CHRISTMAS_ACTIVITIES.find((a) => a.id === prev.activityId);
+        if (!def) return null;
+        const nextIdx = checkpointIndex + 1;
+        if (nextIdx < prev.totalCheckpoints) {
+          playUiClickSound("confirm");
+          return { ...prev, checkpointIndex: nextIdx };
+        }
+        // Activity completed!
+        setCandyCoins((c) => c + def.rewardCandyCoins);
+        playCandyCoinSound();
+        updateChristmasExpansion((exp) => ({
+          ...exp,
+          treeLit: def.id === "tree_lighting" ? true : exp.treeLit,
+          snowmenBuilt: def.id === "snowman_build" ? exp.snowmenBuilt + 1 : exp.snowmenBuilt,
+          deliveriesCompleted: def.id === "gift_delivery" ? exp.deliveriesCompleted + 1 : exp.deliveriesCompleted,
+          sleighRacesCompleted: def.id === "sleigh_race" ? exp.sleighRacesCompleted + 1 : exp.sleighRacesCompleted,
+          skatingLapsCompleted: def.id === "ice_skating" ? exp.skatingLapsCompleted + 1 : exp.skatingLapsCompleted,
+        }));
+        setHudToast(`🎉 ${lang === "es" ? def.nameEs : def.nameEn} (+${def.rewardCandyCoins} 🍬)`);
+        setTimeout(() => setHudToast(null), 3000);
+        return null;
+      });
+    },
+    [updateChristmasExpansion, lang]
   );
 
   const handleBuyCandyItem = useCallback(
@@ -12657,6 +12964,26 @@ const App: React.FC = () => {
             <p className="text-white font-extrabold text-center text-xs md:text-sm minecraft-font drop-shadow-[0_2px_8px_rgba(0,0,0,0.9)] bg-black/75 px-4 py-1.5 rounded-full border border-white/10">
               {t.login_prompt}
             </p>
+
+            {!authReady && loadAuthSessionMeta() && (
+              <div className="w-full bg-emerald-950/85 border border-emerald-400/40 text-emerald-200 px-3 py-1.5 rounded-xl text-[10px] font-mono font-bold flex items-center justify-center gap-2 shadow">
+                <i className="fas fa-spinner fa-spin text-emerald-300" />
+                <span>
+                  {lang === "es"
+                    ? "Restaurando tu sesión guardada..."
+                    : "Restoring your saved session..."}
+                </span>
+              </div>
+            )}
+
+            {authReauthRequired && (
+              <div className="w-full bg-amber-950/90 border border-amber-400/50 text-amber-200 px-3 py-2 rounded-xl text-[10px] font-mono font-bold leading-snug shadow">
+                <i className="fas fa-key mr-1.5 text-amber-300" />
+                {lang === "es"
+                  ? "Tu sesión expiró. Vuelve a iniciar sesión; todos tus mundos y ajustes siguen intactos."
+                  : "Your session expired. Sign in again; all your worlds and settings remain intact."}
+              </div>
+            )}
 
             {loginError && (
               <div className="w-full bg-red-950/90 border border-red-400/50 text-red-200 px-3 py-2 rounded-xl text-[11px] font-mono font-bold flex items-start justify-between gap-2 shadow-lg">
@@ -15519,9 +15846,13 @@ const App: React.FC = () => {
           {/* Tabs */}
           <div className="px-4 sm:px-5 pt-3 pb-2 flex gap-2 border-b border-white/5 shrink-0 overflow-x-auto">
             {([
-              { id: "overview", icon: "fa-gift", label: lang === "es" ? "Regalos y Resumen" : "Gifts & Overview" },
-              { id: "missions", icon: "fa-scroll", label: lang === "es" ? `Misiones (${CHRISTMAS_MISSIONS.length})` : `Missions (${CHRISTMAS_MISSIONS.length})` },
-              { id: "catalog", icon: "fa-snowflake", label: lang === "es" ? `Catálogo (${ownedHolidayItems.length}/${CHRISTMAS_ITEMS_CATALOG.length})` : `Catalog (${ownedHolidayItems.length}/${CHRISTMAS_ITEMS_CATALOG.length})` },
+              { id: "overview", icon: "fa-gift", label: lang === "es" ? "Resumen" : "Overview" },
+              { id: "polar", icon: "fa-compass", label: lang === "es" ? `Mundo Polar (${POLAR_ZONES.length})` : `North Pole (${POLAR_ZONES.length})` },
+              { id: "npcs", icon: "fa-users", label: lang === "es" ? `NPCs (${CHRISTMAS_NPCS.length})` : `NPCs (${CHRISTMAS_NPCS.length})` },
+              { id: "workshop", icon: "fa-hammer", label: lang === "es" ? "Taller" : "Workshop" },
+              { id: "activities", icon: "fa-snowflake", label: lang === "es" ? `Actividades (${CHRISTMAS_ACTIVITIES.length})` : `Activities (${CHRISTMAS_ACTIVITIES.length})` },
+              { id: "missions", icon: "fa-scroll", label: lang === "es" ? `Misiones (${ALL_CHRISTMAS_MISSIONS.length})` : `Missions (${ALL_CHRISTMAS_MISSIONS.length})` },
+              { id: "catalog", icon: "fa-star", label: lang === "es" ? `Catálogo (${ownedHolidayItems.length}/${CHRISTMAS_ITEMS_CATALOG.length})` : `Catalog (${ownedHolidayItems.length}/${CHRISTMAS_ITEMS_CATALOG.length})` },
             ] as const).map((tab) => (
               <button
                 key={tab.id}
@@ -15700,10 +16031,46 @@ const App: React.FC = () => {
               </>
             )}
 
+            {(christmasHubTab === "polar" ||
+              christmasHubTab === "npcs" ||
+              christmasHubTab === "workshop" ||
+              christmasHubTab === "activities") && (
+              <ChristmasExpansionTabs
+                tab={christmasHubTab}
+                lang={lang === "en" ? "en" : "es"}
+                candyCoins={candyCoins}
+                isInNorthPoleWorld={currentWorld?.templateId === "north_pole_event"}
+                playerPos={playerPos}
+                expansionState={christmasExpansion}
+                activeActivity={activeChristmasActivity}
+                onLaunchNorthPoleWorld={handleLaunchNorthPoleWorld}
+                onTeleportToPos={(pos, label) => {
+                  setPlayerPos(pos);
+                  setIsChristmasHubOpen(false);
+                  setHudToast(`📍 ${label}`);
+                  setTimeout(() => setHudToast(null), 1800);
+                }}
+                onTalkToNpc={(npc) => {
+                  handleInteractChristmasNpc(npc);
+                  setIsChristmasHubOpen(false);
+                }}
+                onCraftWorkshopRecipe={handleCraftWorkshopRecipe}
+                onStartActivity={handleStartChristmasActivity}
+                onCancelActivity={() => setActiveChristmasActivity(null)}
+                onChangeSnowIntensity={(pref) =>
+                  updateChristmasExpansion((prev) => ({ ...prev, snowIntensityPref: pref }))
+                }
+              />
+            )}
+
             {christmasHubTab === "missions" && (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                {CHRISTMAS_MISSIONS.map((m) => {
-                  const cur = christmasProgress.missionStats?.[m.statKey] || 0;
+                {ALL_CHRISTMAS_MISSIONS.map((m) => {
+                  const cur = getExpansionMissionStatValue(
+                    m.statKey,
+                    christmasProgress.missionStats || {},
+                    christmasExpansion
+                  );
                   const pct = Math.min(100, Math.round((cur / m.target) * 100));
                   const claimed = christmasProgress.claimedMissions.includes(m.id);
                   const ready = !claimed && cur >= m.target;
@@ -19734,9 +20101,9 @@ const App: React.FC = () => {
               : "translate-y-0 opacity-100 scale-100"
           }`}
         >
-          {/* Clean Top Bar (Leaves right padding clear for Panorama Cinema Toggle and adapts in compact pop-up mode) */}
-          <div className={`w-full ${popupMetrics.menuTopBarPaddingClass} flex flex-wrap items-center justify-between gap-2.5 shrink-0 ${isCinemaMode ? "pointer-events-none" : "pointer-events-auto"}`}>
-            <div className="flex items-center gap-2.5 min-w-0">
+          {/* Clean Top Bar (Leaves right padding clear for Panorama Cinema Toggle and adapts in compact pop-up/mobile mode) */}
+          <div className={`w-full max-w-full min-w-0 ${autoFitHud.menuTopBarPaddingClass} flex flex-wrap items-center justify-between gap-2 shrink-0 ${isCinemaMode ? "pointer-events-none" : "pointer-events-auto"}`}>
+            <div className="flex items-center gap-2 min-w-0 max-w-full">
               <button
                 type="button"
                 onClick={() => {
@@ -19744,14 +20111,14 @@ const App: React.FC = () => {
                   playUiClickSound("tap");
                   setMenuSection("profile");
                 }}
-                className="voxel-btn min-h-[44px] px-3 py-1.5 flex items-center gap-2.5 max-w-full"
+                className="voxel-btn min-h-[40px] sm:min-h-[44px] px-2.5 sm:px-3 py-1.5 flex items-center gap-2 max-w-full min-w-0"
                 title={lang === "es" ? "Abrir Perfil" : "Open Profile"}
               >
                 <span className="w-2.5 h-2.5 rounded-sm bg-emerald-400 shrink-0" />
-                <span className="text-emerald-300 font-mono text-xs uppercase font-black truncate max-w-[130px] sm:max-w-[190px]">
+                <span className="text-emerald-300 font-mono text-[11px] sm:text-xs uppercase font-black truncate max-w-[110px] sm:max-w-[190px]">
                   {currentUser || "Invitado"}
                 </span>
-                <span className="text-[10px] font-mono font-bold text-zinc-400 hidden sm:inline tabular-nums">
+                <span className="text-[10px] font-mono font-bold text-zinc-400 hidden sm:inline tabular-nums shrink-0">
                   Nv.{playerProgression.level}
                 </span>
               </button>
@@ -19763,7 +20130,7 @@ const App: React.FC = () => {
                     resumeAudio();
                     toggleManualScreenRotation();
                   }}
-                  className="voxel-btn min-h-[44px] px-3 py-1.5 flex items-center gap-1.5 text-emerald-300 text-xs"
+                  className="voxel-btn min-h-[40px] sm:min-h-[44px] px-2.5 sm:px-3 py-1.5 flex items-center gap-1.5 text-emerald-300 text-xs shrink-0"
                   title={lang === "es" ? "Girar Pantalla" : "Rotate Screen"}
                 >
                   <i className="fas fa-rotate text-xs" />
@@ -19774,7 +20141,7 @@ const App: React.FC = () => {
               )}
             </div>
 
-            <div className="flex items-center gap-2 flex-wrap">
+            <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap max-w-full min-w-0">
               <button
                 type="button"
                 onClick={() => {
@@ -19782,13 +20149,14 @@ const App: React.FC = () => {
                   playUiClickSound("tap");
                   setIsGoogleSearchOpen(true);
                 }}
-                className="voxel-btn min-h-[44px] px-3 py-1.5 flex items-center gap-2 text-sky-200 hover:text-white"
+                className="voxel-btn min-h-[40px] sm:min-h-[44px] px-2.5 sm:px-3 py-1.5 flex items-center gap-1.5 sm:gap-2 text-sky-200 hover:text-white max-w-full"
                 title={lang === "es" ? "Buscar en Google" : "Google Search"}
               >
                 <i className="fab fa-google text-emerald-400 text-xs shrink-0" />
                 <i className="fas fa-search text-sky-300 text-xs shrink-0" />
-                <span className="text-xs font-black uppercase tracking-wider">
-                  {lang === "es" ? "Google Búsqueda" : "Google Search"}
+                <span className="text-[10px] sm:text-xs font-black uppercase tracking-wider truncate">
+                  <span className="hidden sm:inline">Google </span>
+                  {lang === "es" ? "Buscar" : "Search"}
                 </span>
               </button>
 
@@ -21191,6 +21559,151 @@ const App: React.FC = () => {
                         )}
                       </div>
                     )}
+
+                    {/* Android In-Place APK Updater Panel */}
+                    <div className="voxel-inset p-3 flex flex-col gap-2 text-[10px] font-mono">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-col gap-0.5">
+                          <span className="text-zinc-200 font-bold">
+                            <i className="fas fa-download mr-1.5 text-sky-400" />
+                            {lang === "es"
+                              ? "Actualizaciones APK (sin borrar datos)"
+                              : "APK Updates (Keep All Data)"}
+                          </span>
+                          <span className="text-[9.5px] text-zinc-400">
+                            {updateCheckResult?.installed
+                              ? `${updateCheckResult.installed.packageName} · v${updateCheckResult.installed.versionName} (${updateCheckResult.installed.versionCode})`
+                              : appIntegrityReport
+                                ? `${appIntegrityReport.packageName} · v${appIntegrityReport.versionName} (${appIntegrityReport.versionCode})`
+                                : "com.infdev.voxelengine"}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={updateChecking || updateDownloading}
+                          onClick={() => {
+                            playUiClickSound("tap");
+                            setUpdateChecking(true);
+                            setUpdateStatusMessage("");
+                            void checkForAppUpdate().then((res) => {
+                              setUpdateCheckResult(res);
+                              setUpdateNeedsPermission(res.requiresInstallPermission);
+                              setUpdateStatusMessage(lang === "es" ? res.messageEs : res.messageEn);
+                              setUpdateChecking(false);
+                            });
+                          }}
+                          className="voxel-btn px-2.5 py-1.5 text-[10px] font-bold text-white cursor-pointer disabled:opacity-60"
+                        >
+                          <i className={`fas ${updateChecking ? "fa-spinner fa-spin" : "fa-rotate"} mr-1`} />
+                          {updateChecking
+                            ? (lang === "es" ? "Buscando..." : "Checking...")
+                            : (lang === "es" ? "Buscar actualización" : "Check updates")}
+                        </button>
+                      </div>
+
+                      {updateStatusMessage && (
+                        <p
+                          className={`text-[9.5px] font-sans leading-snug ${
+                            updateCheckResult?.status === "signature_mismatch" ||
+                            updateCheckResult?.status === "error"
+                              ? "text-amber-300"
+                              : updateCheckResult?.status === "update_available"
+                                ? "text-emerald-300"
+                                : "text-zinc-300"
+                          }`}
+                        >
+                          {updateStatusMessage}
+                        </p>
+                      )}
+
+                      {updateDownloading && updateProgress && (
+                        <div className="flex flex-col gap-1">
+                          <div className="w-full h-2 bg-zinc-900 rounded overflow-hidden border border-white/10">
+                            <div
+                              className="h-full bg-emerald-500 transition-all duration-150"
+                              style={{
+                                width: `${updateProgress.percent >= 0 ? updateProgress.percent : 40}%`,
+                              }}
+                            />
+                          </div>
+                          <div className="flex items-center justify-between text-[9px] text-zinc-400">
+                            <span>
+                              {updateProgress.stage === "verifying"
+                                ? (lang === "es" ? "Verificando firma e integridad..." : "Verifying signature & integrity...")
+                                : `${lang === "es" ? "Descargando" : "Downloading"}${updateProgress.percent >= 0 ? ` ${updateProgress.percent}%` : "..."}`}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void cancelApkDownload();
+                                setUpdateDownloading(false);
+                                setUpdateProgress(null);
+                              }}
+                              className="text-rose-300 hover:text-rose-200 underline cursor-pointer bg-transparent border-0 p-0"
+                            >
+                              {lang === "es" ? "Cancelar" : "Cancel"}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {updateCheckResult?.status === "update_available" && updateCheckResult.manifest?.apkUrl && (
+                        <div className="flex flex-wrap items-center gap-2">
+                          {updateNeedsPermission && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                playUiClickSound("tap");
+                                void openUnknownAppsPermissionSettings().then(() => {
+                                  setUpdateStatusMessage(
+                                    lang === "es"
+                                      ? "Activa el permiso en Android y regresa para continuar la actualización sin perder datos."
+                                      : "Enable permission in Android settings and return to continue updating without losing data."
+                                  );
+                                });
+                              }}
+                              className="voxel-btn px-2.5 py-1.5 text-[10px] font-bold text-amber-200 cursor-pointer"
+                            >
+                              <i className="fas fa-user-shield mr-1" />
+                              {lang === "es" ? "Autorizar en Android" : "Authorize in Android"}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={updateDownloading}
+                            onClick={() => {
+                              const manifest = updateCheckResult.manifest;
+                              if (!manifest) return;
+                              playUiClickSound("tap");
+                              setUpdateDownloading(true);
+                              setUpdateProgress({
+                                bytesDownloaded: 0,
+                                totalBytes: 0,
+                                percent: 0,
+                                stage: "downloading",
+                              });
+                              let unsub: (() => void) | null = null;
+                              void subscribeUpdateDownloadProgress((ev) => setUpdateProgress(ev)).then((fn) => {
+                                unsub = fn;
+                              });
+                              void startInPlaceApkUpdate(manifest).then((res) => {
+                                unsub?.();
+                                setUpdateDownloading(false);
+                                setUpdateProgress(null);
+                                setUpdateNeedsPermission(res.requiresPermissionSettings);
+                                setUpdateStatusMessage(lang === "es" ? res.messageEs : res.messageEn);
+                              });
+                            }}
+                            className="voxel-btn px-2.5 py-1.5 text-[10px] font-bold text-emerald-200 cursor-pointer disabled:opacity-60"
+                          >
+                            <i className="fas fa-arrow-up-from-bracket mr-1" />
+                            {lang === "es"
+                              ? `Actualizar a v${updateCheckResult.manifest.latestVersionName}`
+                              : `Update to v${updateCheckResult.manifest.latestVersionName}`}
+                          </button>
+                        </div>
+                      )}
+                    </div>
                   </div>
 
                   {/* Live System Diagnostics */}
@@ -24004,8 +24517,14 @@ const App: React.FC = () => {
         </>
       )}
 
-      {/* Screen Glitched full screen filter for x/z >= 1500 */}
-      {maxAbsCoord >= 1500 && (
+      {/* Screen Glitched full screen filter for x/z >= 1500 (strictly gated away from debug/minigames/non-Overworld!) */}
+      {resolveWorldIsolationPolicy({
+        worldType: currentWorld?.worldType || "normal",
+        gameMode: normalizedActiveMode,
+        dimension,
+        templateId: currentWorld?.templateId || null,
+        christmasEventActive: christmasActive,
+      }).allowFarLandsGlitch && maxAbsCoord >= 1500 && (
         <div className="absolute inset-0 pointer-events-none z-[9998] overflow-hidden">
           {/* Scanlines layer */}
           <div className="absolute inset-0 scanlines-overlay mix-blend-color-burn opacity-80" />
@@ -24022,7 +24541,7 @@ const App: React.FC = () => {
         <div className="absolute inset-0 pointer-events-none z-[50] bg-gradient-to-b from-cyan-500/25 via-sky-700/35 to-blue-950/50 transition-opacity duration-300" />
       )}
       <VoxelWorld
-        key={(currentWorld?.id || "temp") + "_" + dimension}
+        key={`${currentWorld?.id || "temp"}_${dimension}_${normalizedActiveMode}_${currentWorld?.minigameConfig?.type || "none"}`}
         currentBlock={currentBlock}
         playerPos={playerPos}
         onBlockChange={handlePosChange}
@@ -24111,6 +24630,14 @@ const App: React.FC = () => {
         onAimedBlockChange={currentWorld?.worldType === "debug" ? setAimedBlockInfo : undefined}
         initialVillagerStates={currentWorld?.villagerStates}
         onVillagerStatesChange={handleVillagerStatesChange}
+        templateId={currentWorld?.templateId || null}
+        biomeProfile={currentWorld?.biomeProfile || "default"}
+        christmasExpansion={christmasExpansion}
+        activeChristmasActivity={activeChristmasActivity}
+        onCollectHiddenGift={handleCollectHiddenGift}
+        onInteractChristmasNpc={handleInteractChristmasNpc}
+        onDiscoverPolarZone={handleDiscoverPolarZone}
+        onActivityCheckpointHit={handleActivityCheckpointHit}
       />
 
       {/* Hardcore Permanent Death Overlay */}
@@ -24164,9 +24691,12 @@ const App: React.FC = () => {
       <div className="fixed inset-0 z-20 pointer-events-none overflow-hidden select-none safe-area-inset">
         <div className="relative w-full h-full">
         {/* Top-Left: Stats + Chat */}
-        <div className={`absolute top-0 left-0 flex flex-col gap-1.5 items-start ${popupMetrics.topLeftMaxWidthClass} pointer-events-none ${uiScaleConfig.containerPadding}`}>
+        <div
+          className={`absolute top-0 left-0 flex flex-col gap-1.5 items-start pointer-events-none ${uiScaleConfig.containerPadding}`}
+          style={{ maxWidth: `${autoFitHud.topLeftMaxWidthPx + autoFitHud.controlPadX * 2}px` }}
+        >
           <div
-            className={`bg-black/80 rounded-xl border border-white/15 shadow-lg pointer-events-auto transition-all duration-300 ${uiScaleConfig.statsPadding}`}
+            className={`bg-black/80 rounded-xl border border-white/15 shadow-lg pointer-events-auto transition-all duration-300 max-w-full min-w-0 ${uiScaleConfig.statsPadding}`}
             onPointerDown={(e) => e.stopPropagation()}
             onTouchStart={(e) => e.stopPropagation()}
           >
@@ -24844,8 +25374,14 @@ const App: React.FC = () => {
         </div>
 
         {/* Top-Right: Primary HUD Quick Action Bar */}
-        <div className={`absolute top-0 right-0 flex flex-col items-end gap-2 pointer-events-none z-30 ${uiScaleConfig.containerPadding}`}>
-          <div className="flex items-center gap-1.5 sm:gap-2 pointer-events-auto bg-black/60 p-1.5 rounded-2xl border border-white/15 shadow-xl backdrop-blur-md">
+        <div className={`absolute top-0 right-0 flex flex-col items-end gap-1.5 sm:gap-2 pointer-events-none z-30 max-w-full ${uiScaleConfig.containerPadding}`}>
+          <div
+            className="flex items-center pointer-events-auto bg-black/60 rounded-2xl border border-white/15 shadow-xl backdrop-blur-md max-w-[calc(100vw-8px)]"
+            style={{
+              gap: `${autoFitHud.topBarGapPx}px`,
+              padding: `${autoFitHud.topBarBtnPx <= 30 ? 4 : 6}px`,
+            }}
+          >
             {/* Zoom button */}
             <button
               onPointerDown={(e) => { e.stopPropagation(); setIsZooming(true); }}
@@ -24854,10 +25390,14 @@ const App: React.FC = () => {
               onTouchStart={(e) => { e.preventDefault(); e.stopPropagation(); setIsZooming(true); }}
               onTouchEnd={(e) => { e.preventDefault(); e.stopPropagation(); setIsZooming(false); }}
               onTouchCancel={(e) => { e.preventDefault(); e.stopPropagation(); setIsZooming(false); }}
-              className={`bg-blue-600/90 hover:bg-blue-500 rounded-xl border border-blue-400/50 text-white flex items-center justify-center transition-all select-none pointer-events-auto touch-none ${uiScaleConfig.btnSize} ${isZooming ? 'ring-2 ring-white scale-95' : ''}`}
+              className={`bg-blue-600/90 hover:bg-blue-500 rounded-xl border border-blue-400/50 text-white flex items-center justify-center transition-all select-none pointer-events-auto touch-none shrink-0 ${isZooming ? 'ring-2 ring-white scale-95' : ''}`}
               title="Zoom"
               id="zoom-btn"
-              style={{ touchAction: "none" }}
+              style={{
+                width: `${autoFitHud.topBarBtnPx}px`,
+                height: `${autoFitHud.topBarBtnPx}px`,
+                touchAction: "none",
+              }}
             >
               <i className={`fas fa-search-plus ${uiScaleConfig.btnIcon}`} />
             </button>
@@ -24870,9 +25410,13 @@ const App: React.FC = () => {
               }}
               onPointerDown={(e) => e.stopPropagation()}
               onTouchStart={(e) => e.stopPropagation()}
-              className={`bg-sky-600/95 hover:bg-sky-500 rounded-xl active:scale-90 border border-sky-400/50 text-white flex items-center justify-center transition-all ${uiScaleConfig.btnSize}`}
+              className="bg-sky-600/95 hover:bg-sky-500 rounded-xl active:scale-90 border border-sky-400/50 text-white flex items-center justify-center transition-all shrink-0"
               title={lang === "es" ? "Chat Conectado" : "Connected Chat"}
               id="hud-chat-btn"
+              style={{
+                width: `${autoFitHud.topBarBtnPx}px`,
+                height: `${autoFitHud.topBarBtnPx}px`,
+              }}
             >
               <i className={`fas fa-comments text-amber-300 ${uiScaleConfig.btnIcon}`} />
             </button>
@@ -24885,9 +25429,13 @@ const App: React.FC = () => {
               }}
               onPointerDown={(e) => e.stopPropagation()}
               onTouchStart={(e) => e.stopPropagation()}
-              className={`bg-zinc-800/95 hover:bg-zinc-700 rounded-xl active:scale-90 border border-amber-500/50 text-white flex items-center justify-center transition-all ${uiScaleConfig.btnSize}`}
+              className="bg-zinc-800/95 hover:bg-zinc-700 rounded-xl active:scale-90 border border-amber-500/50 text-white flex items-center justify-center transition-all shrink-0"
               title={lang === "es" ? "Pausa y Menú" : "Pause & Menu"}
               id="hud-pause-btn"
+              style={{
+                width: `${autoFitHud.topBarBtnPx}px`,
+                height: `${autoFitHud.topBarBtnPx}px`,
+              }}
             >
               <i className={`fas fa-pause text-amber-400 ${uiScaleConfig.btnIcon}`} />
             </button>
@@ -24907,20 +25455,29 @@ const App: React.FC = () => {
                   : geminiAgentConfig.enabled
                   ? "bg-purple-700 text-fuchsia-200 border-fuchsia-400 animate-pulse"
                   : "bg-zinc-800/95 hover:bg-zinc-700 text-zinc-200 border-white/20"
-              } rounded-xl active:scale-90 border text-sm flex items-center justify-center transition-all ${uiScaleConfig.btnSize}`}
+              } rounded-xl active:scale-90 border text-sm flex items-center justify-center transition-all shrink-0`}
               title={lang === "es" ? "Más utilidades del HUD" : "More HUD Utilities"}
               id="hud-drawer-toggle-btn"
+              style={{
+                width: `${autoFitHud.topBarBtnPx}px`,
+                height: `${autoFitHud.topBarBtnPx}px`,
+              }}
             >
               <i className={`fas ${hudUtilityDrawerOpen ? "fa-times" : "fa-ellipsis-v"} ${uiScaleConfig.btnIcon}`} />
             </button>
           </div>
 
-          {/* Collapsible Utility Drawer */}
+          {/* Collapsible Utility Drawer (Always scrollable and bounded inside viewport) */}
           {hudUtilityDrawerOpen && (
             <div
               onPointerDown={(e) => e.stopPropagation()}
               onTouchStart={(e) => e.stopPropagation()}
-              className="pointer-events-auto voxel-panel bg-zinc-950/95 p-3 rounded-2xl border-2 border-zinc-700 shadow-2xl flex flex-col gap-2 min-w-[210px] max-w-[260px] voxel-enter"
+              className="pointer-events-auto voxel-panel bg-zinc-950/95 p-2.5 sm:p-3 rounded-2xl border-2 border-zinc-700 shadow-2xl flex flex-col gap-2 auto-fit-scroll voxel-enter"
+              style={{
+                width: `${autoFitHud.topDrawerWidthPx}px`,
+                maxWidth: "calc(100vw - 16px)",
+                maxHeight: `${autoFitHud.topDrawerMaxHeightPx}px`,
+              }}
             >
               <div className="flex items-center justify-between pb-1.5 border-b border-zinc-800">
                 <span className="text-[11px] font-black uppercase tracking-wider text-amber-400 flex items-center gap-1.5">
@@ -25177,7 +25734,11 @@ const App: React.FC = () => {
             <div
               onPointerDown={(e) => e.stopPropagation()}
               onTouchStart={(e) => e.stopPropagation()}
-              className="pointer-events-auto bg-zinc-950/95 border border-fuchsia-400/45 rounded-2xl p-2 shadow-2xl flex flex-col gap-1.5 min-w-[170px]"
+              className="pointer-events-auto bg-zinc-950/95 border border-fuchsia-400/45 rounded-2xl p-2 shadow-2xl flex flex-col gap-1.5 min-w-[170px] auto-fit-scroll"
+              style={{
+                maxWidth: "calc(100vw - 16px)",
+                maxHeight: `${autoFitHud.topDrawerMaxHeightPx}px`,
+              }}
             >
               <span className="text-[9px] font-black uppercase tracking-wider text-fuchsia-300 px-1">
                 {lang === "es" ? "Emotes 3D (Multijugador)" : "3D Emotes (Multiplayer)"}
@@ -25607,16 +26168,21 @@ const App: React.FC = () => {
           })()}
         </div>
 
-        {/* Bottom Bar: Joystick + Center Hotbar + Action Cluster (wraps cleanly in Portrait) */}
-        <div className={`absolute inset-x-0 bottom-0 flex ${isPortrait && showTouchControls ? "flex-wrap gap-y-1.5" : ""} justify-between items-end transition-all duration-300 w-full ${uiScaleConfig.gapClass} ${uiScaleConfig.controlPadding}`}>
+        {/* Bottom Bar: Auto-fit Joystick + Center Hotbar + Action Cluster */}
+        <div
+          className={`absolute inset-x-0 bottom-0 flex ${isPortrait && showTouchControls ? "flex-wrap gap-y-1.5" : ""} justify-between items-end transition-all duration-200 w-full max-w-full overflow-hidden`}
+          style={{
+            paddingLeft: `${autoFitHud.controlPadX}px`,
+            paddingRight: `${autoFitHud.controlPadX}px`,
+            paddingBottom: `${autoFitHud.controlPadBottom}px`,
+            paddingTop: "2px",
+            gap: `${autoFitHud.actionGapPx}px`,
+          }}
+        >
           {showTouchControls ? (
             <div
-              className={`pointer-events-auto flex items-end ${touchLeftHanded ? "order-3" : "order-1"} ${isPortrait ? "mb-0.5" : (isCompactHeight ? "mb-0.5" : "mb-1.5")} select-none shrink-0`}
-              style={{
-                touchAction: "none",
-                transform: touchHudScale !== 1 ? `scale(${touchHudScale})` : undefined,
-                transformOrigin: touchLeftHanded ? "bottom right" : "bottom left",
-              }}
+              className={`pointer-events-auto flex items-end ${touchLeftHanded ? "order-3" : "order-1"} ${isPortrait ? "mb-0.5" : (isCompactHeight ? "mb-0.5" : "mb-1")} select-none shrink-0`}
+              style={{ touchAction: "none" }}
               onPointerDown={(e) => e.stopPropagation()}
               onPointerMove={(e) => e.stopPropagation()}
               onPointerUp={(e) => e.stopPropagation()}
@@ -25629,10 +26195,12 @@ const App: React.FC = () => {
               <Joystick
                 onMove={handleJoystickMove}
                 onEnd={handleJoystickEnd}
-                size={uiScaleConfig.joystickSize}
+                size={autoFitHud.joystickPx}
                 screenRotationDeg={virtualRotationDeg}
               />
             </div>
+          ) : autoFitHud.hideControlsCard ? (
+            <div className="w-2 pointer-events-none shrink-0" />
           ) : gamepadInfo.connected ? (
             <div
               className="pointer-events-auto flex flex-col gap-2 bg-black/80 p-3.5 sm:p-4 rounded-2xl border border-indigo-400/30 text-white select-none max-w-xs transition-all mb-2"
@@ -25728,7 +26296,12 @@ const App: React.FC = () => {
             </div>
           )}
 
-          <div className={`flex flex-col gap-1.5 sm:gap-3 items-center pointer-events-none min-w-0 ${isPortrait && showTouchControls ? "order-3 basis-full w-full max-w-full" : "order-2 flex-1 max-w-[calc(100%-156px)] sm:max-w-lg"}`}>
+          <div
+            className={`flex flex-col ${autoFitHud.isCompactShort ? "gap-1" : "gap-1.5 sm:gap-2.5"} items-center pointer-events-none min-w-0 ${isPortrait && showTouchControls ? "order-3 basis-full w-full max-w-full" : "order-2 flex-1"}`}
+            style={{
+              maxWidth: isPortrait && showTouchControls ? "100%" : `${autoFitHud.centerMaxWidthPx}px`,
+            }}
+          >
             {/* HUD de Oxígeno, Vida y Comida */}
             <div
               className="flex flex-col gap-0.5 sm:gap-1 items-center drop-shadow-md w-full px-1 sm:px-2 mb-0.5 sm:mb-1 pointer-events-auto"
@@ -25825,7 +26398,7 @@ const App: React.FC = () => {
             </div>
 
             <div
-              className={`flex flex-col gap-1.5 sm:gap-2 items-center w-full pointer-events-auto transition-transform duration-300 ${uiScaleConfig.hotbarScale}`}
+              className={`flex flex-col ${autoFitHud.isCompactShort ? "gap-1" : "gap-1.5 sm:gap-2"} items-center w-full max-w-full min-w-0 pointer-events-auto`}
               onPointerDown={(e) => e.stopPropagation()}
               onTouchStart={(e) => e.stopPropagation()}
             >
@@ -25843,7 +26416,7 @@ const App: React.FC = () => {
 
               {/* Eat, Utility or Unwrap Holiday Gift quick button */}
               {(isFoodItem(currentBlock) || currentBlock === BlockType.MUSHROOM_RED || currentBlock === BlockType.MUSHROOM_BROWN || isUsableUtilityItem(currentBlock) || (!isCreativeMode && (currentBlock === BlockType.XMAS_GIFT_BOX || currentBlock === BlockType.XMAS_GIFT_GOLD))) && (
-                <div className="flex flex-wrap gap-2 mb-1 justify-center">
+                <div className="flex flex-wrap gap-1.5 sm:gap-2 mb-0.5 justify-center max-w-full">
                   {(isFoodItem(currentBlock) || currentBlock === BlockType.MUSHROOM_RED || currentBlock === BlockType.MUSHROOM_BROWN) && (
                     <button
                       onPointerDown={(e) => {
@@ -25851,10 +26424,10 @@ const App: React.FC = () => {
                         resumeAudio();
                         handleEatFoodItem(currentBlock);
                       }}
-                      className="px-3.5 h-11 rounded-xl flex items-center justify-center gap-2 border-2 transition-all shadow-lg bg-orange-600 hover:bg-orange-500 border-orange-300 active:scale-95 pointer-events-auto cursor-pointer"
+                      className="px-2.5 sm:px-3.5 h-9 sm:h-11 max-w-full rounded-xl flex items-center justify-center gap-1.5 sm:gap-2 border-2 transition-all shadow-lg bg-orange-600 hover:bg-orange-500 border-orange-300 active:scale-95 pointer-events-auto cursor-pointer"
                     >
-                      <i className="fas fa-utensils text-white text-sm" />
-                      <span className="text-[11px] text-white font-bold uppercase">
+                      <i className="fas fa-utensils text-white text-xs sm:text-sm shrink-0" />
+                      <span className="text-[10px] sm:text-[11px] text-white font-bold uppercase truncate max-w-[160px]">
                         {lang === "es" ? `Comer ${BLOCK_NAMES[currentBlock] || ""}` : `Eat ${BLOCK_NAMES[currentBlock] || ""}`}
                       </span>
                     </button>
@@ -25866,10 +26439,10 @@ const App: React.FC = () => {
                         e.stopPropagation();
                         handleUseUtilityItem(currentBlock);
                       }}
-                      className="px-3.5 h-11 rounded-xl flex items-center justify-center gap-2 border-2 transition-all shadow-lg bg-cyan-600 hover:bg-cyan-500 border-cyan-300 active:scale-95 pointer-events-auto cursor-pointer"
+                      className="px-2.5 sm:px-3.5 h-9 sm:h-11 max-w-full rounded-xl flex items-center justify-center gap-1.5 sm:gap-2 border-2 transition-all shadow-lg bg-cyan-600 hover:bg-cyan-500 border-cyan-300 active:scale-95 pointer-events-auto cursor-pointer"
                     >
-                      <i className={`fas ${getUsableUtilityMeta(currentBlock)?.icon || "fa-wand-magic-sparkles"} text-white text-sm`} />
-                      <span className="text-[11px] text-white font-bold uppercase">
+                      <i className={`fas ${getUsableUtilityMeta(currentBlock)?.icon || "fa-wand-magic-sparkles"} text-white text-xs sm:text-sm shrink-0`} />
+                      <span className="text-[10px] sm:text-[11px] text-white font-bold uppercase truncate max-w-[160px]">
                         {lang === "es"
                           ? (getUsableUtilityMeta(currentBlock)?.labelEs || "Usar")
                           : (getUsableUtilityMeta(currentBlock)?.labelEn || "Use")}
@@ -25883,10 +26456,10 @@ const App: React.FC = () => {
                         resumeAudio();
                         handleOpenMysteryGift(currentBlock === BlockType.XMAS_GIFT_GOLD ? "inventory_gold" : "inventory_box");
                       }}
-                      className="px-3.5 h-11 rounded-xl flex items-center justify-center gap-2 border-2 transition-all shadow-lg bg-rose-600 hover:bg-rose-500 border-amber-300 active:scale-95 pointer-events-auto cursor-pointer"
+                      className="px-2.5 sm:px-3.5 h-9 sm:h-11 max-w-full rounded-xl flex items-center justify-center gap-1.5 sm:gap-2 border-2 transition-all shadow-lg bg-rose-600 hover:bg-rose-500 border-amber-300 active:scale-95 pointer-events-auto cursor-pointer"
                     >
-                      <span className="text-sm">🎁</span>
-                      <span className="text-[11px] text-white font-bold uppercase">
+                      <span className="text-sm shrink-0">🎁</span>
+                      <span className="text-[10px] sm:text-[11px] text-white font-bold uppercase truncate max-w-[160px]">
                         {lang === "es" ? "Abrir Regalo" : "Open Gift"}
                       </span>
                     </button>
@@ -25895,7 +26468,7 @@ const App: React.FC = () => {
               )}
 
               {/* Build Assist + Motion Toolbar: Mode, Brush, Sprint, Crouch, Monkey Mode & Celebrate */}
-              <div className="flex flex-wrap items-center justify-center gap-1.5 bg-black/75 border border-white/10 px-2 py-1 rounded-xl shadow-lg pointer-events-auto">
+              <div className="flex flex-wrap items-center justify-center gap-1 sm:gap-1.5 bg-black/75 border border-white/10 px-1.5 sm:px-2 py-0.5 sm:py-1 rounded-xl shadow-lg pointer-events-auto max-w-full">
                 <button
                   type="button"
                   onPointerDown={(e) => e.stopPropagation()}
@@ -26056,9 +26629,10 @@ const App: React.FC = () => {
                               setCurrentBlock(type);
                               setInteractionMode("place");
                             }}
-                            className={`w-9 h-9 sm:w-10 sm:h-10 rounded-lg border-2 transition-all block p-0.5 ${
+                            className={`rounded-lg border-2 transition-all block p-0.5 ${
                               currentBlock === type ? "border-emerald-400 scale-105 shadow-md shadow-emerald-500/20" : "border-transparent opacity-75 hover:opacity-100"
                             }`}
+                            style={{ width: `${autoFitHud.hotbarSlotPx}px`, height: `${autoFitHud.hotbarSlotPx}px` }}
                             title={BLOCK_NAMES[type]}
                           >
                             <ItemVisualBadge type={type} className="w-full h-full" />
@@ -26084,7 +26658,8 @@ const App: React.FC = () => {
                     resumeAudio();
                     setIsInventoryOpen(true);
                   }}
-                  className="w-9 h-9 sm:w-10 sm:h-10 bg-zinc-800 hover:bg-zinc-700 rounded-lg flex items-center justify-center text-white text-xs transition active:scale-95 shrink-0"
+                  className="bg-zinc-800 hover:bg-zinc-700 rounded-lg flex items-center justify-center text-white text-xs transition active:scale-95 shrink-0"
+                  style={{ width: `${autoFitHud.hotbarSlotPx}px`, height: `${autoFitHud.hotbarSlotPx}px` }}
                   title={lang === "es" ? "Abrir Mochila y Crafteo (2x2)" : "Open Backpack & Crafting"}
                 >
                   <i className="fas fa-th-large" />
@@ -26093,14 +26668,11 @@ const App: React.FC = () => {
             </div>
           </div>
 
-          {/* Action cluster on mobile: Build/Place, Attack/Break, and Jump buttons */}
+          {/* Action cluster on mobile: auto-fit row/column Build/Place, Attack/Break, and Jump buttons */}
           {showTouchControls ? (
             <div
-              className={`pointer-events-auto flex ${touchLeftHanded ? "order-1" : (isPortrait ? "order-2" : "order-3")} ${isPortrait ? "flex-row gap-2 mb-1" : `flex-col ${isCompactHeight ? "gap-1.5 mb-0.5" : "gap-2.5 mb-1.5"}`} items-center select-none shrink-0`}
-              style={{
-                transform: touchHudScale !== 1 ? `scale(${touchHudScale})` : undefined,
-                transformOrigin: touchLeftHanded ? "bottom left" : "bottom right",
-              }}
+              className={`pointer-events-auto flex ${touchLeftHanded ? "order-1" : (isPortrait ? "order-2" : "order-3")} ${autoFitHud.actionLayout === "row" ? "flex-row mb-0.5" : `flex-col ${isCompactHeight ? "mb-0.5" : "mb-1"}`} items-center select-none shrink-0`}
+              style={{ gap: `${autoFitHud.actionGapPx}px` }}
               onPointerDown={(e) => e.stopPropagation()}
               onTouchStart={(e) => e.stopPropagation()}
             >
@@ -26131,19 +26703,25 @@ const App: React.FC = () => {
                   e.stopPropagation();
                   stopContinuousPlace();
                 }}
-                className={`${uiScaleConfig.jumpButtonSize} rounded-full ${
+                className={`rounded-full shrink-0 ${
                   isFoodItem(currentBlock)
                     ? "bg-gradient-to-tr from-orange-600/95 to-amber-500/95 border-2 border-amber-300/90 shadow-lg shadow-orange-500/30"
                     : "bg-gradient-to-tr from-emerald-600/95 to-teal-500/95 border-2 border-emerald-300/90 shadow-lg shadow-emerald-500/30"
                 } flex flex-col items-center justify-center active:scale-90 active:brightness-125 transition-all select-none pointer-events-auto touch-none ring-2 ring-black/40`}
-                style={{ touchAction: "none" }}
+                style={{
+                  width: `${autoFitHud.actionBtnPx}px`,
+                  height: `${autoFitHud.actionBtnPx}px`,
+                  touchAction: "none",
+                }}
                 title={isFoodItem(currentBlock) ? "Comer alimento" : "Colocar Bloque / Usar"}
                 aria-label={isFoodItem(currentBlock) ? "Comer" : "Construir"}
               >
-                <i className={`fas ${isFoodItem(currentBlock) ? "fa-utensils" : "fa-cubes"} text-white text-lg drop-shadow-md`} />
-                <span className="text-[7px] font-black text-white uppercase leading-none mt-0.5">
-                  {isFoodItem(currentBlock) ? (lang === "es" ? "Comer" : "Eat") : (lang === "es" ? "Poner" : "Build")}
-                </span>
+                <i className={`fas ${isFoodItem(currentBlock) ? "fa-utensils" : "fa-cubes"} text-white ${autoFitHud.actionBtnPx <= 38 ? "text-xs" : autoFitHud.actionBtnPx <= 48 ? "text-sm" : "text-lg"} drop-shadow-md`} />
+                {autoFitHud.actionBtnPx >= 38 && (
+                  <span className="text-[6.5px] font-black text-white uppercase leading-none mt-0.5">
+                    {isFoodItem(currentBlock) ? (lang === "es" ? "Comer" : "Eat") : (lang === "es" ? "Poner" : "Build")}
+                  </span>
+                )}
               </button>
 
               {/* Boton de Ataque / Romper */}
@@ -26156,12 +26734,16 @@ const App: React.FC = () => {
                 onTouchStart={(e) => {
                   e.stopPropagation();
                 }}
-                className={`${uiScaleConfig.jumpButtonSize} rounded-full bg-gradient-to-tr from-amber-600/90 to-red-500/90 border-2 border-amber-300/80 shadow-lg shadow-red-500/30 flex items-center justify-center active:scale-90 active:brightness-125 transition-all select-none pointer-events-auto touch-none ring-2 ring-black/40`}
-                style={{ touchAction: "none" }}
+                className="rounded-full shrink-0 bg-gradient-to-tr from-amber-600/90 to-red-500/90 border-2 border-amber-300/80 shadow-lg shadow-red-500/30 flex items-center justify-center active:scale-90 active:brightness-125 transition-all select-none pointer-events-auto touch-none ring-2 ring-black/40"
+                style={{
+                  width: `${autoFitHud.actionBtnPx}px`,
+                  height: `${autoFitHud.actionBtnPx}px`,
+                  touchAction: "none",
+                }}
                 title="Atacar / Romper"
                 aria-label="Atacar"
               >
-                <i className="fas fa-hand-back-fist text-white text-xl drop-shadow-md" />
+                <i className={`fas fa-hand-back-fist text-white ${autoFitHud.actionBtnPx <= 38 ? "text-sm" : autoFitHud.actionBtnPx <= 48 ? "text-base" : "text-xl"} drop-shadow-md`} />
               </button>
 
               {/* Boton de Salto / Nado */}
@@ -26172,25 +26754,29 @@ const App: React.FC = () => {
                 onTouchStart={(e) => { e.preventDefault(); e.stopPropagation(); setIsJumping(true); }}
                 onTouchEnd={(e) => { e.preventDefault(); e.stopPropagation(); setIsJumping(false); }}
                 onTouchCancel={(e) => { e.preventDefault(); e.stopPropagation(); setIsJumping(false); }}
-                className={`${uiScaleConfig.jumpButtonSize} rounded-full border-2 shadow-lg flex flex-col items-center justify-center active:scale-90 transition-all select-none pointer-events-auto touch-none ring-2 ring-black/40 ${
+                className={`rounded-full shrink-0 border-2 shadow-lg flex flex-col items-center justify-center active:scale-90 transition-all select-none pointer-events-auto touch-none ring-2 ring-black/40 ${
                   isInWater
                     ? "bg-gradient-to-tr from-cyan-600/90 to-sky-500/90 border-cyan-300 shadow-cyan-500/40"
                     : "bg-zinc-900/65 border-white/80 active:bg-white/60"
                 }`}
-                style={{ touchAction: "none" }}
+                style={{
+                  width: `${autoFitHud.actionBtnPx}px`,
+                  height: `${autoFitHud.actionBtnPx}px`,
+                  touchAction: "none",
+                }}
                 title={isInWater ? (lang === "es" ? "Nadar hacia arriba" : "Swim up") : "Saltar"}
                 aria-label={isInWater ? "Nadar" : "Saltar"}
               >
-                <i className={`fas ${isInWater ? "fa-water" : "fa-arrow-up"} text-white text-xl font-black drop-shadow`} />
-                {isInWater && (
-                  <span className="text-[7px] font-black text-white uppercase leading-none mt-0.5">
+                <i className={`fas ${isInWater ? "fa-water" : "fa-arrow-up"} text-white ${autoFitHud.actionBtnPx <= 38 ? "text-sm" : autoFitHud.actionBtnPx <= 48 ? "text-base" : "text-xl"} font-black drop-shadow`} />
+                {isInWater && autoFitHud.actionBtnPx >= 40 && (
+                  <span className="text-[6.5px] font-black text-white uppercase leading-none mt-0.5">
                     {lang === "es" ? "Nadar ▲" : "Swim ▲"}
                   </span>
                 )}
               </button>
             </div>
           ) : (
-            <div className="w-10 sm:w-16 pointer-events-none" />
+            <div className={`${autoFitHud.hideControlsCard ? "w-2" : "w-10 sm:w-16"} pointer-events-none shrink-0`} />
           )}
         </div>
         </div>
@@ -28044,6 +28630,34 @@ const App: React.FC = () => {
       {/* Christmas 2026 Event & Candy Shop Modals */}
       {renderChristmasHubModal()}
       {renderCandyShopModal()}
+      {activeChristmasActivity && appState === "playing" && (
+        <ChristmasActivityHudBanner
+          activity={activeChristmasActivity}
+          lang={lang === "en" ? "en" : "es"}
+          onCancel={() => setActiveChristmasActivity(null)}
+          onTimeout={() => {
+            setActiveChristmasActivity(null);
+            setHudToast(lang === "es" ? "⏰ Tiempo agotado en la actividad" : "⏰ Activity time expired");
+            setTimeout(() => setHudToast(null), 2200);
+          }}
+        />
+      )}
+      {activeNpcDialogId && appState === "playing" && (() => {
+        const npc = CHRISTMAS_NPCS.find((n) => n.id === activeNpcDialogId);
+        if (!npc) return null;
+        return (
+          <ChristmasNpcDialogCard
+            npc={npc}
+            lang={lang === "en" ? "en" : "es"}
+            onClose={() => setActiveNpcDialogId(null)}
+            onStartHintActivity={(actId) => {
+              const def = CHRISTMAS_ACTIVITIES.find((a) => a.id === actId);
+              setActiveNpcDialogId(null);
+              if (def) handleStartChristmasActivity(def);
+            }}
+          />
+        );
+      })()}
       {/* Explorer Progression & Waypoints Modals */}
       {renderProgressionModal()}
       {renderWaypointsModal()}
@@ -28070,6 +28684,16 @@ const App: React.FC = () => {
       }
     >
       {renderAppScreen()}
+      {showCinematicWelcome && (
+        <CinematicWelcome3D
+          lang={lang === "en" ? "en" : "es"}
+          reduceVisualEffects={perfConfig.reduceVisualEffects}
+          onFinish={() => {
+            markWelcomeDismissed();
+            setShowCinematicWelcome(false);
+          }}
+        />
+      )}
       {showTvBorderGuide && (
         <div
           className="fixed inset-0 z-[200000] pointer-events-none"
